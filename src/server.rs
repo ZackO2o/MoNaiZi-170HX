@@ -31,6 +31,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+const TOK_SYSTEM: i32 = 128799;
 const TOK_USER: i32 = 128803;
 const TOK_ASSISTANT: i32 = 128804;
 const TOK_EOT: i32 = 128805;
@@ -3045,9 +3046,10 @@ async fn format_deepseek_chat_tokens_async(
     messages: Vec<ChatMessage>,
     tools: Option<Value>,
     enable_thinking: bool,
+    effort_score: u8,
 ) -> Result<(Vec<i32>, Vec<PendingImage>)> {
     tokio::task::spawn_blocking(move || {
-        format_deepseek_chat_tokens(&tokenizer, bos_id, &messages, tools.as_ref(), enable_thinking)
+        format_deepseek_chat_tokens(&tokenizer, bos_id, &messages, tools.as_ref(), enable_thinking, effort_score)
     })
     .await
     .map_err(|e| anyhow::anyhow!("prompt worker join error: {}", e))?
@@ -3151,6 +3153,7 @@ fn format_deepseek_chat_tokens(
     messages: &[ChatMessage],
     tools: Option<&Value>,
     enable_thinking: bool,
+    effort_score: u8,
 ) -> Result<(Vec<i32>, Vec<PendingImage>)> {
     let mut ids = Vec::with_capacity(256);
     let mut pending_images: Vec<PendingImage> = Vec::new();
@@ -3175,9 +3178,25 @@ fn format_deepseek_chat_tokens(
             }
         }
     }
-    if !sys_parts.is_empty() {
-        let sys_str = format!("{}\n\n", sys_parts.join("\n\n"));
-        ids.extend(encode_text_parallel(tokenizer, &sys_str)?);
+    // Official DeepSeek-V4.1-Flash-1214 chat_template.jinja system header:
+    // Emits `<｜System｜>` whenever thinking is enabled or a system prompt exists,
+    // and injects `Reasoning Effort: {budget} (range 1-100, ...)` in thinking mode.
+    if enable_thinking || !sys_parts.is_empty() {
+        ids.push(TOK_SYSTEM);
+        let mut sys_body = String::new();
+        if enable_thinking {
+            let eff = effort_score.clamp(1, 100);
+            sys_body.push_str(&format!(
+                "Reasoning Effort: {} (range 1-100, the higher the value, the more thorough the reasoning)\n\n",
+                eff
+            ));
+        }
+        if !sys_parts.is_empty() {
+            sys_body.push_str(&sys_parts.join("\n\n"));
+        }
+        if !sys_body.is_empty() {
+            ids.extend(encode_text_parallel(tokenizer, &sys_body)?);
+        }
     }
 
     for m in messages {
@@ -3268,15 +3287,13 @@ fn format_deepseek_chat_tokens(
         }
     }
 
+    // Official DeepSeek-V4.1-Flash-1214 chat_template.jinja generation prompt:
+    //   thinking mode: `<｜Assistant｜><think>` (no trailing newline)
+    //   chat mode:     `<｜Assistant｜></think>` (no leading `<think>`)
     ids.push(TOK_ASSISTANT);
     if enable_thinking {
         ids.push(TOK_THINK_START);
-        let nl = tokenizer
-            .encode("\n", false)
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-        ids.extend(nl.get_ids().iter().map(|&x| x as i32));
     } else {
-        ids.push(TOK_THINK_START);
         ids.push(TOK_THINK_END);
     }
     Ok((ids, pending_images))
@@ -3505,7 +3522,7 @@ fn default_lora_mode() -> LoraMode {
         .to_ascii_lowercase()
         .as_str()
     {
-        "full" | "ultra" | "on" | "true" | "tiny-erc2" => LoraMode::Full,
+        "full" | "ultra" | "on" | "true" | "tiny-erc2" | "tiny-erc3" | "tinyerc3" => LoraMode::Full,
         "think_only" | "think" | "lorazor" => LoraMode::ThinkOnly,
         _ => LoraMode::Off,
     }
@@ -3515,7 +3532,7 @@ fn parse_lora_mode_str(s: &str) -> Option<LoraMode> {
     match s.trim().to_ascii_lowercase().as_str() {
         "off" | "none" | "false" | "0" | "disabled" => Some(LoraMode::Off),
         "think_only" | "think-only" | "think" | "lorazor" => Some(LoraMode::ThinkOnly),
-        "full" | "ultra" | "on" | "true" | "1" | "enabled" | "tiny-erc2" | "tinyerc2" => Some(LoraMode::Full),
+        "full" | "ultra" | "on" | "true" | "1" | "enabled" | "tiny-erc2" | "tinyerc2" | "tiny-erc3" | "tinyerc3" => Some(LoraMode::Full),
         _ => None,
     }
 }
@@ -3551,6 +3568,55 @@ fn resolve_lora_mode(
     default_lora_mode()
 }
 
+fn default_openai_thinking_enabled() -> bool {
+    match std::env::var("MONAIZI_DEFAULT_THINKING")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "on" | "true" | "1" | "enabled" | "high" => true,
+        _ => false,
+    }
+}
+
+/// Official DeepSeek-V4.1-Flash-1214 `effort_map` for `Reasoning Effort: {budget} (range 1-100, ...)`.
+fn resolve_effort_score(effort: Option<&str>, thinking: Option<&Value>, reasoning: Option<&Value>) -> u8 {
+    let from_str = |s: &str| -> Option<u8> {
+        let t = s.trim().to_ascii_lowercase();
+        if let Ok(n) = t.parse::<u8>() {
+            if (1..=100).contains(&n) {
+                return Some(n);
+            }
+        }
+        match t.as_str() {
+            "fast" | "lite" | "minimal" | "low" => Some(50),
+            "medium" | "balanced" | "high" | "xhigh" | "adaptive" | "enabled" | "on" => Some(75),
+            "max" => Some(100),
+            _ => None,
+        }
+    };
+    if let Some(s) = effort.and_then(from_str) {
+        return s;
+    }
+    for v in [thinking, reasoning].into_iter().flatten() {
+        if let Some(s) = v.as_str().and_then(from_str) {
+            return s;
+        }
+        if let Some(obj) = v.as_object() {
+            if let Some(s) = obj.get("effort").and_then(|x| x.as_str()).and_then(from_str) {
+                return s;
+            }
+            if let Some(n) = obj.get("effort").and_then(|x| x.as_u64()) {
+                if (1..=100).contains(&n) {
+                    return n as u8;
+                }
+            }
+        }
+    }
+    75
+}
+
 fn max_thinking_budget_cap() -> usize {
     std::env::var("MONAIZI_MAX_THINKING_BUDGET")
         .ok()
@@ -3564,10 +3630,11 @@ fn parse_effort_mode(s: &str) -> (Option<bool>, Option<usize>) {
         "" | "none" | "off" | "disabled" | "false" | "0" | "nothink" | "direct" | "minimal" => {
             (Some(false), None)
         }
-        "fast" | "lite" | "low" => (Some(true), Some(512)),
-        "medium" | "balanced" => (Some(true), Some(1536)),
-        "high" => (Some(true), Some(3072)),
-        "max" | "xhigh" => (Some(true), Some(4096)),
+        "fast" | "lite" => (Some(true), Some(512)),
+        "low" => (Some(true), Some(1536)),
+        "medium" | "balanced" => (Some(true), Some(2560)),
+        "high" => (Some(true), Some(4096)),
+        "max" | "xhigh" => (Some(true), Some(6144)),
         "on" | "enabled" | "true" | "adaptive" => (Some(true), None),
         _ => (Some(true), None),
     }
@@ -3670,6 +3737,9 @@ fn resolve_openai_thinking(req: &ChatCompletionReq, max_tokens: usize) -> (bool,
         return (false, 0);
     }
 
+    // Default to official DeepSeek-V4.1-Flash-1214 thinking mode when no explicit thinking flag is sent,
+    // except for ultra-short max_tokens <= 32 connectivity/label probes (so 1-token "OK" checks stay instant).
+    let default_en = default_openai_thinking_enabled() && max_tokens > 32;
     let enable = req
         .enable_thinking
         .or(think_en)
@@ -3677,11 +3747,11 @@ fn resolve_openai_thinking(req: &ChatCompletionReq, max_tokens: usize) -> (bool,
         .or(reas_en)
         .or(eff_en)
         .or_else(|| explicit_budget.map(|b| b > 0))
-        .unwrap_or(false);
+        .unwrap_or(default_en);
     if !enable {
         return (false, 0);
     }
-    let raw = explicit_budget.unwrap_or(2048);
+    let raw = explicit_budget.unwrap_or(3072);
     (true, clamp_thinking_budget(raw, max_tokens))
 }
 
@@ -3831,9 +3901,51 @@ async fn diag_handler(
     .into_response()
 }
 
+fn lora_library_root() -> std::path::PathBuf {
+    std::env::var("MONAIZI_LORA_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/var/lib/monaizi/loras"))
+}
+
+fn scan_available_loras() -> Vec<Value> {
+    let root = lora_library_root();
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return out;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let has_cfg = p.join("adapter_config.json").is_file();
+        let has_st = p.join("adapter_model.safetensors").is_file() || p.join("adapter.safetensors").is_file();
+        if has_cfg && has_st {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let rank = std::fs::read_to_string(p.join("adapter_config.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.get("r").or_else(|| v.get("rank")).and_then(|x| x.as_u64()));
+            out.push(json!({
+                "name": name,
+                "path": p.to_string_lossy(),
+                "rank": rank,
+            }));
+        }
+    }
+    out
+}
+
 #[derive(Deserialize)]
 struct LoraLoadReq {
-    path: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default)]
     scale: Option<f32>,
 }
@@ -3865,6 +3977,7 @@ async fn lora_list_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse
         "supported_modes": ["off", "think_only", "full"],
         "dynamic_lora_scale_range": [0.0, 2.55],
         "active": active,
+        "available": scan_available_loras(),
     }))
 }
 
@@ -3881,16 +3994,34 @@ async fn lora_load_handler(
             "Mutating /v1/lora/load requires loopback connection or configured --api-key".to_string(),
         );
     }
-    let trimmed = req.path.trim();
-    if trimmed.is_empty() || trimmed.contains("..") {
+    let path_buf = if let Some(raw_p) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_p.contains("..") {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_lora_path",
+                "LoRA path must not contain '..'".to_string(),
+            );
+        }
+        std::path::PathBuf::from(raw_p)
+    } else if let Some(raw_n) = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_n.contains("..") || raw_n.contains('/') || raw_n.contains('\\') {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_lora_name",
+                "LoRA name must be a single directory name under /var/lib/monaizi/loras".to_string(),
+            );
+        }
+        lora_library_root().join(raw_n)
+    } else {
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "invalid_lora_path",
-            "LoRA path must be a non-empty normalized directory path without '..'".to_string(),
+            "missing_lora_target",
+            "Provide either 'name' (e.g. 'tiny-erc3', 'cyber-ablit', 'ablit') or 'path'".to_string(),
         );
-    }
-    let path_buf = std::path::PathBuf::from(trimmed);
+    };
     let scale_mult = req.scale.unwrap_or(1.0);
     if !scale_mult.is_finite() || scale_mult <= 0.0 || scale_mult > 8.0 {
         return openai_error(
@@ -4177,12 +4308,18 @@ async fn chat_completions_handler(
         });
     }
 
+    let effort_score = resolve_effort_score(
+        req.reasoning_effort.as_deref(),
+        req.thinking.as_ref(),
+        req.reasoning.as_ref(),
+    );
     let (prompt_tokens, pending_images) = match format_deepseek_chat_tokens_async(
         Arc::clone(&st.tokenizer),
         st.bos_id,
         eff_msgs,
         effective_tools.clone(),
         enable_thinking,
+        effort_score,
     )
     .await
     {
@@ -4910,12 +5047,23 @@ async fn anthropic_messages_handler(
         });
     }
 
+    let out_eff = req
+        .output_config
+        .as_ref()
+        .and_then(|v| v.get("effort"))
+        .and_then(|v| v.as_str());
+    let effort_score = resolve_effort_score(
+        req.reasoning_effort.as_deref().or(out_eff),
+        req.thinking.as_ref(),
+        None,
+    );
     let (prompt_tokens, pending_images) = match format_deepseek_chat_tokens_async(
         Arc::clone(&st.tokenizer),
         st.bos_id,
         all_msgs,
         effective_tools.clone(),
         enable_thinking,
+        effort_score,
     )
     .await
     {
@@ -5349,6 +5497,7 @@ async fn anthropic_count_tokens_handler(
         all_msgs,
         effective_tools,
         enable_thinking,
+        75,
     )
     .await
     {
@@ -5390,6 +5539,7 @@ async fn state_snapshot_handler(
             msgs,
             None,
             req.thinking.unwrap_or(false),
+            75,
         )
         .await
         {
@@ -5737,9 +5887,18 @@ mod tests {
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "nothink"})), 512), (false, 0));
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "thinking_budget": 0})), 512), (false, 0));
 
-        // Fast / low effort -> 512 token cap
+        // Default (no thinking flags): chat mode off by default (set MONAIZI_DEFAULT_THINKING=on to invert)
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 16), (false, 0));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 4096), (false, 0));
+        assert_eq!(resolve_effort_score(Some("low"), None, None), 50);
+        assert_eq!(resolve_effort_score(Some("high"), None, None), 75);
+        assert_eq!(resolve_effort_score(Some("max"), None, None), 100);
+        assert_eq!(resolve_effort_score(None, None, None), 75);
+
+        // Fast -> 512, low -> 1536 (enough for Collatz 996), medium -> 2560, high -> 4096
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "fast"})), 1024), (true, 512));
-        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "low"})), 1024), (true, 512));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "low"})), 4096), (true, 1536));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "medium"})), 4096), (true, 2560));
 
         // Standalone thinking_budget > 0 auto-enables thinking!
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "thinking_budget": 384})), 1024), (true, 384));
@@ -5755,7 +5914,7 @@ mod tests {
         );
         assert_eq!(
             resolve_openai_thinking(&mk(json!({"messages": [], "reasoning": {"effort": "high"}})), 8192),
-            (true, 3072)
+            (true, 4096)
         );
 
         // Small max_tokens=16 must reserve >=25% for final answer (cap = 12)
@@ -5828,7 +5987,7 @@ mod tests {
         );
         assert_eq!(
             resolve_anthropic_thinking(&mk(json!({"messages": [], "reasoning_effort": "high"})), 8192),
-            (true, 3072)
+            (true, 4096)
         );
     }
 
@@ -5906,8 +6065,6 @@ mod tests {
             return;
         }
         let tok = tokenizers::Tokenizer::from_file(tok_path).unwrap();
-        let nl_ids: Vec<i32> = tok.encode("\n", false).unwrap().get_ids().iter().map(|&x| x as i32).collect();
-        assert!(!nl_ids.is_empty());
         let msgs = vec![ChatMessage {
             role: "user".to_string(),
             content: Value::String("Hello".to_string()),
@@ -5915,15 +6072,13 @@ mod tests {
             tool_call_id: None,
             tool_calls: None,
         }];
-        let (no_think, _) = format_deepseek_chat_tokens(&tok, 0, &msgs, None, false).unwrap();
+        let (no_think, _) = format_deepseek_chat_tokens(&tok, 0, &msgs, None, false, 75).unwrap();
         assert_eq!(no_think[no_think.len() - 1], TOK_THINK_END);
-        assert_eq!(no_think[no_think.len() - 2], TOK_THINK_START);
-        assert_eq!(no_think[no_think.len() - 3], TOK_ASSISTANT);
+        assert_eq!(no_think[no_think.len() - 2], TOK_ASSISTANT);
 
-        let (with_think, _) = format_deepseek_chat_tokens(&tok, 0, &msgs, None, true).unwrap();
-        let n = nl_ids.len();
-        assert_eq!(&with_think[with_think.len() - n..], &nl_ids[..]);
-        assert_eq!(with_think[with_think.len() - n - 1], TOK_THINK_START);
-        assert_eq!(with_think[with_think.len() - n - 2], TOK_ASSISTANT);
+        let (with_think, _) = format_deepseek_chat_tokens(&tok, 0, &msgs, None, true, 75).unwrap();
+        assert_eq!(with_think[1], TOK_SYSTEM);
+        assert_eq!(with_think[with_think.len() - 1], TOK_THINK_START);
+        assert_eq!(with_think[with_think.len() - 2], TOK_ASSISTANT);
     }
 }

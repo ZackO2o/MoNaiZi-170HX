@@ -10,10 +10,11 @@ WorkingDirectory=/root/MoNaiZi
 Environment="LD_LIBRARY_PATH=/usr/local/cuda/lib64"
 Environment="CUDA_MODULE_LOADING=EAGER"
 Environment="RUST_LOG=info"
-# Pure lossless official weights by default. To preload a runtime LoRA adapter, add:
-#   --lora /var/lib/monaizi/loras/<adapter_dir> --lora-scale 1.0
+# Preloads TinyERC3 in GPU VRAM with default_mode=off (100% pure official base by default;
+# per-request "ultra":true or "lora_mode":"full" activates TinyERC3, /v1/lora/load hot-swaps any pack in ~156ms).
 ExecStart=/root/MoNaiZi/target/release/monaizi serve \
   --model-dir /data/models/DeepSeek-V4.1-Flash-1214 \
+  --lora /var/lib/monaizi/loras/tiny-erc3 \
   --host 0.0.0.0 \
   --port 8100 \
   --model-name DeepSeek-V4.1-Flash-1214-170HX \
