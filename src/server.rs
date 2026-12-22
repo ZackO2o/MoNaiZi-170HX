@@ -467,30 +467,46 @@ impl FastDetokenizer {
     }
 }
 
+fn loop_guard_enabled_env() -> bool {
+    match std::env::var("MONAIZI_LOOP_GUARD")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "0" | "false" | "off" | "disabled" => false,
+        _ => true,
+    }
+}
+
 fn detect_repetition_in_slice(ids: &[i32], in_thinking: bool, thinking_tokens: usize) -> bool {
-    let n = ids.len();
-    if n < 28 {
+    if !loop_guard_enabled_env() {
         return false;
     }
-    // 1. Single-token spam: 28 identical tokens in a row
+    let n = ids.len();
+    if n < 48 {
+        return false;
+    }
+    // 1. Single-token spam: 48 identical tokens in a row (avoids false triggers on short Markdown/table rules)
     let last = ids[n - 1];
-    if ids[n - 28..n].iter().all(|&t| t == last) {
+    if ids[n - 48..n].iter().all(|&t| t == last) {
         return true;
     }
-    // 2. Exact period-p repeating phrase/paragraph cycle (period 2..=192):
-    //    Catches both short phrase loops (p<=96, 3..6 reps) AND verbatim story/paragraph restarts (p=96..192, 2 consecutive copies = >=192 identical tokens)!
-    for p in 2..=192usize {
-        let reps = if p <= 5 {
+    // 2. Exact period-p repeating phrase/paragraph cycle (period 5..=192):
+    //    Conservative repetition counts avoid false-triggering on legitimate tables/matrices/code boilerplate
+    //    while still catching real degeneration loops immediately!
+    for p in 5..=192usize {
+        let reps = if p <= 16 {
+            8
+        } else if p <= 48 {
             6
-        } else if p <= 32 {
-            4
         } else if p <= 96 {
-            3
+            4
         } else {
-            2
+            3
         };
         let span = p * reps;
-        if span < 28 || n < span {
+        if span < 48 || n < span {
             continue;
         }
         let tail = &ids[n - span..n];
@@ -506,10 +522,9 @@ fn detect_repetition_in_slice(ids: &[i32], in_thinking: bool, thinking_tokens: u
             return true;
         }
     }
-    // 3. Thinking-only rolling 4-gram diversity guard ("雷霆大思考" paraphrased spiral):
-    // Normal deep technical reasoning has unique 4-gram ratio ~0.80..0.98;
-    // spiraling self-doubt ("Wait, let me check again...") drops below 0.42 over 256 tokens!
-    if in_thinking && thinking_tokens >= 384 && n >= 256 {
+    // 3. Thinking-only rolling 4-gram diversity guard (paraphrased over-thinking spiral):
+    //    Only activates after >= 768 thinking tokens with < 32% unique 4-grams (avoids cutting valid math/DP tables!)
+    if in_thinking && thinking_tokens >= 768 && n >= 256 {
         let win = &ids[n - 256..n];
         let mut hashes = [0u64; 253];
         for i in 0..253 {
@@ -527,8 +542,8 @@ fn detect_repetition_in_slice(ids: &[i32], in_thinking: bool, thinking_tokens: u
                 uniq += 1;
             }
         }
-        // 106 / 253 = 0.419 -> over 58% repeated 4-grams in the last 256 thinking tokens
-        if uniq < 106 {
+        // 80 / 253 = 0.316 -> over 68% repeated 4-grams in the last 256 thinking tokens
+        if uniq < 80 {
             return true;
         }
     }
@@ -638,23 +653,22 @@ impl ActiveSlot {
                 max_v = v;
             }
         }
-        let mut top: Vec<(usize, f32)> = Vec::with_capacity(128);
-        let cutoff = max_v - 12.0 * temp;
+        let mut top: Vec<(usize, f64)> = Vec::with_capacity(256);
+        let cutoff = max_v - 18.0 * temp;
+        let mut sum_all = 0.0f64;
         for (i, &v) in logits.iter().enumerate() {
             if is_allowed(i) && v >= cutoff {
-                top.push((i, ((v - max_v) * inv_t).exp()));
+                let p = (((v - max_v) * inv_t) as f64).exp();
+                sum_all += p;
+                top.push((i, p));
             }
         }
-        if top.is_empty() {
+        if top.is_empty() || sum_all <= 0.0 {
             return 0;
         }
         top.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        if top.len() > 64 {
-            top.truncate(64);
-        }
-        let sum_all: f32 = top.iter().map(|x| x.1).sum();
-        let top_p = self.params.top_p.clamp(0.01, 1.0);
-        let mut cum = 0.0f32;
+        let top_p = self.params.top_p.clamp(0.01, 1.0) as f64;
+        let mut cum = 0.0f64;
         let mut keep = top.len();
         for (idx, &(_, p)) in top.iter().enumerate() {
             cum += p / sum_all;
@@ -664,9 +678,9 @@ impl ActiveSlot {
             }
         }
         top.truncate(keep.max(1));
-        let sum_k: f32 = top.iter().map(|x| x.1).sum();
-        let r = self.next_rand_f32() * sum_k;
-        let mut acc = 0.0f32;
+        let sum_k: f64 = top.iter().map(|x| x.1).sum();
+        let r = (self.next_rand_f32() as f64) * sum_k;
+        let mut acc = 0.0f64;
         for &(id, p) in &top {
             acc += p;
             if acc >= r {
@@ -794,7 +808,7 @@ impl ActiveSlot {
 
             // Anti-"雷霆大思考" check BEFORE committing an over-budget thinking token!
             if self.in_thinking && self.params.thinking_budget > 0 {
-                if self.thinking_tokens + 1 >= self.params.thinking_budget {
+                if self.thinking_tokens >= self.params.thinking_budget {
                     if !step_delta.is_empty() || !step_ids.is_empty() {
                         let _ = self.tx.send(TokenEvent::Token {
                             token_ids: std::mem::take(&mut step_ids),
@@ -1098,7 +1112,14 @@ impl Ddr4KvCache {
         metrics.ddr4_kv_bytes.store(self.total_bytes as u64, Ordering::Relaxed);
     }
 
-    fn find_best(&mut self, prompt_tokens: &[i32], tail_start: usize, cache_tag: u8, tick: u64) -> Option<Arc<Ddr4KvBlob>> {
+    fn find_best(
+        &mut self,
+        prompt_tokens: &[i32],
+        tail_start: usize,
+        cache_tag: u8,
+        yoco_prefix_shared: bool,
+        tick: u64,
+    ) -> Option<Arc<Ddr4KvBlob>> {
         let prompt_len = prompt_tokens.len();
         let mut best: Option<(usize, usize)> = None;
         for (i, e) in self.entries.iter().enumerate() {
@@ -1106,8 +1127,8 @@ impl Ddr4KvCache {
             let valid = if e.blob.full_40l {
                 e.cache_tag == cache_tag && vlen >= 256 && vlen < prompt_len
             } else {
-                // YOCO-21L (L0..20) is 100% invariant to L30..37 LoRA!
-                vlen >= 256 && vlen <= tail_start
+                // YOCO-21L (L0..20) is invariant ONLY when mounted LoRA stays on L20..39 (or cache_tag matches)!
+                (yoco_prefix_shared || e.cache_tag == cache_tag) && vlen >= 256 && vlen <= tail_start
             };
             if valid && prompt_tokens[..vlen] == e.blob.tokens[..vlen] {
                 if best.map(|(_, bl)| vlen > bl).unwrap_or(true) {
@@ -1551,8 +1572,10 @@ fn spawn_scheduler_thread(
                     }
 
                     // Tier 2: Persistent Shared-System-Prompt Prefix Cache (~10 us D2D CloneSlotKv!)
+                    let yoco_prefix_shared = req_cache_tag == 0
+                        || engine.lora_info.as_ref().map(|l| l.min_layer >= 20).unwrap_or(true);
                     let mut best_pc_idx: Option<(usize, usize)> = None;
-                    if !has_images {
+                    if !has_images && yoco_prefix_shared {
                         for (pi, entry) in prefix_cache.iter().enumerate() {
                             let plen = entry.tokens.len();
                             if plen <= tail_start && req.prompt_tokens[..plen] == entry.tokens[..plen] {
@@ -1611,7 +1634,7 @@ fn spawn_scheduler_thread(
                         // Tier 3: Host DDR4 Paged Radix KV Cache Hydrate (~0.7 ms H2D -> 100,000+ tok/s effective!)
                         lru_tick += 1;
                         if !has_images {
-                            if let Some(blob) = ddr4_cache.find_best(&req.prompt_tokens, tail_start, req_cache_tag, lru_tick) {
+                            if let Some(blob) = ddr4_cache.find_best(&req.prompt_tokens, tail_start, req_cache_tag, yoco_prefix_shared, lru_tick) {
                                 let blen = blob.tokens.len();
                                 engine.release_slot_kv_blocks(sl);
                                 let need_b = engine.needed_kv_blocks_for_slot(sl, blen);
@@ -3199,18 +3222,25 @@ fn format_deepseek_chat_tokens(
         }
     }
 
-    for m in messages {
+    let mut msg_i = 0usize;
+    while msg_i < messages.len() {
+        let m = &messages[msg_i];
         match m.role.as_str() {
             "system" | "developer" => {}
             "user" => {
                 ids.push(TOK_USER);
                 let (segs, _, tool_results) = extract_message_parts_vl(&m.content);
+                let mut had_user_seg = false;
                 for seg in segs {
                     match seg {
                         MsgSeg::Text(t) => {
+                            if !t.is_empty() {
+                                had_user_seg = true;
+                            }
                             ids.extend(encode_text_parallel(tokenizer, &t)?);
                         }
                         MsgSeg::Image(src) => {
+                            had_user_seg = true;
                             let prep = preprocess_image_to_patches(&src)?;
                             let start_pos = ids.len();
                             for _ in 0..prep.n_llm_tokens {
@@ -3228,8 +3258,11 @@ fn format_deepseek_chat_tokens(
                 }
                 if !tool_results.is_empty() {
                     let mut tr_txt = String::new();
+                    if had_user_seg {
+                        tr_txt.push('\n');
+                    }
                     for (tid, body) in tool_results {
-                        if !tr_txt.is_empty() {
+                        if !tr_txt.is_empty() && !tr_txt.ends_with('\n') {
                             tr_txt.push('\n');
                         }
                         tr_txt.push_str(&format!(
@@ -3241,21 +3274,35 @@ fn format_deepseek_chat_tokens(
                 }
             }
             "tool" => {
+                // Group consecutive `role: "tool"` messages into a single `<｜User｜>` turn!
                 ids.push(TOK_USER);
-                let name = m.name.as_deref().unwrap_or("tool");
-                let (body, _, _) = extract_message_parts(&m.content);
-                let txt = if let Some(tid) = m.tool_call_id.as_deref() {
-                    format!(
-                        "<tool_response name=\"{}\" tool_call_id=\"{}\">\n{}\n</tool_response>",
-                        name, tid, body
-                    )
-                } else {
-                    format!("<tool_response name=\"{}\">\n{}\n</tool_response>", name, body)
-                };
-                ids.extend(encode_text_parallel(tokenizer, &txt)?);
+                let mut grouped = String::new();
+                while msg_i < messages.len() && messages[msg_i].role == "tool" {
+                    let tm = &messages[msg_i];
+                    let name = tm.name.as_deref().unwrap_or("tool");
+                    let (body, _, _) = extract_message_parts(&tm.content);
+                    if !grouped.is_empty() {
+                        grouped.push('\n');
+                    }
+                    if let Some(tid) = tm.tool_call_id.as_deref() {
+                        grouped.push_str(&format!(
+                            "<tool_response name=\"{}\" tool_call_id=\"{}\">\n{}\n</tool_response>",
+                            name, tid, body
+                        ));
+                    } else {
+                        grouped.push_str(&format!(
+                            "<tool_response name=\"{}\">\n{}\n</tool_response>",
+                            name, body
+                        ));
+                    }
+                    msg_i += 1;
+                }
+                ids.extend(encode_text_parallel(tokenizer, &grouped)?);
+                continue;
             }
             "assistant" => {
                 ids.push(TOK_ASSISTANT);
+                ids.push(TOK_THINK_END);
                 let (raw_txt, anthropic_tool_uses, _) = extract_message_parts(&m.content);
                 let mut txt = strip_leaked_thinking(&raw_txt);
                 for tu_json in anthropic_tool_uses {
@@ -3285,6 +3332,7 @@ fn format_deepseek_chat_tokens(
             }
             _ => {}
         }
+        msg_i += 1;
     }
 
     // Official DeepSeek-V4.1-Flash-1214 chat_template.jinja generation prompt:
@@ -3622,7 +3670,7 @@ fn max_thinking_budget_cap() -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v >= 128)
-        .unwrap_or(6144)
+        .unwrap_or(16384)
 }
 
 fn parse_effort_mode(s: &str) -> (Option<bool>, Option<usize>) {
@@ -4284,12 +4332,20 @@ async fn chat_completions_handler(
         }
     };
 
-    let req_max_tokens = req
+    let has_explicit_max = req.max_completion_tokens.is_some() || req.max_tokens.is_some();
+    let probe_max = req
         .max_completion_tokens
         .or(req.max_tokens)
-        .unwrap_or(2048)
+        .unwrap_or(8192)
         .clamp(1, st.max_model_len);
-    let (enable_thinking, thinking_budget) = resolve_openai_thinking(&req, req_max_tokens);
+    let (enable_thinking, thinking_budget) = resolve_openai_thinking(&req, probe_max);
+    let req_max_tokens = if has_explicit_max {
+        probe_max
+    } else if enable_thinking {
+        8192usize.min(st.max_model_len)
+    } else {
+        2048usize.min(st.max_model_len)
+    };
 
     let (effective_tools, tool_directive) = apply_tool_choice(req.tools.as_ref(), req.tool_choice.as_ref());
     let mut eff_msgs = req.messages;
@@ -5038,7 +5094,11 @@ async fn anthropic_messages_handler(
 
     let (effective_tools, tool_directive) = apply_tool_choice(req.tools.as_ref(), req.tool_choice.as_ref());
     if let Some(dir) = tool_directive {
-        all_msgs.insert(0, ChatMessage {
+        let insert_pos = all_msgs
+            .iter()
+            .position(|m| m.role != "system" && m.role != "developer")
+            .unwrap_or(all_msgs.len());
+        all_msgs.insert(insert_pos, ChatMessage {
             role: "system".to_string(),
             content: Value::String(dir),
             name: None,
@@ -5483,7 +5543,11 @@ async fn anthropic_count_tokens_handler(
     all_msgs.extend(req.messages);
     let (effective_tools, tool_directive) = apply_tool_choice(req.tools.as_ref(), req.tool_choice.as_ref());
     if let Some(dir) = tool_directive {
-        all_msgs.insert(0, ChatMessage {
+        let insert_pos = all_msgs
+            .iter()
+            .position(|m| m.role != "system" && m.role != "developer")
+            .unwrap_or(all_msgs.len());
+        all_msgs.insert(insert_pos, ChatMessage {
             role: "system".to_string(),
             content: Value::String(dir),
             name: None,
@@ -5491,13 +5555,23 @@ async fn anthropic_count_tokens_handler(
             tool_calls: None,
         });
     }
+    let out_eff = req
+        .output_config
+        .as_ref()
+        .and_then(|v| v.get("effort"))
+        .and_then(|v| v.as_str());
+    let effort_score = resolve_effort_score(
+        req.reasoning_effort.as_deref().or(out_eff),
+        req.thinking.as_ref(),
+        None,
+    );
     match format_deepseek_chat_tokens_async(
         Arc::clone(&st.tokenizer),
         st.bos_id,
         all_msgs,
         effective_tools,
         enable_thinking,
-        75,
+        effort_score,
     )
     .await
     {
@@ -5938,39 +6012,39 @@ mod tests {
 
     #[test]
     fn test_overthinking_paragraph_loop_and_diversity_guard() {
-        // 1. Long-period paragraph loop (period=48 x 3 reps)
+        // 1. Long-period paragraph loop (period=64 x 4 reps)
         let mut para_loop = Vec::new();
-        for _ in 0..3 {
-            for t in 100..148 {
+        for _ in 0..4 {
+            for t in 100..164 {
                 para_loop.push(t);
             }
         }
         assert!(detect_repetition_in_slice(&para_loop, true, para_loop.len()));
 
-        // 2. Paraphrased thinking spiral (repeating phrases with slight variations over 384+ tokens)
+        // 2. Paraphrased thinking spiral (repeating 12-token phrases with slight variations over 768+ tokens)
         let mut spiral = Vec::new();
         let phrases: [&[i32]; 3] = [
             &[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
             &[10, 20, 30, 40, 50, 60, 70, 80, 91, 100, 110, 120],
             &[10, 20, 30, 40, 50, 60, 70, 80, 92, 100, 110, 120],
         ];
-        for i in 0..36 {
+        for i in 0..70 {
             spiral.extend_from_slice(phrases[i % 3]);
-            spiral.push(500 + (i as i32));
+            spiral.push(500 + ((i % 4) as i32));
         }
         assert!(detect_repetition_in_slice(&spiral, true, spiral.len()));
 
-        // 3. Healthy diverse deep reasoning (400 distinct tokens -> must NOT false-trigger)
-        let healthy: Vec<i32> = (1000..1400).collect();
+        // 3. Healthy diverse deep reasoning (800 distinct tokens -> must NOT false-trigger)
+        let healthy: Vec<i32> = (1000..1800).collect();
         assert!(!detect_repetition_in_slice(&healthy, true, healthy.len()));
 
-        // 4. Extreme client thinking budget (32000) is safely capped <= 6144
+        // 4. Extreme client thinking budget (32000) is safely capped <= 16384
         let ant_req: AnthropicReq = serde_json::from_value(json!({
             "messages": [],
             "thinking": {"type": "enabled", "budget_tokens": 32000}
         })).unwrap();
         let (_, ant_bud) = resolve_anthropic_thinking(&ant_req, 200000);
-        assert!(ant_bud <= 6144);
+        assert!(ant_bud <= 16384);
     }
 
     #[test]
@@ -6011,16 +6085,24 @@ mod tests {
 
     #[test]
     fn test_paragraph_restart_loop_detection() {
-        // 120-token unique paragraph repeated verbatim back-to-back (240 tokens) must trigger guard
-        let mut story = Vec::with_capacity(240);
-        for _ in 0..2 {
+        // 120-token unique paragraph repeated verbatim 3x back-to-back (360 tokens) must trigger guard
+        let mut story = Vec::with_capacity(360);
+        for _ in 0..3 {
             for t in 1000..1120i32 {
                 story.push(t);
             }
         }
         assert!(detect_repetition_in_slice(&story, false, 0));
-        // Non-repeating 240 tokens must NOT trigger
-        let clean: Vec<i32> = (1000..1240i32).collect();
+        // 2x copy (e.g. diff/template block) must NOT false-trigger
+        let mut two_copies = Vec::with_capacity(240);
+        for _ in 0..2 {
+            for t in 1000..1120i32 {
+                two_copies.push(t);
+            }
+        }
+        assert!(!detect_repetition_in_slice(&two_copies, false, 0));
+        // Non-repeating 360 tokens must NOT trigger
+        let clean: Vec<i32> = (1000..1360i32).collect();
         assert!(!detect_repetition_in_slice(&clean, false, 0));
     }
 

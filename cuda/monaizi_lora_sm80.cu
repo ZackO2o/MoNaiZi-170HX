@@ -79,13 +79,13 @@ lora_down_splitk_bf16_kernel(
                     const float4 av = __ldg(a_row + j);
                     const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
                     const __nv_bfloat162* ap = reinterpret_cast<const __nv_bfloat162*>(&av);
-                    __nv_bfloat162 b0 = __hmul2(xp[0], ap[0]);
-                    b0 = __hfma2(xp[1], ap[1], b0);
-                    __nv_bfloat162 b1 = __hmul2(xp[2], ap[2]);
-                    b1 = __hfma2(xp[3], ap[3], b1);
-                    float2 f0 = __bfloat1622float2(b0);
-                    float2 f1 = __bfloat1622float2(b1);
-                    sum += (f0.x + f0.y) + (f1.x + f1.y);
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        float2 xf = __bfloat1622float2(xp[k]);
+                        float2 af = __bfloat1622float2(ap[k]);
+                        sum = fmaf(xf.x, af.x, sum);
+                        sum = fmaf(xf.y, af.y, sum);
+                    }
                 }
                 acc[p] = sum;
             }

@@ -1614,8 +1614,9 @@ __global__ void csa2_flash_attn_kernel(
             const float fpos = static_cast<float>(pos);
             #pragma unroll
             for (int p = 0; p < 8; ++p) {
-                float s, c;
-                sincosf(fpos * inv_freqs[rope_pair_base + p], &s, &c);
+                double sd, cd;
+                sincos(static_cast<double>(fpos) * static_cast<double>(inv_freqs[rope_pair_base + p]), &sd, &cd);
+                float s = static_cast<float>(sd), c = static_cast<float>(cd);
                 float x0 = final_o[2 * p];
                 float x1 = final_o[2 * p + 1];
                 final_o[2 * p]     = x0 * c + x1 * s;
@@ -2004,8 +2005,9 @@ csa2_flash_attn_wmma_gqa16_kernel(
         float y1 = o_acc[nt][3] * inv8;
         if (wid == 7) {
             const int p = (d0 - 448) >> 1;
-            float s, cs;
-            sincosf(fpos * __ldg(inv_freqs + p), &s, &cs);
+            double sd, cd;
+            sincos(static_cast<double>(fpos) * static_cast<double>(__ldg(inv_freqs + p)), &sd, &cd);
+            float s = static_cast<float>(sd), cs = static_cast<float>(cd);
             float rx0 = x0 * cs + x1 * s;
             float rx1 = -x0 * s + x1 * cs;
             float ry0 = y0 * cs + y1 * s;
@@ -2317,7 +2319,8 @@ csa2_flash_attn_v16_bf16cache_k32_kernel(
         float y0 = o_acc[nt][2] * inv8, y1 = o_acc[nt][3] * inv8;
         if (wid == 7) {
             const int p = (d0 - 448) >> 1;
-            float s, cs; sincosf(fpos * __ldg(inv_freqs + p), &s, &cs);
+            double sd, cd; sincos(static_cast<double>(fpos) * static_cast<double>(__ldg(inv_freqs + p)), &sd, &cd);
+            float s = static_cast<float>(sd), cs = static_cast<float>(cd);
             float rx0 = x0 * cs + x1 * s, rx1 = -x0 * s + x1 * cs;
             float ry0 = y0 * cs + y1 * s, ry1 = -y0 * s + y1 * cs;
             x0 = rx0; x1 = rx1; y0 = ry0; y1 = ry1;
@@ -2621,8 +2624,9 @@ csa2_flash_attn_wmma_gqa16_k32_kernel(
         float y1 = o_acc[nt][3] * inv8;
         if (wid == 7) {
             const int p = (d0 - 448) >> 1;
-            float s, cs;
-            sincosf(fpos * __ldg(inv_freqs + p), &s, &cs);
+            double sd, cd;
+            sincos(static_cast<double>(fpos) * static_cast<double>(__ldg(inv_freqs + p)), &sd, &cd);
+            float s = static_cast<float>(sd), cs = static_cast<float>(cd);
             float rx0 = x0 * cs + x1 * s;
             float rx1 = -x0 * s + x1 * cs;
             float ry0 = y0 * cs + y1 * s;
@@ -2918,8 +2922,9 @@ csa2_flash_attn_splitkv_combine_kernel(
     float x1 = acc1 * inv_l;
     if (d0 >= kHeadDim - 64) {
         const int p = (d0 - (kHeadDim - 64)) >> 1;
-        float s, cs;
-        sincosf(static_cast<float>(positions[m]) * __ldg(inv_freqs + p), &s, &cs);
+        double sd, cd;
+        sincos(static_cast<double>(positions[m]) * static_cast<double>(__ldg(inv_freqs + p)), &sd, &cd);
+        float s = static_cast<float>(sd), cs = static_cast<float>(cd);
         float rx0 = x0 * cs + x1 * s;
         float rx1 = -x0 * s + x1 * cs;
         x0 = rx0; x1 = rx1;
@@ -3044,9 +3049,8 @@ static int get_quest_pages_cached() {
     int v = g_quest_pages.load(std::memory_order_relaxed);
     if (v < 0) {
         const char* env = getenv("MONAIZI_QUEST_PAGES");
-        // MoNaiZi v13.3: Auto-enable Quest+HISA (256 pages = 16,384 refined keys) ONLY for >128K contexts
-        // (eff_stride >= 65536), keeping <=128K 100% brute-force exact while making 256K-1M 2.3x faster!
-        v = (env && env[0]) ? atoi(env) : 256;
+        // Strictly opt-in via MONAIZI_QUEST_PAGES; default = 0 (100% exact brute-force CSA2 across 1M context!)
+        v = (env && env[0]) ? atoi(env) : 0;
         if (v < 0) v = 0;
         if (v > 512) v = 512;
         g_quest_pages.store(v, std::memory_order_relaxed);

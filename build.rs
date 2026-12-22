@@ -33,7 +33,7 @@ fn main() {
                 "-O3",
                 "-std=c++17",
                 "-arch=sm_80",
-                "--use_fast_math",
+                "--fmad=true",
                 "-ccbin", "g++-14",
                 "-D__GLIBC_USE_IEC_60559_FUNCS_EXT_C23=0",
                 "-Xcompiler", "-fPIC,-O3",

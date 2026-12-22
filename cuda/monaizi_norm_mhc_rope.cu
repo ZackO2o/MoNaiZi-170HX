@@ -159,10 +159,13 @@ __global__ void mhc_proj_smem_coalesced_kernel(
             if (m < M) {
                 float4 hv = sH[m][lane];
                 const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&hv);
-                __nv_bfloat162 b0 = __hmul2(wp[0], xp[0]);
-                b0 = __hfma2(wp[1], xp[1], b0); b0 = __hfma2(wp[2], xp[2], b0); b0 = __hfma2(wp[3], xp[3], b0);
-                float2 f0 = __bfloat1622float2(b0);
-                acc[m] += f0.x + f0.y;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 wf = __bfloat1622float2(wp[j]);
+                    float2 xf = __bfloat1622float2(xp[j]);
+                    acc[m] = fmaf(wf.x, xf.x, acc[m]);
+                    acc[m] = fmaf(wf.y, xf.y, acc[m]);
+                }
             }
         }
         if (kb + 1 < k_end) __syncthreads();
@@ -1403,9 +1406,9 @@ __global__ void apply_rope_yarn_kernel(
     __shared__ float s_sin[64];
     __shared__ float s_cos[64];
     if (tid < half_r) {
-        const float pos = static_cast<float>(positions[m]);
-        float s, c;
-        sincosf(pos * __ldg(inv_freqs + tid), &s, &c);
+        double sd, cd;
+        sincos(static_cast<double>(positions[m]) * static_cast<double>(__ldg(inv_freqs + tid)), &sd, &cd);
+        float s = static_cast<float>(sd), c = static_cast<float>(cd);
         s_sin[tid] = inverse ? -s : s;
         s_cos[tid] = c;
     }
@@ -1438,10 +1441,9 @@ __global__ void apply_rope_cpos_kernel(
     const int cpos = emit_cpos[m];
     if (cpos < 0) return;
 
-    const float pos = static_cast<float>(cpos * ratio);
-    const float ang = pos * inv_freqs[k];
-    float s, c;
-    sincosf(ang, &s, &c);
+    double sd, cd;
+    sincos(static_cast<double>(cpos) * static_cast<double>(ratio) * static_cast<double>(inv_freqs[k]), &sd, &cd);
+    float s = static_cast<float>(sd), c = static_cast<float>(cd);
 
     const int base = head_dim - rope_dim + 2 * k;
     __nv_bfloat16* ptr = x + static_cast<size_t>(m) * head_dim + base;
@@ -1480,10 +1482,10 @@ __global__ void fused_qrope_kv_prep_kernel(
 
     // Warp 4 (tid 128..159) computes the 32 (sin, cos) pairs ONCE while Warps 0..3 read KV!
     if (wid == 4) {
-        float s, c;
-        sincosf(fpos * __ldg(inv_freqs + lane), &s, &c);
-        s_sin[lane] = s;
-        s_cos[lane] = c;
+        double sd, cd;
+        sincos(static_cast<double>(pos) * static_cast<double>(__ldg(inv_freqs + lane)), &sd, &cd);
+        s_sin[lane] = static_cast<float>(sd);
+        s_cos[lane] = static_cast<float>(cd);
     }
 
     // Warps 0..3 (tid 0..127): load 512 KV dims (4 contiguous elems/thread) and reduce sum-of-squares!
@@ -1600,12 +1602,13 @@ __global__ void moe_gate_ldg_fast_kernel(
                 if (m < M) {
                     float4 xv = sX[m][lane];
                     const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                    __nv_bfloat162 b = __hmul2(wp[0], xp[0]);
-                    b = __hfma2(wp[1], xp[1], b);
-                    b = __hfma2(wp[2], xp[2], b);
-                    b = __hfma2(wp[3], xp[3], b);
-                    float2 fv = __bfloat1622float2(b);
-                    acc[m] += fv.x + fv.y;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 wf = __bfloat1622float2(wp[j]);
+                        float2 xf = __bfloat1622float2(xp[j]);
+                        acc[m] = fmaf(wf.x, xf.x, acc[m]);
+                        acc[m] = fmaf(wf.y, xf.y, acc[m]);
+                    }
                 }
             }
         }
@@ -1653,7 +1656,7 @@ __global__ void moe_router_topk_finish_kernel(
             } else if (n_splits == 4) {
                 z += __ldg(lm + sp_stride + e) + __ldg(lm + 2 * sp_stride + e) + __ldg(lm + 3 * sp_stride + e);
             }
-            float sp = (z > 20.0f) ? z : ((z < -20.0f) ? __expf(z) : __logf(1.0f + __expf(z)));
+            float sp = (z > 20.0f) ? z : log1pf(expf(z));
             float raw = sqrtf(fmaxf(sp, 0.0f));
             my_raw[j]    = raw;
             my_biased[j] = raw + __ldg(gate_bias + e);

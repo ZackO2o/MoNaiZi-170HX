@@ -2220,9 +2220,11 @@ fn emit_40_layers_and_head(
         let mut start_lid = 0usize;
         let mut tbo_l20_sliced = false;
         let mut cached_kv_src: i32 = -1;
+        let has_early_lora = enable_lora && w.layers[..20.min(w.layers.len())].iter().any(|l| l.lora.is_some());
         if !no_tbo
             && !in_graph
             && !exact
+            && !has_early_lora
             && mu >= 1024
             && mu <= s.max_m
             && (yoco_encoder_only || (yoco_tail_slice > 0 && yoco_tail_slice < mu / 2))
@@ -6281,7 +6283,7 @@ impl MoNaiZiEngine {
         // Ensure physical paged KV blocks exist for every (slot, max_pos + 1) in this batch!
         let mut batch_max_pos = 0i32;
         let mut single_slot = if m > 0 { slot_ids[0] } else { -1 };
-        let mut slot_max_need = [0usize; 64];
+        let mut slot_max_need = vec![0usize; self.max_slots];
         for i in 0..m {
             if slot_ids[i] != single_slot {
                 single_slot = -1;

@@ -1970,16 +1970,18 @@ __global__ void bf16_gemv_kernel(
             if (m < M) {
                 float4 xv = __ldg(reinterpret_cast<const float4*>(x + static_cast<size_t>(m) * K) + i);
                 const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                __nv_bfloat162 b0 = __hmul2(wp0[0], xp[0]);
-                b0 = __hfma2(wp0[1], xp[1], b0); b0 = __hfma2(wp0[2], xp[2], b0); b0 = __hfma2(wp0[3], xp[3], b0);
-                float2 f0 = __bfloat1622float2(b0);
-                acc0[m] += f0.x + f0.y;
-                if constexpr (ROWS_PER_WARP == 2) {
-                    if (has_n1) {
-                        __nv_bfloat162 b1 = __hmul2(wp1[0], xp[0]);
-                        b1 = __hfma2(wp1[1], xp[1], b1); b1 = __hfma2(wp1[2], xp[2], b1); b1 = __hfma2(wp1[3], xp[3], b1);
-                        float2 f1 = __bfloat1622float2(b1);
-                        acc1[m] += f1.x + f1.y;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 xf = __bfloat1622float2(xp[j]);
+                    float2 w0f = __bfloat1622float2(wp0[j]);
+                    acc0[m] = fmaf(w0f.x, xf.x, acc0[m]);
+                    acc0[m] = fmaf(w0f.y, xf.y, acc0[m]);
+                    if constexpr (ROWS_PER_WARP == 2) {
+                        if (has_n1) {
+                            float2 w1f = __bfloat1622float2(wp1[j]);
+                            acc1[m] = fmaf(w1f.x, xf.x, acc1[m]);
+                            acc1[m] = fmaf(w1f.y, xf.y, acc1[m]);
+                        }
                     }
                 }
             }

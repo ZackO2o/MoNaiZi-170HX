@@ -1102,11 +1102,11 @@ p2p_v12_bf2_i6_mhc_kernel(
 }
 
 // ============================================================================
-// 2e. MoNaiZi v12.0 Hardware-Matched TRUE-Topology 2-Hop Pipelined BF16 Butterfly (M = 1..6!)
-//     - Extended from M<=2 to M<=6 using ALREADY-ALLOCATED 720 KiB s3_bufs_1 (0 extra VRAM!)
-//     - Eliminates 6-hop Ring on B=1 K=5 (M=6)!
+// 2e. MoNaiZi 1.0.0 Lossless Exact-BF16 2-Hop Pipelined Butterfly (M = 1..144!)
+//     - Uses ALREADY-ALLOCATED 9.216 MiB s3_bufs_0 (0 extra VRAM!)
+//     - 0-ULP bit-exact BF16 across ALL 4 GPUs (eliminates INT6 decode quantization & TP4 rank divergence!)
 // ============================================================================
-static constexpr int kBf2MaxPacks   = 3840; // M <= 6 -> 30,720 bf16 -> 3,840 uint4 (3*2*3840*16 = 360 KiB <= 720 KiB s3_bufs_1!)
+static constexpr int kBf2MaxPacks   = 92160; // M <= 144 @ H=5120 -> 737,280 bf16 -> 92,160 uint4 (3*2*92160*16 = 8.4375 MiB <= 9.216 MiB s3_bufs_0!)
 static constexpr int kBf2StagePacks = 2 * kBf2MaxPacks;
 
 template <bool F32_IN>
@@ -1802,19 +1802,29 @@ p2p_add_pack_i8_blk32_v25_kernel(
         v[6] = fmaf(static_cast<float>(static_cast<int8_t>(pq.y >> 16)),   psc, v[6]);
         v[7] = fmaf(static_cast<float>(static_cast<int8_t>(pq.y >> 24)),   psc, v[7]);
 
-        __nv_bfloat162 o2[4];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) o2[j] = __floats2bfloat162_rn(v[2 * j], v[2 * j + 1]);
-        out_u4[i] = *reinterpret_cast<const uint4*>(o2);
-
         if (nxt != nullptr) {
             float amax = fmaxf(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
                                fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
             const float sc = fmaxf(amax * (1.0f / 127.0f), 1e-7f);
-            nq_p[i] = v25_pack8_f32_to_i8(v, __frcp_rn(sc));
-            if ((lane & 3) == 0) nsc_p[i >> 2] = __float2bfloat16(sc);
+            const uint2 packed = v25_pack8_f32_to_i8(v, __frcp_rn(sc));
+            nq_p[i] = packed;
+            const __nv_bfloat16 sc_bf = __float2bfloat16(sc);
+            if ((lane & 3) == 0) nsc_p[i >> 2] = sc_bf;
+            // Write bit-identical dequantized representation on owning rank so ALL 4 TP4 GPUs stay 0-ULP identical!
+            const float sc_q = __bfloat162float(sc_bf);
+            __nv_bfloat162 o2[4];
+            o2[0] = __floats2bfloat162_rn(static_cast<float>(static_cast<int8_t>(packed.x)) * sc_q,       static_cast<float>(static_cast<int8_t>(packed.x >> 8)) * sc_q);
+            o2[1] = __floats2bfloat162_rn(static_cast<float>(static_cast<int8_t>(packed.x >> 16)) * sc_q, static_cast<float>(static_cast<int8_t>(packed.x >> 24)) * sc_q);
+            o2[2] = __floats2bfloat162_rn(static_cast<float>(static_cast<int8_t>(packed.y)) * sc_q,       static_cast<float>(static_cast<int8_t>(packed.y >> 8)) * sc_q);
+            o2[3] = __floats2bfloat162_rn(static_cast<float>(static_cast<int8_t>(packed.y >> 16)) * sc_q, static_cast<float>(static_cast<int8_t>(packed.y >> 24)) * sc_q);
+            out_u4[i] = *reinterpret_cast<const uint4*>(o2);
+        } else {
+            __nv_bfloat162 o2[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) o2[j] = __floats2bfloat162_rn(v[2 * j], v[2 * j + 1]);
+            out_u4[i] = *reinterpret_cast<const uint4*>(o2);
         }
     }
 }
@@ -2013,42 +2023,16 @@ static int p2p_allreduce_v5_dispatch(
     (void)s2_bufs_1; (void)f2_ptrs; (void)f3_ptrs;
     if (num_elems <= 0) return 0;
 
-    // Regime 0 (M = 1..2, <= 10,240 elems): TRUE rank^3->rank^1 2-Hop Pipelined BF16 Butterfly on s3_bufs_1!
-    // Keeps uncompressed BF16 strictly to M<=2 where total cross-socket traffic <= 20 KB (~15 us)!
-    if (num_elems <= 10240 && (num_elems % 32 == 0)) {
+    // Regime 0 (M = 1..144 @ H=5120, <= 737,280 elems): 0-ULP Exact BF16 2-Hop Butterfly on 9.216 MiB s3_bufs_0!
+    // Covers 100% of Decode (C=1..32), DSpark Verify (M=6), and 128-tok YOCO tail with ZERO INT6 quantization
+    // and 100% bit-identical output across all 4 TP4 GPUs!
+    if (num_elems <= 737280 && (num_elems % 32 == 0)) {
         const int packs = num_elems >> 3;
-        const int blks = max(4, min(24, (packs + 255) / 256));
-        P2pPtrs4 p4{{s3_bufs_1[0], s3_bufs_1[1], s3_bufs_1[2], s3_bufs_1[3]}};
-        P2pEpoch* ep = reinterpret_cast<P2pEpoch*>(d_seq_counter + 64);
+        const int blks = max(4, min(64, (packs + 255) / 256));
+        P2pPtrs4 p4{{s3_bufs_0[0], s3_bufs_0[1], s3_bufs_0[2], s3_bufs_0[3]}};
+        P2pEpoch* ep = reinterpret_cast<P2pEpoch*>(d_seq_counter + 80);
         p2p_v11_pipe_bf2_u4_kernel<F32_IN><<<blks, 256, 0, stream>>>(
             p4, local_in, reinterpret_cast<uint4*>(out_bf16), ep, rank, packs
-        );
-        return (int)cudaGetLastError();
-    }
-
-    // Regime 2a (M = 3..12, <= 61,440 elems): TRUE rank^3->rank^1->rank^3 3-Hop INT6 Butterfly on s3_bufs_0!
-    // Register-chained Hop 0->1 + 32-lane batch packer + 13-quad zero-div reset!
-    if (num_elems <= 61440 && ((num_elems >> 1) % 256 == 0)) {
-        const int n_sb = (num_elems >> 1) >> 8;
-        const int blks = max(1, min(32, (n_sb + 7) / 8));
-        P2pPtrs4 p4{{s3_bufs_0[0], s3_bufs_0[1], s3_bufs_0[2], s3_bufs_0[3]}};
-        P2pEpoch* ep = reinterpret_cast<P2pEpoch*>(d_seq_counter + 80);
-        p2p_v11_bf3_i6_kernel<F32_IN><<<blks, 256, 0, stream>>>(
-            p4, local_in, reinterpret_cast<__nv_bfloat16*>(out_bf16), ep, rank, num_elems
-        );
-        return (int)cudaGetLastError();
-    }
-
-    // Regime 2b (M = 25..192, <= 983,040 elems): Contiguous 256B-Aligned 16Q INT6 UnidirRing on s3_bufs_0!
-    // Zero PCIe TLP fragmentation holes, -23.5% bytes vs INT8, -59% bytes vs BF16, zero EPYC NBIO stalls!
-    if (num_elems <= 983040 && ((num_elems >> 2) % 256 == 0)) {
-        const int packs = num_elems >> 3;
-        const int n_super = (num_elems >> 2) >> 8;
-        const int blks = max(1, min(36, (n_super + 7) / 8));
-        P2pPtrs4 p4{{s3_bufs_0[0], s3_bufs_0[1], s3_bufs_0[2], s3_bufs_0[3]}};
-        P2pEpoch* ep = reinterpret_cast<P2pEpoch*>(d_seq_counter + 80);
-        p2p_v10_unidir_ring_i6_kernel<F32_IN><<<blks, 256, 0, stream>>>(
-            p4, local_in, reinterpret_cast<__nv_bfloat16*>(out_bf16), ep, rank, packs
         );
         return (int)cudaGetLastError();
     }
@@ -2332,59 +2316,8 @@ int mz_p2p_allreduce_mhc_post_pre_bf16(
     int M, int H, float eps, int f32_in, cudaStream_t stream
 ) {
     if (M <= 0) return 0;
-    if (M >= 1 && M <= 16 && H == 5120) {
-        P2pPtrs4 p4{{s3_bufs_0[0], s3_bufs_0[1], s3_bufs_0[2], s3_bufs_0[3]}};
-        P2pEpoch* ep = reinterpret_cast<P2pEpoch*>(d_seq_counter + 80);
-        if (f32_in) {
-            p2p_v12_bf2_i6_mhc_kernel<true><<<M, 640, 0, stream>>>(
-                p4, local_in_bf16,
-                reinterpret_cast<const __nv_bfloat16*>(residual_h4),
-                post_mix, comb_mix, next_pre_mix,
-                reinterpret_cast<const __nv_bfloat16*>(next_norm_w_bf16),
-                reinterpret_cast<__nv_bfloat16*>(out_h4),
-                reinterpret_cast<__nv_bfloat16*>(out_x_norm),
-                out_h4_sqrsum_opt, ep, rank, M, eps
-            );
-        } else {
-            p2p_v12_bf2_i6_mhc_kernel<false><<<M, 640, 0, stream>>>(
-                p4, local_in_bf16,
-                reinterpret_cast<const __nv_bfloat16*>(residual_h4),
-                post_mix, comb_mix, next_pre_mix,
-                reinterpret_cast<const __nv_bfloat16*>(next_norm_w_bf16),
-                reinterpret_cast<__nv_bfloat16*>(out_h4),
-                reinterpret_cast<__nv_bfloat16*>(out_x_norm),
-                out_h4_sqrsum_opt, ep, rank, M, eps
-            );
-        }
-        return (int)cudaGetLastError();
-    }
-    if (M >= 17 && M <= 192 && H == 5120) {
-        const int blks = min(M, 96); // <= 96 <= 108 SMs (paces PCIe Gen4 WC buffers -> 119us vs 156us @ M=192!)
-        P2pPtrs4 p4{{s3_bufs_0[0], s3_bufs_0[1], s3_bufs_0[2], s3_bufs_0[3]}};
-        P2pEpoch* ep = reinterpret_cast<P2pEpoch*>(d_seq_counter + 80);
-        if (f32_in) {
-            p2p_v12_ring_i6_mhc_kernel<true><<<blks, 160, 0, stream>>>(
-                p4, local_in_bf16,
-                reinterpret_cast<const __nv_bfloat16*>(residual_h4),
-                post_mix, comb_mix, next_pre_mix,
-                reinterpret_cast<const __nv_bfloat16*>(next_norm_w_bf16),
-                reinterpret_cast<__nv_bfloat16*>(out_h4),
-                reinterpret_cast<__nv_bfloat16*>(out_x_norm),
-                out_h4_sqrsum_opt, ep, rank, M, eps
-            );
-        } else {
-            p2p_v12_ring_i6_mhc_kernel<false><<<blks, 160, 0, stream>>>(
-                p4, local_in_bf16,
-                reinterpret_cast<const __nv_bfloat16*>(residual_h4),
-                post_mix, comb_mix, next_pre_mix,
-                reinterpret_cast<const __nv_bfloat16*>(next_norm_w_bf16),
-                reinterpret_cast<__nv_bfloat16*>(out_h4),
-                reinterpret_cast<__nv_bfloat16*>(out_x_norm),
-                out_h4_sqrsum_opt, ep, rank, M, eps
-            );
-        }
-        return (int)cudaGetLastError();
-    }
+    // All M=1..144 dispatch to 0-ULP Exact BF16 2-Hop Butterfly (zero INT6 quantization, 0-ULP TP4 rank agreement),
+    // followed by exact FP32 mHC post-combine + pre-RMSNorm!
     int rc = f32_in
         ? p2p_allreduce_v5_dispatch<true>(
             rank, local_in_bf16, s1_bufs_0, s1_bufs_1, s2_bufs_0, s2_bufs_1, s3_bufs_0, s3_bufs_1,

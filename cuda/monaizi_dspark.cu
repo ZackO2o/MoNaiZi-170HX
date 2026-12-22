@@ -108,9 +108,9 @@ __global__ void dspark_kv_norm_rope_qdq_scatter_kernel(
 
     const int pos = __ldg(positions + row);
     if (tid < 32) {
-        const float angle = static_cast<float>(pos) * __ldg(freqs32 + tid);
-        float sn, cs;
-        sincosf(angle, &sn, &cs);
+        double sd, cd;
+        sincos(static_cast<double>(pos) * static_cast<double>(__ldg(freqs32 + tid)), &sd, &cd);
+        float sn = static_cast<float>(sd), cs = static_cast<float>(cd);
         __nv_bfloat162* p2 = reinterpret_cast<__nv_bfloat162*>(sm_x + (kHeadDim - 64)) + tid;
         const float2 fv = __bfloat1622float2(*p2);
         *p2 = __floats2bfloat162_rn(fv.x * cs - fv.y * sn, fv.x * sn + fv.y * cs);
@@ -249,9 +249,9 @@ __global__ void dspark_bidir_flash_attn_kernel(
         const int pair_base = (d_base - (kHeadDim - 64)) >> 1;
         #pragma unroll
         for (int p = 0; p < 8; ++p) {
-            const float angle = static_cast<float>(pos) * __ldg(freqs32 + pair_base + p);
-            float sn, cs;
-            sincosf(angle, &sn, &cs);
+            double sd, cd;
+            sincos(static_cast<double>(pos) * static_cast<double>(__ldg(freqs32 + pair_base + p)), &sd, &cd);
+            float sn = static_cast<float>(sd), cs = static_cast<float>(cd);
             const float x0 = o_acc[2 * p + 0];
             const float x1 = o_acc[2 * p + 1];
             // Inverse RoPE: conj(cos + i sin) = cos - i sin -> (x0*cs + x1*sn, -x0*sn + x1*cs)
@@ -447,8 +447,9 @@ dspark_bidir_flash_attn_wmma_gqa16_kernel(
         float y1 = o_acc[nt][3] * inv8;
         if (wid == 7) {
             const int p = (d0 - 448) >> 1;
-            float s, cs;
-            sincosf(fpos * __ldg(freqs32 + p), &s, &cs);
+            double sd, cd;
+            sincos(static_cast<double>(fpos) * static_cast<double>(__ldg(freqs32 + p)), &sd, &cd);
+            float s = static_cast<float>(sd), cs = static_cast<float>(cd);
             float rx0 = x0 * cs + x1 * s, rx1 = -x0 * s + x1 * cs;
             float ry0 = y0 * cs + y1 * s, ry1 = -y0 * s + y1 * cs;
             x0 = rx0; x1 = rx1; y0 = ry0; y1 = ry1;
