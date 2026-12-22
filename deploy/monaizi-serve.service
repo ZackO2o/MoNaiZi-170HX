@@ -1,0 +1,29 @@
+[Unit]
+Description=MoNaiZi 1.0.0 Pure Rust + CUDA sm_80 Inference Engine (Lossless DeepSeek-V4.1-Flash-1214 on 4x CMP 170HX)
+After=network.target monaizi-hw-tune.service
+Wants=monaizi-hw-tune.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/MoNaiZi
+Environment="LD_LIBRARY_PATH=/usr/local/cuda/lib64"
+Environment="CUDA_MODULE_LOADING=EAGER"
+Environment="RUST_LOG=info"
+# Pure lossless official weights by default. To preload a runtime LoRA adapter, add:
+#   --lora /var/lib/monaizi/loras/<adapter_dir> --lora-scale 1.0
+ExecStart=/root/MoNaiZi/target/release/monaizi serve \
+  --model-dir /data/models/DeepSeek-V4.1-Flash-1214 \
+  --host 0.0.0.0 \
+  --port 8100 \
+  --model-name DeepSeek-V4.1-Flash-1214-170HX \
+  --max-chunk 10496 \
+  --max-slots 32 \
+  --max-comp-len 1048576
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

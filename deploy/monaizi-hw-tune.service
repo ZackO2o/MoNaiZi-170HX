@@ -1,0 +1,21 @@
+[Unit]
+Description=MoNaiZi 1.0.0 4x CMP 170HX Production HW Tune (Persistence, SM 1410MHz, ACS-Off under iommu=pt, Explicit-BDF HBM2e NDIV, MaxReadReq=4096B, EPYC Perf)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# NOTE: Update the example PCI BDFs (0000:21/22/a1/c1:00.0) in the hbm_mclk line below
+# to match your own `lspci -D -d 10de:` addresses before enabling this unit.
+ExecStart=/usr/bin/nvidia-smi -pm 1
+ExecStart=/usr/bin/nvidia-smi -lgc 1410,1410
+ExecStart=/bin/bash -c "if grep -qw 'iommu=pt' /proc/cmdline; then for g in $(lspci -D -d 10de: | awk '{print $1}'); do p=$(basename $(dirname $(readlink -f /sys/bus/pci/devices/$g))); setpci -s \"$p\" ECAP_ACS+0x6.w=0000 2>/dev/null || true; done; fi"
+ExecStart=/bin/bash -c "if grep -qw 'iomem=relaxed' /proc/cmdline && [ -x /usr/local/bin/hbm_mclk ]; then /usr/local/bin/hbm_mclk -b 0000:21:00.0 set 68; /usr/local/bin/hbm_mclk -b 0000:22:00.0 set 64; /usr/local/bin/hbm_mclk -b 0000:a1:00.0 set 68; /usr/local/bin/hbm_mclk -b 0000:c1:00.0 set 68; fi"
+ExecStart=/bin/bash -c "for bdf in $(lspci -D -d 10de: | awk '{print $1}'); do setpci -s \"$bdf\" CAP_EXP+08.w=5000:7000; done"
+ExecStart=/usr/bin/cpupower frequency-set -g performance
+ExecStart=/bin/bash -c "for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do [ -w \"$f\" ] && echo 1 > \"$f\"; done"
+ExecStart=/usr/sbin/sysctl -w vm.swappiness=1 vm.vfs_cache_pressure=50 vm.min_free_kbytes=524288 vm.dirty_bytes=268435456 vm.dirty_background_bytes=67108864 kernel.numa_balancing=0
+ExecStart=/bin/bash -c "if command -v nvme >/dev/null 2>&1; then for d in /dev/nvme[0-9]; do [ -e \"$d\" ] && nvme set-feature \"$d\" -f 0x0c -v 0 2>/dev/null || true; done; fi"
+
+[Install]
+WantedBy=multi-user.target

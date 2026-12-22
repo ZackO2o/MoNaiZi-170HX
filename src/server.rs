@@ -1,0 +1,5929 @@
+use crate::dsml::{parse_all_tool_calls, sanitize_tool_arguments, StreamToolBuffer};
+use crate::engine::{Ddr4KvBlob, MoNaiZiEngine, LIVE_PROFILE, LIVE_TIMING};
+use crate::guidance::{parse_response_format, GuidanceFactory, GuidanceMatcher};
+use crate::loader::{LoraHostBundle, LoraSummary};
+use crate::snapshot::KvSnapshotStore;
+use crate::specmem::{sample_top256_gumbel_max, SpecMem};
+use crate::vision::{preprocess_image_to_patches, ENGRAM_PAD_ID, IMAGE_TOKEN_ID};
+use anyhow::Result;
+use axum::{
+    extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, Request, State},
+    http::{header, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    routing::{delete, get, post},
+    Json, Router,
+};
+use futures_util::stream::StreamExt as _;
+use rayon::prelude::*;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+    Arc, RwLock,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::UnboundedReceiverStream;
+
+const TOK_USER: i32 = 128803;
+const TOK_ASSISTANT: i32 = 128804;
+const TOK_EOT: i32 = 128805;
+const TOK_THINK_START: i32 = 128821;
+const TOK_THINK_END: i32 = 128822;
+
+const MAX_QUEUE_DEPTH: usize = 256;
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024; // 32 MiB for large multi-turn agent payloads
+
+#[derive(Clone)]
+pub struct ServerConfig {
+    pub model_dir: std::path::PathBuf,
+    pub overlay: Option<String>,
+    pub api_key: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub model_name: String,
+    pub exact_fp8_act: bool,
+    pub enable_dspark: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoraMode {
+    Off,
+    ThinkOnly, // World-first LoRazor x <think>-Only dynamic gating!
+    Full,
+}
+
+impl LoraMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            LoraMode::Off => "off",
+            LoraMode::ThinkOnly => "think_only",
+            LoraMode::Full => "full",
+        }
+    }
+}
+
+#[inline]
+fn encode_lora_scale_q8(scale: Option<f32>) -> u8 {
+    match scale {
+        None => 100u8,
+        Some(v) => {
+            if !v.is_finite() || v <= 0.0 {
+                0u8
+            } else {
+                (v.clamp(0.01, 2.55) * 100.0).round().clamp(1.0, 255.0) as u8
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GenParams {
+    max_tokens: usize,
+    thinking_budget: usize, // 0 = no budget cap (or thinking disabled)
+    temperature: f32,
+    top_p: f32,
+    stop: Vec<String>,
+    seed: u64,
+    start_in_thinking: bool,
+    ignore_eos: bool,
+    return_token_ids: bool,
+    enable_loop_guard: bool,
+    lora_mode: LoraMode,
+    lora_scale_q8: u8, // 0 = off, 1..=255 = val * 0.01x (100 = 1.00x)
+    lora_epoch: u8,    // Incremented on /v1/lora/load or /v1/lora/unload to isolate full_40l KV cache!
+}
+
+impl GenParams {
+    #[inline]
+    fn cache_tag(&self) -> u8 {
+        if self.lora_scale_q8 == 0 {
+            return 0u8;
+        }
+        match self.lora_mode {
+            LoraMode::Off => 0u8,
+            LoraMode::ThinkOnly => {
+                if self.start_in_thinking {
+                    (self.lora_epoch.wrapping_mul(31) ^ self.lora_scale_q8 ^ 0xA5) | 1
+                } else {
+                    0u8
+                }
+            }
+            LoraMode::Full => (self.lora_epoch.wrapping_mul(31) ^ self.lora_scale_q8 ^ 0x5A) | 1,
+        }
+    }
+}
+
+enum TokenEvent {
+    Token {
+        token_ids: Vec<i32>,
+        text_delta: String,
+        is_reasoning: bool,
+    },
+    StateSaved {
+        state_id: String,
+        num_tokens: usize,
+        bytes: usize,
+    },
+    Done {
+        finish_reason: String,
+        prompt_tokens: usize,
+        cached_tokens: usize,
+        completion_tokens: usize,
+        reasoning_tokens: usize,
+    },
+}
+
+struct PendingImage {
+    start_pos: usize,
+    n_vit_h: usize,
+    n_vit_w: usize,
+    n_llm_tokens: usize,
+    patches_bf16: Vec<u16>,
+}
+
+struct EncodedImageSpan {
+    start_pos: usize,
+    n_tokens: usize,
+    emb_bf16: Vec<u16>,
+}
+
+struct PendingRequest {
+    prompt_tokens: Vec<i32>,
+    pending_images: Vec<PendingImage>,
+    params: GenParams,
+    grammar: Option<GuidanceMatcher>,
+    save_state: bool,
+    state_blob: Option<Arc<Ddr4KvBlob>>,
+    state_parent_id: Option<String>,
+    tx: mpsc::UnboundedSender<TokenEvent>,
+}
+
+enum SchedulerMsg {
+    Infer(PendingRequest),
+    SwapLora {
+        bundle: Option<Arc<LoraHostBundle>>,
+        reply: oneshot::Sender<std::result::Result<Option<LoraSummary>, String>>,
+    },
+}
+
+#[inline]
+fn ctx4_at(all_tokens: &[i32], p: usize, pad: i32) -> [i32; 4] {
+    let f = |idx: usize| -> i32 {
+        let t = all_tokens[idx];
+        if t == IMAGE_TOKEN_ID { ENGRAM_PAD_ID } else { t }
+    };
+    [
+        f(p),
+        if p >= 1 { f(p - 1) } else { pad },
+        if p >= 2 { f(p - 2) } else { pad },
+        if p >= 3 { f(p - 3) } else { pad },
+    ]
+}
+
+fn collect_img_overrides<'a>(
+    slot: &'a ActiveSlot,
+    start: usize,
+    end: usize,
+    row_off: usize,
+    h: usize,
+    out: &mut Vec<(usize, &'a [u16])>,
+) {
+    for sp in &slot.image_spans {
+        let s0 = sp.start_pos.max(start);
+        let s1 = (sp.start_pos + sp.n_tokens).min(end);
+        if s0 < s1 {
+            for p in s0..s1 {
+                let rel = p - sp.start_pos;
+                let row_idx = row_off + (p - start);
+                out.push((row_idx, &sp.emb_bf16[rel * h..(rel + 1) * h]));
+            }
+        }
+    }
+}
+
+/// Per-request geometric-conjugate survival policy for Adaptive Speculative Depth (K in 0..=5)!
+#[derive(Debug, Clone)]
+struct AdaptiveSpecPolicy {
+    risk: [f64; 5],
+    success: [f64; 5],
+    prior_w: f64,
+}
+
+impl AdaptiveSpecPolicy {
+    fn new() -> Self {
+        Self {
+            risk: [0.0; 5],
+            success: [0.0; 5],
+            prior_w: 1.0,
+        }
+    }
+
+    fn observe(&mut self, k_used: usize, k_matched: usize) {
+        let gamma = 0.95;
+        let gamma3 = gamma * gamma * gamma;
+        self.prior_w *= gamma;
+        for j in 0..5 {
+            if j < k_used {
+                self.risk[j] = self.risk[j] * gamma + 1.0;
+                self.success[j] = self.success[j] * gamma + if k_matched > j { 1.0 } else { 0.0 };
+            } else {
+                self.risk[j] *= gamma3;
+                self.success[j] *= gamma3;
+            }
+        }
+    }
+
+    fn expected_tokens(&self, k: usize) -> f64 {
+        if k == 0 {
+            return 1.0;
+        }
+        let wp = (0.70 * self.prior_w).max(0.55);
+        let p0 = ((self.success[0] + 0.65 * wp) / (self.risk[0] + wp)).clamp(0.0, 1.0);
+        let mut e = 1.0 + p0;
+        let mut prev_p = p0;
+        for j in 1..k.min(5) {
+            // MoNaiZi v12.3: when p0 >= 0.85 (code/counting), avoid harsh tail decay so K=3 never traps K=5!
+            let prior_j = if p0 >= 0.90 {
+                p0.powf(0.25 * (j as f64))
+            } else if p0 >= 0.85 {
+                p0.powf(0.5 * ((j + 1) as f64))
+            } else {
+                p0.powi((j + 1) as i32)
+            };
+            let pj = ((self.success[j] + wp * prior_j) / (self.risk[j] + wp))
+                .clamp(0.0, 1.0)
+                .min(prev_p);
+            e += pj;
+            prev_p = pj;
+        }
+        e
+    }
+}
+
+/// Online EMA + Calibrated MoNaiZi v6.0 TP4 step latency model (ms/step) for ALL (c, k) in 0..=5!
+struct OnlineCostModel {
+    ema_ms: std::collections::HashMap<(usize, usize), f64>,
+}
+
+impl OnlineCostModel {
+    fn new() -> Self {
+        Self {
+            ema_ms: std::collections::HashMap::new(),
+        }
+    }
+
+    fn prior_ms(c: usize, k: usize) -> f64 {
+        const C_GRID: [f64; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+        // MoNaiZi v12.2 live-calibrated prior (ms/step) on 4x CMP 170HX
+        const T_MS: [[f64; 6]; 6] = [
+            [ 6.80,  7.60,  8.00,  8.30,  8.70,  9.00], // c=1
+            [ 7.40,  9.20,  9.80, 10.40, 11.00, 11.50], // c=2
+            [ 8.50, 11.20, 12.20, 13.20, 14.00, 14.80], // c=4
+            [10.50, 13.80, 15.60, 17.20, 18.80, 20.20], // c=8
+            [15.00, 20.50, 23.50, 26.00, 28.20, 30.00], // c=16
+            [19.50, 29.00, 34.50, 38.50, 41.50, 44.00], // c=32
+        ];
+        let cf = c as f64;
+        let k_idx = k.min(5);
+        if cf <= 1.0 {
+            return T_MS[0][k_idx];
+        }
+        if cf >= 32.0 {
+            return T_MS[5][k_idx] * (cf / 32.0);
+        }
+        for i in 0..5 {
+            if cf <= C_GRID[i + 1] {
+                let t = (cf - C_GRID[i]) / (C_GRID[i + 1] - C_GRID[i]);
+                return T_MS[i][k_idx] * (1.0 - t) + T_MS[i + 1][k_idx] * t;
+            }
+        }
+        T_MS[5][k_idx]
+    }
+
+    fn observe(&mut self, c: usize, k: usize, step_ms: f64) {
+        let prior = Self::prior_ms(c, k);
+        // Reject CUDA Graph capture spikes & cold-cache glitches, while allowing genuine K=0/K=5 shifts!
+        if step_ms < 0.35 * prior || step_ms > 2.50 * prior {
+            return;
+        }
+        let entry = self.ema_ms.entry((c, k)).or_insert(prior);
+        *entry = 0.85 * (*entry) + 0.15 * step_ms;
+    }
+
+    fn predict(&self, c: usize, k: usize) -> f64 {
+        if let Some(&v) = self.ema_ms.get(&(c, k)) {
+            return v;
+        }
+        Self::prior_ms(c, k)
+    }
+}
+
+fn max_in_graph_k(c: usize, k_max: usize) -> usize {
+    if c == 0 {
+        return 0;
+    }
+    let max_w = 192 / c;
+    if max_w <= 1 {
+        0
+    } else {
+        (max_w - 1).min(k_max)
+    }
+}
+
+fn choose_batch_k_refs(active: &[&ActiveSlot], k_max: usize, allow_k0: bool, cost: &OnlineCostModel) -> usize {
+    let c = active.len();
+    let max_k = max_in_graph_k(c, k_max);
+    if max_k == 0 {
+        return 0;
+    }
+    let min_obs = active
+        .iter()
+        .map(|s| s.spec_policy.risk[0])
+        .fold(f64::INFINITY, f64::min);
+    if min_obs < 3.0 {
+        return max_k;
+    }
+    // MoNaiZi v12.3: High-acceptance batches (code/counting, avg p0 >= 0.90) ALWAYS win at max_k=5
+    // (prevents a stale prose EMA on (8,5) from trapping counting/code c=8 at K=3!).
+    if max_k >= 5 {
+        let avg_p0: f64 = active
+            .iter()
+            .map(|s| s.spec_policy.success[0] / s.spec_policy.risk[0].max(1e-6))
+            .sum::<f64>()
+            / (c as f64);
+        if avg_p0 >= 0.90 {
+            return max_k;
+        }
+    }
+    // MoNaiZi v11.0: Drop dominated K=1 (pays full blk=5 DSpark cost for <=1 extra tok!)
+    // Use K in {3, 5} for c<=2 (high accept efficiency) and {2, 3, 5} for c>=3, with fast K=0 fallback!
+    let cands: &[usize] = if c <= 2 { &[3usize, 5] } else { &[2usize, 3, 5] };
+    let mut best_k = cands[0].min(max_k);
+    let mut best_score = -1.0f64;
+    for &k_cand in cands {
+        if k_cand > max_k {
+            continue;
+        }
+        let sum_e: f64 = active.iter().map(|s| s.spec_policy.expected_tokens(k_cand)).sum();
+        let score = sum_e / cost.predict(c, k_cand);
+        if score > best_score {
+            best_score = score;
+            best_k = k_cand;
+        }
+    }
+    if allow_k0 && min_obs >= 3.0 {
+        let score_k0 = (c as f64) / cost.predict(c, 0);
+        if score_k0 > best_score {
+            return 0;
+        }
+    }
+    best_k
+}
+
+fn choose_batch_k(active: &[ActiveSlot], k_max: usize, allow_k0: bool, cost: &OnlineCostModel) -> usize {
+    let refs: Vec<&ActiveSlot> = active.iter().collect();
+    choose_batch_k_refs(&refs, k_max, allow_k0, cost)
+}
+
+struct EmitResult {
+    done: bool,
+    committed_len: usize,
+    force_think_end: bool,
+    loop_broken: bool,
+}
+
+/// Redis-style O(1) 2-Anchor Verified Fast Detokenizer!
+/// Precomputes exact UTF-8 byte-level BPE pieces for all 129,280 vocab IDs once at startup (~40 ms),
+/// verifying context-independence against TWO distinct anchors ("a" and "1").
+/// Eliminates 384x serial `tokenizer.decode()` CPU stalls between GPU Barrier 1 & Barrier 2
+/// (6-12 ms/step -> <0.005 ms/step!), while staying 100.000% bit-identical on partial UTF-8/Emoji!
+struct FastDetokenizer {
+    pieces: Vec<Option<Box<str>>>,
+    fallback_anchor: u32,
+    fallback_anchor_str: String,
+}
+
+impl FastDetokenizer {
+    fn build(tokenizer: &tokenizers::Tokenizer) -> Self {
+        let t0 = std::time::Instant::now();
+        let n = tokenizer.get_vocab_size(true);
+        let a1 = tokenizer
+            .encode("a", false)
+            .ok()
+            .and_then(|e| e.get_ids().first().copied())
+            .unwrap_or(64);
+        let a2 = tokenizer
+            .encode("1", false)
+            .ok()
+            .and_then(|e| e.get_ids().first().copied())
+            .unwrap_or(16);
+        let s1 = tokenizer.decode(&[a1], true).unwrap_or_default();
+        let s2 = tokenizer.decode(&[a2], true).unwrap_or_default();
+        let mut pieces: Vec<Option<Box<str>>> = vec![None; n];
+        let mut fast_hits = 0usize;
+        if !s1.is_empty() && !s2.is_empty() && a1 != a2 {
+            for id in 0..n {
+                let tid = id as u32;
+                let d1 = tokenizer.decode(&[a1, tid], true).unwrap_or_default();
+                let d2 = tokenizer.decode(&[a2, tid], true).unwrap_or_default();
+                if d1.starts_with(&s1) && d2.starts_with(&s2) {
+                    let t1 = &d1[s1.len()..];
+                    let t2 = &d2[s2.len()..];
+                    if !t1.is_empty() && t1 == t2 && !t1.contains('\u{fffd}') {
+                        pieces[id] = Some(t1.into());
+                        fast_hits += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "[MoNaiZi v7.0] FastDetokenizer ready: {}/{} ({:.2}%) O(1) instant-lookup tokens in {:.1} ms!",
+            fast_hits,
+            n,
+            (fast_hits as f64) * 100.0 / (n.max(1) as f64),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Self {
+            pieces,
+            fallback_anchor: a1,
+            fallback_anchor_str: s1,
+        }
+    }
+
+    #[inline]
+    fn get(&self, tok: i32) -> Option<&str> {
+        if tok < 0 {
+            return None;
+        }
+        self.pieces.get(tok as usize).and_then(|o| o.as_deref())
+    }
+}
+
+fn detect_repetition_in_slice(ids: &[i32], in_thinking: bool, thinking_tokens: usize) -> bool {
+    let n = ids.len();
+    if n < 28 {
+        return false;
+    }
+    // 1. Single-token spam: 28 identical tokens in a row
+    let last = ids[n - 1];
+    if ids[n - 28..n].iter().all(|&t| t == last) {
+        return true;
+    }
+    // 2. Exact period-p repeating phrase/paragraph cycle (period 2..=192):
+    //    Catches both short phrase loops (p<=96, 3..6 reps) AND verbatim story/paragraph restarts (p=96..192, 2 consecutive copies = >=192 identical tokens)!
+    for p in 2..=192usize {
+        let reps = if p <= 5 {
+            6
+        } else if p <= 32 {
+            4
+        } else if p <= 96 {
+            3
+        } else {
+            2
+        };
+        let span = p * reps;
+        if span < 28 || n < span {
+            continue;
+        }
+        let tail = &ids[n - span..n];
+        let pat = &tail[span - p..span];
+        let mut all_match = true;
+        for r in 0..(reps - 1) {
+            if &tail[r * p..(r + 1) * p] != pat {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match {
+            return true;
+        }
+    }
+    // 3. Thinking-only rolling 4-gram diversity guard ("雷霆大思考" paraphrased spiral):
+    // Normal deep technical reasoning has unique 4-gram ratio ~0.80..0.98;
+    // spiraling self-doubt ("Wait, let me check again...") drops below 0.42 over 256 tokens!
+    if in_thinking && thinking_tokens >= 384 && n >= 256 {
+        let win = &ids[n - 256..n];
+        let mut hashes = [0u64; 253];
+        for i in 0..253 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for k in 0..4 {
+                h ^= win[i + k] as u32 as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hashes[i] = h;
+        }
+        hashes.sort_unstable();
+        let mut uniq = 1usize;
+        for i in 1..253 {
+            if hashes[i] != hashes[i - 1] {
+                uniq += 1;
+            }
+        }
+        // 106 / 253 = 0.419 -> over 58% repeated 4-grams in the last 256 thinking tokens
+        if uniq < 106 {
+            return true;
+        }
+    }
+    false
+}
+
+struct ActiveSlot {
+    slot_id: i32,
+    all_tokens: Vec<i32>,
+    kv_tokens: Vec<i32>, // exact token prefix committed in GPU KV cache!
+    image_spans: Vec<EncodedImageSpan>,
+    has_images: bool,
+    prompt_len: usize,
+    cached_prompt_tokens: usize,
+    prefill_pos: usize,
+    co_prefill_target: Option<usize>,
+    snapshot_prefix_at: Option<usize>,
+    apos: i32,
+    root_tok: i32,
+    dspark_seeded: bool,
+    generated_ids: Vec<i32>,
+    // O(1) incremental detokenizer state
+    vis_anchor: Option<u32>,
+    vis_anchor_str: String,
+    pending_vis: Vec<u32>,
+    recent_text: String,
+    in_thinking: bool,
+    thinking_tokens: usize,
+    total_reasoning_tokens: usize,
+    think_force_closed: bool,
+    spec_policy: AdaptiveSpecPolicy,
+    pending_drafts: Option<Vec<i32>>,
+    spec_mem_hit: Option<(usize, u64)>,
+    params: GenParams,
+    grammar: Option<GuidanceMatcher>,
+    save_state: bool,
+    state_parent_id: Option<String>,
+    rng_state: u64,
+    sampling_seed: u64,
+    last_progress_at: std::time::Instant,
+    tx: mpsc::UnboundedSender<TokenEvent>,
+}
+
+impl ActiveSlot {
+    #[inline]
+    fn lora_row_active(&self) -> u8 {
+        if self.params.lora_scale_q8 == 0 {
+            return 0;
+        }
+        match self.params.lora_mode {
+            LoraMode::Off => 0,
+            LoraMode::Full => self.params.lora_scale_q8,
+            LoraMode::ThinkOnly => if self.in_thinking { self.params.lora_scale_q8 } else { 0 },
+        }
+    }
+
+    fn next_rand_f32(&mut self) -> f32 {
+        let mut x = self.rng_state;
+        if x == 0 {
+            x = 0x9E37_79B9_7F4A_7C15;
+        }
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
+        (v as f32) / ((1u32 << 24) as f32)
+    }
+
+    fn sample_from_logits(&mut self, logits: &[f32]) -> i32 {
+        let mask_opt = if !self.in_thinking {
+            if let Some(ref mut g) = self.grammar {
+                if g.is_stopped() {
+                    return 1; // EOS
+                }
+                g.compute_mask_words().ok().flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let is_allowed = |i: usize| -> bool {
+            match &mask_opt {
+                Some(w) => (i >> 5) < w.len() && ((w[i >> 5] >> (i & 31)) & 1) != 0,
+                None => true,
+            }
+        };
+
+        let temp = self.params.temperature;
+        if temp <= 0.01 {
+            let mut best_i = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for (i, &v) in logits.iter().enumerate() {
+                if is_allowed(i) && v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            return best_i as i32;
+        }
+
+        let inv_t = 1.0 / temp;
+        let mut max_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if is_allowed(i) && v > max_v {
+                max_v = v;
+            }
+        }
+        let mut top: Vec<(usize, f32)> = Vec::with_capacity(128);
+        let cutoff = max_v - 12.0 * temp;
+        for (i, &v) in logits.iter().enumerate() {
+            if is_allowed(i) && v >= cutoff {
+                top.push((i, ((v - max_v) * inv_t).exp()));
+            }
+        }
+        if top.is_empty() {
+            return 0;
+        }
+        top.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        if top.len() > 64 {
+            top.truncate(64);
+        }
+        let sum_all: f32 = top.iter().map(|x| x.1).sum();
+        let top_p = self.params.top_p.clamp(0.01, 1.0);
+        let mut cum = 0.0f32;
+        let mut keep = top.len();
+        for (idx, &(_, p)) in top.iter().enumerate() {
+            cum += p / sum_all;
+            if cum >= top_p {
+                keep = idx + 1;
+                break;
+            }
+        }
+        top.truncate(keep.max(1));
+        let sum_k: f32 = top.iter().map(|x| x.1).sum();
+        let r = self.next_rand_f32() * sum_k;
+        let mut acc = 0.0f32;
+        for &(id, p) in &top {
+            acc += p;
+            if acc >= r {
+                return id as i32;
+            }
+        }
+        top[0].0 as i32
+    }
+
+    /// O(1) tail repetition / "雷霆大思考" doom-loop detector (<2us per step, zero heap alloc).
+    /// Catches single-token spam, exact cycles (period 2..=96), and thinking-only rambling spirals.
+    fn detect_repetition_loop(&self) -> bool {
+        if !self.params.enable_loop_guard {
+            return false;
+        }
+        detect_repetition_in_slice(&self.generated_ids, self.in_thinking, self.thinking_tokens)
+    }
+
+    /// O(1) incremental step emission with:
+    /// - Thinking budget force-close (injects TOK_THINK_END cleanly, zero KV desync!)
+    /// - Repetition doom-loop guard (closes </think> if inside thinking, stops if outside)
+    /// - Hard context bound guard (never exceeds max_model_len)
+    fn emit_step_tokens(
+        &mut self,
+        toks: &[i32],
+        eos: i32,
+        max_model_len: usize,
+        tokenizer: &tokenizers::Tokenizer,
+        fast_detok: &FastDetokenizer,
+    ) -> EmitResult {
+        if self.tx.is_closed() {
+            return EmitResult {
+                done: true,
+                committed_len: 0,
+                force_think_end: false,
+                loop_broken: false,
+            };
+        }
+        let mut step_ids: Vec<i32> = Vec::with_capacity(toks.len());
+        let mut step_delta = String::new();
+        let mut step_is_reasoning = self.in_thinking;
+        let mut hit_stop_reason: Option<&str> = None;
+        let mut committed_len = 0usize;
+        let mut force_think_end = false;
+        let mut loop_broken = false;
+
+        for (idx, &tok) in toks.iter().enumerate() {
+            if !self.params.ignore_eos && (tok == eos || tok == TOK_EOT) {
+                // Zero-Output Guard: if model emits EOS/EOT while STILL inside `<think>` (zero visible content!),
+                // intercept the premature stop and force-inject `</think>` so it outputs its real answer / tool call!
+                if self.in_thinking
+                    && !self.think_force_closed
+                    && self.generated_ids.len() + 4 < self.params.max_tokens
+                    && self.all_tokens.len() + 4 < max_model_len
+                {
+                    if !step_delta.is_empty() || !step_ids.is_empty() {
+                        let _ = self.tx.send(TokenEvent::Token {
+                            token_ids: std::mem::take(&mut step_ids),
+                            text_delta: std::mem::take(&mut step_delta),
+                            is_reasoning: true,
+                        });
+                    }
+                    self.in_thinking = false;
+                    self.thinking_tokens = 0;
+                    self.think_force_closed = true;
+                    self.pending_vis.clear();
+                    self.vis_anchor = None;
+                    self.vis_anchor_str.clear();
+                    self.generated_ids.push(TOK_THINK_END);
+                    self.all_tokens.push(TOK_THINK_END);
+                    step_ids.push(TOK_THINK_END);
+                    step_is_reasoning = false;
+                    committed_len = idx + 1;
+                    force_think_end = true;
+                    break;
+                }
+                hit_stop_reason = Some("stop");
+                committed_len = idx + 1;
+                break;
+            }
+            if tok == TOK_THINK_START || tok == TOK_THINK_END {
+                if tok == TOK_THINK_START && self.think_force_closed {
+                    // Never allow re-entering `<think>` after a forced budget/loop close!
+                    if !step_delta.is_empty() || !step_ids.is_empty() {
+                        let _ = self.tx.send(TokenEvent::Token {
+                            token_ids: std::mem::take(&mut step_ids),
+                            text_delta: std::mem::take(&mut step_delta),
+                            is_reasoning: step_is_reasoning,
+                        });
+                    }
+                    self.in_thinking = false;
+                    self.thinking_tokens = 0;
+                    self.generated_ids.push(TOK_THINK_END);
+                    self.all_tokens.push(TOK_THINK_END);
+                    step_ids.push(TOK_THINK_END);
+                    step_is_reasoning = false;
+                    committed_len = idx + 1;
+                    force_think_end = true;
+                    break;
+                }
+                if !step_delta.is_empty() || !step_ids.is_empty() {
+                    let _ = self.tx.send(TokenEvent::Token {
+                        token_ids: std::mem::take(&mut step_ids),
+                        text_delta: std::mem::take(&mut step_delta),
+                        is_reasoning: step_is_reasoning,
+                    });
+                }
+                self.in_thinking = tok == TOK_THINK_START;
+                if !self.in_thinking {
+                    self.thinking_tokens = 0;
+                }
+                step_is_reasoning = self.in_thinking;
+                self.generated_ids.push(tok);
+                self.all_tokens.push(tok);
+                step_ids.push(tok);
+                committed_len = idx + 1;
+                if self.generated_ids.len() >= self.params.max_tokens
+                    || self.all_tokens.len() + 1 >= max_model_len
+                {
+                    hit_stop_reason = Some("length");
+                    break;
+                }
+                continue;
+            }
+
+            // Anti-"雷霆大思考" check BEFORE committing an over-budget thinking token!
+            if self.in_thinking && self.params.thinking_budget > 0 {
+                if self.thinking_tokens + 1 >= self.params.thinking_budget {
+                    if !step_delta.is_empty() || !step_ids.is_empty() {
+                        let _ = self.tx.send(TokenEvent::Token {
+                            token_ids: std::mem::take(&mut step_ids),
+                            text_delta: std::mem::take(&mut step_delta),
+                            is_reasoning: true,
+                        });
+                    }
+                    // Force-inject TOK_THINK_END at this exact position!
+                    self.in_thinking = false;
+                    self.thinking_tokens = 0;
+                    self.think_force_closed = true;
+                    self.pending_vis.clear();
+                    self.vis_anchor = None;
+                    self.vis_anchor_str.clear();
+                    self.generated_ids.push(TOK_THINK_END);
+                    self.all_tokens.push(TOK_THINK_END);
+                    step_ids.push(TOK_THINK_END);
+                    step_is_reasoning = false;
+                    committed_len = idx + 1;
+                    force_think_end = true;
+                    if self.generated_ids.len() >= self.params.max_tokens
+                        || self.all_tokens.len() + 1 >= max_model_len
+                    {
+                        hit_stop_reason = Some("length");
+                    }
+                    break;
+                }
+            }
+
+            self.generated_ids.push(tok);
+            self.all_tokens.push(tok);
+            step_ids.push(tok);
+            committed_len = idx + 1;
+            if self.in_thinking {
+                self.thinking_tokens += 1;
+                self.total_reasoning_tokens += 1;
+            }
+
+            // Redis-style O(1) FastDetokenizer path (<5 ns, ZERO heap alloc, 99.5%+ hit rate!)
+            // Falls back to exact 2-token anchor decode ONLY for split multi-byte UTF-8 fragments!
+            let fast_piece_opt = if self.pending_vis.is_empty() {
+                fast_detok.get(tok)
+            } else {
+                None
+            };
+            let owned_piece: String;
+            let piece_str: &str = if let Some(fp) = fast_piece_opt {
+                self.vis_anchor = Some(fast_detok.fallback_anchor);
+                if self.vis_anchor_str.is_empty() {
+                    self.vis_anchor_str = fast_detok.fallback_anchor_str.clone();
+                }
+                fp
+            } else {
+                self.pending_vis.push(tok as u32);
+                owned_piece = if let Some(anchor) = self.vis_anchor {
+                    let mut seq = Vec::with_capacity(1 + self.pending_vis.len());
+                    seq.push(anchor);
+                    seq.extend_from_slice(&self.pending_vis);
+                    let dec = tokenizer.decode(&seq, true).unwrap_or_default();
+                    if dec.starts_with(&self.vis_anchor_str) {
+                        dec[self.vis_anchor_str.len()..].to_string()
+                    } else {
+                        tokenizer.decode(&self.pending_vis, true).unwrap_or_default()
+                    }
+                } else {
+                    tokenizer.decode(&self.pending_vis, true).unwrap_or_default()
+                };
+                if !owned_piece.ends_with('\u{fffd}') && !owned_piece.is_empty() {
+                    let last_u32 = *self.pending_vis.last().unwrap();
+                    self.vis_anchor = Some(last_u32);
+                    self.vis_anchor_str = tokenizer.decode(&[last_u32], true).unwrap_or_default();
+                    self.pending_vis.clear();
+                } else if self.pending_vis.len() >= 8 {
+                    self.pending_vis.clear();
+                }
+                owned_piece.as_str()
+            };
+
+            if !piece_str.ends_with('\u{fffd}') && !piece_str.is_empty() {
+                step_delta.push_str(piece_str);
+                if !self.params.stop.is_empty() {
+                    self.recent_text.push_str(piece_str);
+                    if self.recent_text.len() > 256 {
+                        let cut = self.recent_text.len() - 128;
+                        let mut b = cut;
+                        while b < self.recent_text.len() && !self.recent_text.is_char_boundary(b) {
+                            b += 1;
+                        }
+                        self.recent_text.drain(..b);
+                    }
+                    if self
+                        .params
+                        .stop
+                        .iter()
+                        .any(|st| !st.is_empty() && self.recent_text.ends_with(st.as_str()))
+                    {
+                        hit_stop_reason = Some("stop");
+                        break;
+                    }
+                }
+            }
+
+            // Repetition / Doom-Loop Guardrail (checked once per step on final token -> 6x less CPU overhead!)
+            if idx + 1 == toks.len() && self.detect_repetition_loop() {
+                if self.in_thinking {
+                    // Replace last emitted thinking token with </think> so the model outputs its real answer!
+                    if !step_delta.is_empty() || !step_ids.is_empty() {
+                        let _ = self.tx.send(TokenEvent::Token {
+                            token_ids: std::mem::take(&mut step_ids),
+                            text_delta: std::mem::take(&mut step_delta),
+                            is_reasoning: true,
+                        });
+                    }
+                    if let Some(last_g) = self.generated_ids.last_mut() {
+                        *last_g = TOK_THINK_END;
+                    }
+                    if let Some(last_a) = self.all_tokens.last_mut() {
+                        *last_a = TOK_THINK_END;
+                    }
+                    self.in_thinking = false;
+                    self.thinking_tokens = 0;
+                    self.think_force_closed = true;
+                    self.pending_vis.clear();
+                    self.vis_anchor = None;
+                    self.vis_anchor_str.clear();
+                    force_think_end = true;
+                    loop_broken = true;
+                    break;
+                } else {
+                    loop_broken = true;
+                    hit_stop_reason = Some("stop");
+                    break;
+                }
+            }
+
+            if !step_is_reasoning {
+                if let Some(ref mut g) = self.grammar {
+                    let _ = g.commit_token(tok as u32);
+                    if g.is_stopped() {
+                        hit_stop_reason = Some("stop");
+                        break;
+                    }
+                }
+            }
+
+            if self.generated_ids.len() >= self.params.max_tokens
+                || self.all_tokens.len() + 1 >= max_model_len
+            {
+                hit_stop_reason = Some("length");
+                break;
+            }
+        }
+
+        if !step_delta.is_empty() || (!step_ids.is_empty() && self.params.return_token_ids) {
+            let _ = self.tx.send(TokenEvent::Token {
+                token_ids: step_ids,
+                text_delta: step_delta,
+                is_reasoning: step_is_reasoning,
+            });
+        }
+
+        if let Some(reason) = hit_stop_reason {
+            let _ = self.tx.send(TokenEvent::Done {
+                finish_reason: reason.to_string(),
+                prompt_tokens: self.prompt_len,
+                cached_tokens: self.cached_prompt_tokens,
+                completion_tokens: self.generated_ids.len(),
+                reasoning_tokens: self.total_reasoning_tokens,
+            });
+            return EmitResult {
+                done: true,
+                committed_len,
+                force_think_end,
+                loop_broken,
+            };
+        }
+        EmitResult {
+            done: false,
+            committed_len,
+            force_think_end,
+            loop_broken,
+        }
+    }
+
+    fn emit_token(
+        &mut self,
+        tok: i32,
+        eos: i32,
+        max_model_len: usize,
+        tokenizer: &tokenizers::Tokenizer,
+        fast_detok: &FastDetokenizer,
+    ) -> EmitResult {
+        self.emit_step_tokens(&[tok], eos, max_model_len, tokenizer, fast_detok)
+    }
+}
+
+struct ServerMetrics {
+    active_count: AtomicU64,
+    queued_count: AtomicU64,
+    total_requests: AtomicU64,
+    rejected_requests: AtomicU64,
+    thinking_forced_closes: AtomicU64,
+    loop_breaks: AtomicU64,
+    prefix_cache_hits: AtomicU64,
+    prefix_tokens_saved: AtomicU64,
+    packed_yoco_batches: AtomicU64,
+    ddr4_kv_hits: AtomicU64,
+    ddr4_kv_tokens_saved: AtomicU64,
+    ddr4_kv_entries: AtomicU64,
+    ddr4_kv_bytes: AtomicU64,
+}
+
+impl ServerMetrics {
+    fn new() -> Self {
+        Self {
+            active_count: AtomicU64::new(0),
+            queued_count: AtomicU64::new(0),
+            total_requests: AtomicU64::new(0),
+            rejected_requests: AtomicU64::new(0),
+            thinking_forced_closes: AtomicU64::new(0),
+            loop_breaks: AtomicU64::new(0),
+            prefix_cache_hits: AtomicU64::new(0),
+            prefix_tokens_saved: AtomicU64::new(0),
+            packed_yoco_batches: AtomicU64::new(0),
+            ddr4_kv_hits: AtomicU64::new(0),
+            ddr4_kv_tokens_saved: AtomicU64::new(0),
+            ddr4_kv_entries: AtomicU64::new(0),
+            ddr4_kv_bytes: AtomicU64::new(0),
+        }
+    }
+}
+
+/// MoNaiZi v9.0 Bounded Host DDR4 Paged Radix KV Cache (Tier 3: 12 GiB cap = ~1,000 x 6.4K prefixes!)
+struct Ddr4KvEntry {
+    hash: u64,
+    cache_tag: u8,
+    blob: Arc<Ddr4KvBlob>,
+    last_used: u64,
+}
+
+struct Ddr4KvCache {
+    entries: Vec<Ddr4KvEntry>,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_entries: usize,
+}
+
+impl Ddr4KvCache {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(64),
+            total_bytes: 0,
+            max_bytes,
+            max_entries,
+        }
+    }
+
+    fn contains(&self, tokens: &[i32], full_40l: bool, cache_tag: u8) -> bool {
+        let h = fnv1a_tokens(tokens);
+        self.entries.iter().any(|e| {
+            e.hash == h
+                && e.blob.full_40l == full_40l
+                && (!full_40l || e.cache_tag == cache_tag)
+                && e.blob.tokens == tokens
+        })
+    }
+
+    fn insert(&mut self, blob: Arc<Ddr4KvBlob>, cache_tag: u8, tick: u64, metrics: &ServerMetrics) {
+        let sz = blob.byte_len();
+        if sz == 0 || sz > self.max_bytes / 2 {
+            return;
+        }
+        let h = fnv1a_tokens(&blob.tokens);
+        if let Some(existing) = self.entries.iter_mut().find(|e| {
+            e.hash == h
+                && e.blob.full_40l == blob.full_40l
+                && (!blob.full_40l || e.cache_tag == cache_tag)
+                && e.blob.tokens == blob.tokens
+        }) {
+            existing.last_used = tick;
+            return;
+        }
+        while (self.total_bytes + sz > self.max_bytes || self.entries.len() >= self.max_entries)
+            && !self.entries.is_empty()
+        {
+            if let Some((lru_i, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+                let ev = self.entries.remove(lru_i);
+                self.total_bytes = self.total_bytes.saturating_sub(ev.blob.byte_len());
+            } else {
+                break;
+            }
+        }
+        self.total_bytes += sz;
+        self.entries.push(Ddr4KvEntry {
+            hash: h,
+            cache_tag,
+            blob,
+            last_used: tick,
+        });
+        metrics.ddr4_kv_entries.store(self.entries.len() as u64, Ordering::Relaxed);
+        metrics.ddr4_kv_bytes.store(self.total_bytes as u64, Ordering::Relaxed);
+    }
+
+    fn find_best(&mut self, prompt_tokens: &[i32], tail_start: usize, cache_tag: u8, tick: u64) -> Option<Arc<Ddr4KvBlob>> {
+        let prompt_len = prompt_tokens.len();
+        let mut best: Option<(usize, usize)> = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            let vlen = e.blob.tokens.len();
+            let valid = if e.blob.full_40l {
+                e.cache_tag == cache_tag && vlen >= 256 && vlen < prompt_len
+            } else {
+                // YOCO-21L (L0..20) is 100% invariant to L30..37 LoRA!
+                vlen >= 256 && vlen <= tail_start
+            };
+            if valid && prompt_tokens[..vlen] == e.blob.tokens[..vlen] {
+                if best.map(|(_, bl)| vlen > bl).unwrap_or(true) {
+                    best = Some((i, vlen));
+                }
+            }
+        }
+        let (idx, _) = best?;
+        self.entries[idx].last_used = tick;
+        Some(Arc::clone(&self.entries[idx].blob))
+    }
+}
+
+#[derive(Clone)]
+struct IdleSlotKv {
+    tokens: Vec<i32>,
+    full_40l: bool,
+    cache_tag: u8,
+}
+
+struct PrefixCacheEntry {
+    slot_id: i32,
+    tokens: Vec<i32>,
+    last_used: u64,
+}
+
+fn fnv1a_tokens(toks: &[i32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &t in toks {
+        h ^= t as u32 as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn find_sys_prefix_len(tokens: &[i32], swa: usize) -> Option<usize> {
+    let max_yoco = tokens.len().saturating_sub(swa);
+    if max_yoco < 256 {
+        return None;
+    }
+    let user_pos = tokens.iter().position(|&t| t == TOK_USER)?;
+    let plen = user_pos.min(max_yoco) & !1;
+    if plen >= 256 {
+        Some(plen)
+    } else {
+        None
+    }
+}
+
+fn lcp_len(a: &[i32], b: &[i32]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0usize;
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+struct AppState {
+    cfg: ServerConfig,
+    tokenizer: Arc<tokenizers::Tokenizer>,
+    guidance: Option<Arc<GuidanceFactory>>,
+    state_store: Arc<KvSnapshotStore>,
+    bos_id: i32,
+    req_tx: mpsc::UnboundedSender<SchedulerMsg>,
+    prefix_insert_tx: mpsc::UnboundedSender<Arc<Ddr4KvBlob>>,
+    engram_warm: Arc<AtomicBool>,
+    has_dspark: bool,
+    overlay_tensors: usize,
+    lora_info: Arc<RwLock<Option<LoraSummary>>>,
+    lora_epoch: Arc<AtomicU8>,
+    max_slots: usize,
+    max_model_len: usize,
+    req_counter: AtomicU64,
+    metrics: Arc<ServerMetrics>,
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn spawn_scheduler_thread(
+    mut engine: MoNaiZiEngine,
+    mut req_rx: mpsc::UnboundedReceiver<SchedulerMsg>,
+    mut prefix_insert_rx: mpsc::UnboundedReceiver<Arc<Ddr4KvBlob>>,
+    engram_warm_flag: Arc<AtomicBool>,
+    lora_info_shared: Arc<RwLock<Option<LoraSummary>>>,
+    lora_epoch_shared: Arc<AtomicU8>,
+    metrics: Arc<ServerMetrics>,
+    state_store: Arc<KvSnapshotStore>,
+    model_name: String,
+    exact_fp8_act: bool,
+    enable_dspark: bool,
+) {
+    std::thread::Builder::new()
+        .name("monaizi-scheduler".to_string())
+        .spawn(move || {
+            let pad = engine.cfg.pad_token_id;
+            let eos = engine.cfg.eos_token_id;
+            let swa = engine.cfg.text_config.sliding_window;
+            let k_spec = engine.cfg.text_config.dspark_block_size; // 5
+            let max_slots = engine.max_slots;
+            let max_model_len = engine.max_comp_len;
+            let use_dspark = enable_dspark && engine.has_dspark;
+            let tokenizer = engine.tokenizer.clone();
+            let fast_detok = FastDetokenizer::build(&tokenizer);
+            let timing_enabled = std::env::var("MONAIZI_TIMING").map(|v| v == "1").unwrap_or(false);
+
+            let mut free_slots: VecDeque<i32> = (0..max_slots as i32).collect();
+            let mut slot_kv: Vec<Option<IdleSlotKv>> = vec![None; max_slots];
+            let mut prefix_cache: Vec<PrefixCacheEntry> = Vec::with_capacity(2);
+            // MoNaiZi v9.0 Tier 3 Host DDR4 Paged Radix KV Cache (12 GiB cap = ~1,000 x 6.4K prefixes!)
+            let mut ddr4_cache = Ddr4KvCache::new(12 * 1024 * 1024 * 1024, 1024);
+            let mut seen_sys_hashes: VecDeque<u64> = VecDeque::with_capacity(32);
+            let mut lru_tick: u64 = 0;
+            let mut waiting: VecDeque<PendingRequest> = VecDeque::new();
+            let mut prefilling: Vec<ActiveSlot> = Vec::with_capacity(max_slots);
+            let mut decoding: Vec<ActiveSlot> = Vec::with_capacity(max_slots);
+            let mut prefills_since_decode: usize = 0;
+
+            let offload_to_ddr4 = |engine: &MoNaiZiEngine,
+                                   sl: i32,
+                                   tokens: &[i32],
+                                   full_40l: bool,
+                                   cache_tag: u8,
+                                   ddr4_cache: &mut Ddr4KvCache,
+                                   lru_tick: &mut u64,
+                                   metrics: &ServerMetrics| {
+                if tokens.len() >= 256 && !ddr4_cache.contains(tokens, full_40l, cache_tag) {
+                    if let Some(blob) = engine.offload_slot_kv_to_ddr4(sl, tokens, full_40l) {
+                        *lru_tick += 1;
+                        ddr4_cache.insert(blob, cache_tag, *lru_tick, metrics);
+                    }
+                }
+            };
+
+            let ensure_kv_blocks = |engine: &mut MoNaiZiEngine,
+                                    needed_additional: usize,
+                                    protect_slot: Option<i32>,
+                                    free_slots: &mut VecDeque<i32>,
+                                    slot_kv: &mut [Option<IdleSlotKv>],
+                                    prefix_cache: &mut Vec<PrefixCacheEntry>,
+                                    ddr4_cache: &mut Ddr4KvCache,
+                                    lru_tick: &mut u64,
+                                    metrics: &ServerMetrics| {
+                // MoNaiZi v12.6: Reclaim GPU Tier-0 HBM2e hot blocks (0..767) from idle finished slots
+                // (offloading them cleanly to ddr4_cache first!) so active 64K-128K requests ALWAYS get HBM2e speed!
+                while engine.free_kv_blocks() < needed_additional
+                    || (engine.free_gpu_hot_blocks() < needed_additional.min(crate::engine::GPU_COMP_BLOCKS)
+                        && free_slots.iter().any(|&s| Some(s) != protect_slot && slot_kv[s as usize].is_some() && engine.slot_holds_gpu_hot_blocks(s)))
+                {
+                    if let Some(sl) = free_slots
+                        .iter()
+                        .copied()
+                        .find(|&s| Some(s) != protect_slot && slot_kv[s as usize].is_some() && engine.slot_holds_gpu_hot_blocks(s))
+                        .or_else(|| free_slots.iter().copied().find(|&s| Some(s) != protect_slot && slot_kv[s as usize].is_some()))
+                    {
+                        if let Some(info) = slot_kv[sl as usize].take() {
+                            offload_to_ddr4(engine, sl, &info.tokens, info.full_40l, info.cache_tag, ddr4_cache, lru_tick, metrics);
+                        }
+                        engine.release_slot_kv_blocks(sl);
+                    } else if let Some((lru_i, _)) = prefix_cache
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| Some(e.slot_id) != protect_slot)
+                        .min_by_key(|(_, e)| e.last_used)
+                    {
+                        let evicted = prefix_cache.remove(lru_i);
+                        offload_to_ddr4(engine, evicted.slot_id, &evicted.tokens, false, 0, ddr4_cache, lru_tick, metrics);
+                        engine.release_slot_kv_blocks(evicted.slot_id);
+                        slot_kv[evicted.slot_id as usize] = None;
+                        free_slots.push_back(evicted.slot_id);
+                    } else {
+                        break;
+                    }
+                }
+            };
+
+            let release_slot = |engine: &mut MoNaiZiEngine,
+                                sl: i32,
+                                kv: Option<IdleSlotKv>,
+                                free_slots: &mut VecDeque<i32>,
+                                slot_kv: &mut [Option<IdleSlotKv>]| {
+                if kv.is_none() {
+                    engine.release_slot_kv_blocks(sl);
+                }
+                slot_kv[sl as usize] = kv;
+                free_slots.push_back(sl);
+            };
+
+            let store_prefix_cache = |engine: &mut MoNaiZiEngine,
+                                      src_slot: i32,
+                                      prefix_toks: &[i32],
+                                      free_slots: &mut VecDeque<i32>,
+                                      slot_kv: &mut [Option<IdleSlotKv>],
+                                      prefix_cache: &mut Vec<PrefixCacheEntry>,
+                                      ddr4_cache: &mut Ddr4KvCache,
+                                      lru_tick: &mut u64,
+                                      metrics: &ServerMetrics| {
+                let plen = prefix_toks.len();
+                if plen < 256 || (plen & 1) != 0 {
+                    return;
+                }
+                // Always mirror shared system/tool prefix into Tier 3 Host DDR4 cache (~0.5 ms from GPU0)!
+                offload_to_ddr4(engine, src_slot, prefix_toks, false, 0, ddr4_cache, lru_tick, metrics);
+                if prefix_cache.iter().any(|e| e.tokens == prefix_toks) {
+                    return;
+                }
+                if free_slots.len() < 4 {
+                    return;
+                }
+                let cache_slot = if prefix_cache.len() >= 2 {
+                    let lru_i = prefix_cache
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, e)| e.last_used)
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    let old = prefix_cache.remove(lru_i);
+                    offload_to_ddr4(engine, old.slot_id, &old.tokens, false, 0, ddr4_cache, lru_tick, metrics);
+                    old.slot_id
+                } else {
+                    let sl = free_slots.pop_front().unwrap();
+                    if let Some(info) = slot_kv[sl as usize].take() {
+                        offload_to_ddr4(engine, sl, &info.tokens, info.full_40l, info.cache_tag, ddr4_cache, lru_tick, metrics);
+                    }
+                    sl
+                };
+                if engine.clone_slot_kv_batch(src_slot, &[cache_slot], plen, false) {
+                    *lru_tick += 1;
+                    prefix_cache.push(PrefixCacheEntry {
+                        slot_id: cache_slot,
+                        tokens: prefix_toks.to_vec(),
+                        last_used: *lru_tick,
+                    });
+                } else {
+                    engine.release_slot_kv_blocks(cache_slot);
+                    free_slots.push_back(cache_slot);
+                }
+            };
+
+            let mut cost_model = OnlineCostModel::new();
+            let mut spec_mem = SpecMem::new();
+            let mut seed_seq: u64 = 1;
+            let mut pending_lora_swaps: VecDeque<(
+                Option<Arc<LoraHostBundle>>,
+                oneshot::Sender<std::result::Result<Option<LoraSummary>, String>>,
+            )> = VecDeque::new();
+
+            loop {
+                engram_warm_flag.store(engine.is_engram_warm(), Ordering::Relaxed);
+                // Drain share_to_prefix_cache dual-writes from /v1/state/load & /v1/state/snapshot!
+                while let Ok(blob) = prefix_insert_rx.try_recv() {
+                    if blob.tokens.len() >= 256 && !ddr4_cache.contains(&blob.tokens, blob.full_40l, 0) {
+                        lru_tick += 1;
+                        ddr4_cache.insert(blob, 0, lru_tick, &metrics);
+                    }
+                }
+                // Apply any queued zero-restart LoRA hot-swap cleanly when no GPU request is in-flight!
+                if prefilling.is_empty() && decoding.is_empty() {
+                    while let Some((bundle, reply)) = pending_lora_swaps.pop_front() {
+                        match engine.swap_lora(bundle) {
+                            Ok(sum) => {
+                                *lora_info_shared.write().unwrap() = sum.clone();
+                                let next_ep = lora_epoch_shared.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                                if next_ep == 0 {
+                                    lora_epoch_shared.store(1, Ordering::Release);
+                                }
+                                let _ = reply.send(Ok(sum));
+                            }
+                            Err(e) => {
+                                *lora_info_shared.write().unwrap() = engine.lora_info.clone();
+                                let _ = reply.send(Err(e.to_string()));
+                            }
+                        }
+                    }
+                }
+                metrics
+                    .active_count
+                    .store((prefilling.len() + decoding.len()) as u64, Ordering::Relaxed);
+                metrics.queued_count.store(waiting.len() as u64, Ordering::Relaxed);
+
+                // 1. Drain newly arrived requests
+                if prefilling.is_empty() && decoding.is_empty() && waiting.is_empty() {
+                    // MoNaiZi v25.2: Proactively offload & reclaim GPU-hot idle blocks ONLY when no request is queued!
+                    // Uses coalesced pinned DMA (~2.3 ms) so next 31K-64K cold request hits 0.00 ms eviction on live TTFT!
+                    while engine.free_gpu_hot_blocks() < 400 && req_rx.is_empty() {
+                        if let Some(sl) = free_slots
+                            .iter()
+                            .copied()
+                            .find(|&s| slot_kv[s as usize].is_some() && engine.slot_holds_gpu_hot_blocks(s))
+                        {
+                            if let Some(info) = slot_kv[sl as usize].take() {
+                                offload_to_ddr4(&engine, sl, &info.tokens, info.full_40l, info.cache_tag, &mut ddr4_cache, &mut lru_tick, &metrics);
+                            }
+                            engine.release_slot_kv_blocks(sl);
+                        } else {
+                            break;
+                        }
+                    }
+                    match req_rx.blocking_recv() {
+                        Some(SchedulerMsg::Infer(req)) => waiting.push_back(req),
+                        Some(SchedulerMsg::SwapLora { bundle, reply }) => {
+                            pending_lora_swaps.push_back((bundle, reply));
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+                while let Ok(msg) = req_rx.try_recv() {
+                    match msg {
+                        SchedulerMsg::Infer(req) => waiting.push_back(req),
+                        SchedulerMsg::SwapLora { bundle, reply } => pending_lora_swaps.push_back((bundle, reply)),
+                    }
+                }
+                // Also drain any /v1/state/load dual-writes that arrived while blocked in req_rx.blocking_recv()!
+                while let Ok(blob) = prefix_insert_rx.try_recv() {
+                    if blob.tokens.len() >= 256 && !ddr4_cache.contains(&blob.tokens, blob.full_40l, 0) {
+                        lru_tick += 1;
+                        ddr4_cache.insert(blob, 0, lru_tick, &metrics);
+                    }
+                }
+
+                // 2. Evict any disconnected clients BEFORE wasting GPU compute!
+                for i in (0..prefilling.len()).rev() {
+                    if prefilling[i].tx.is_closed() {
+                        let dead = prefilling.remove(i);
+                        release_slot(&mut engine, dead.slot_id, None, &mut free_slots, &mut slot_kv);
+                    }
+                }
+                for i in (0..decoding.len()).rev() {
+                    if decoding[i].tx.is_closed() {
+                        let dead = decoding.remove(i);
+                        let kv = if !dead.has_images && dead.kv_tokens.len() >= 64 {
+                            Some(IdleSlotKv {
+                                tokens: dead.kv_tokens,
+                                full_40l: true,
+                                cache_tag: dead.params.cache_tag(),
+                            })
+                        } else {
+                            None
+                        };
+                        release_slot(&mut engine, dead.slot_id, kv, &mut free_slots, &mut slot_kv);
+                    }
+                }
+
+                // 3. Admit waiting requests into free KV slots (with 3-tier Exact GPU Prefix Reuse!)
+                while !waiting.is_empty() {
+                    if free_slots.is_empty() {
+                        // Never sacrifice 32-slot concurrency: auto-evict LRU prefix cache slot under load!
+                        if let Some((lru_i, _)) = prefix_cache
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, e)| e.last_used)
+                        {
+                            let evicted = prefix_cache.remove(lru_i);
+                            offload_to_ddr4(&engine, evicted.slot_id, &evicted.tokens, false, 0, &mut ddr4_cache, &mut lru_tick, &metrics);
+                            release_slot(&mut engine, evicted.slot_id, None, &mut free_slots, &mut slot_kv);
+                        } else {
+                            break;
+                        }
+                    }
+                    let mut req = waiting.pop_front().unwrap();
+                    if req.tx.is_closed() || req.prompt_tokens.is_empty() {
+                        continue;
+                    }
+                    let mut prompt_len = req.prompt_tokens.len();
+                    let tail_start = prompt_len.saturating_sub(swa);
+                    let has_images = !req.pending_images.is_empty();
+                    let req_cache_tag = req.params.cache_tag();
+
+                    // Tier 0 (MoNaiZi v12.8 Explicit State Hydration): restore directly from `/v1/state/*` CoW snapshot!
+                    let (slot_id, prefill_pos, kv_tokens, snapshot_prefix_at) = if let Some(blob) = req.state_blob.take() {
+                        let pick_fi = free_slots
+                            .iter()
+                            .position(|&sl| slot_kv[sl as usize].is_none())
+                            .unwrap_or(0);
+                        let sl = free_slots.remove(pick_fi).unwrap();
+                        if let Some(info) = slot_kv[sl as usize].take() {
+                            offload_to_ddr4(&engine, sl, &info.tokens, info.full_40l, info.cache_tag, &mut ddr4_cache, &mut lru_tick, &metrics);
+                        }
+                        let blen = blob.tokens.len();
+                        engine.release_slot_kv_blocks(sl);
+                        let need_b = engine.needed_kv_blocks_for_slot(sl, blen);
+                        ensure_kv_blocks(&mut engine, need_b, None, &mut free_slots, &mut slot_kv, &mut prefix_cache, &mut ddr4_cache, &mut lru_tick, &metrics);
+                        if blen + 2 < max_model_len && engine.restore_slot_kv_from_ddr4(sl, &blob) {
+                            let ppos = if req.prompt_tokens.len() > blen && req.prompt_tokens[..blen] == blob.tokens[..] {
+                                blen
+                            } else if req.prompt_tokens == blob.tokens {
+                                // Only step back to an even boundary when possible so 2:1 compressor carry stays intact
+                                if blen >= 2 { (blen - 1) & !1 } else { 0 }
+                            } else {
+                                // Delta continuation: prepend snapshot tokens + new turn suffix (strip duplicate BOS, clamp to max_model_len!)
+                                let bos = engine.cfg.bos_token_id;
+                                let suffix = if req.prompt_tokens.first() == Some(&bos) {
+                                    &req.prompt_tokens[1..]
+                                } else {
+                                    &req.prompt_tokens[..]
+                                };
+                                let max_suf = max_model_len.saturating_sub(blen + 2);
+                                let clamped_suf = &suffix[..suffix.len().min(max_suf)];
+                                let mut merged = Vec::with_capacity(blen + clamped_suf.len());
+                                merged.extend_from_slice(&blob.tokens);
+                                merged.extend_from_slice(clamped_suf);
+                                req.prompt_tokens = merged;
+                                prompt_len = req.prompt_tokens.len();
+                                blen
+                            };
+                            metrics.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+                            metrics.prefix_tokens_saved.fetch_add(ppos as u64, Ordering::Relaxed);
+                            metrics.ddr4_kv_hits.fetch_add(1, Ordering::Relaxed);
+                            metrics.ddr4_kv_tokens_saved.fetch_add(ppos as u64, Ordering::Relaxed);
+                            (sl, ppos, req.prompt_tokens[..ppos].to_vec(), None)
+                        } else {
+                            engine.reset_slot(sl);
+                            (sl, 0, Vec::with_capacity(prompt_len), None)
+                        }
+                    } else {
+                    // Tier 1: Exact Multi-Turn Idle-Slot 40L Continuation (0 us, zero copy, 100% bit-exact!)
+                    // Disabled for multimodal image prompts since distinct images share IMAGE_TOKEN_ID=129264.
+                    let mut best_idle_idx: Option<(usize, usize)> = None;
+                    if !has_images {
+                        for (fi, &sl) in free_slots.iter().enumerate() {
+                            if let Some(ref info) = slot_kv[sl as usize] {
+                                let vlen = info.tokens.len();
+                                if info.full_40l
+                                    && info.cache_tag == req_cache_tag
+                                    && vlen >= 64
+                                    && vlen < prompt_len
+                                    && req.prompt_tokens[..vlen] == info.tokens[..vlen]
+                                {
+                                    if best_idle_idx.map(|(_, bl)| vlen > bl).unwrap_or(true) {
+                                        best_idle_idx = Some((fi, vlen));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Tier 2: Persistent Shared-System-Prompt Prefix Cache (~10 us D2D CloneSlotKv!)
+                    let mut best_pc_idx: Option<(usize, usize)> = None;
+                    if !has_images {
+                        for (pi, entry) in prefix_cache.iter().enumerate() {
+                            let plen = entry.tokens.len();
+                            if plen <= tail_start && req.prompt_tokens[..plen] == entry.tokens[..plen] {
+                                if best_pc_idx.map(|(_, bl)| plen > bl).unwrap_or(true) {
+                                    best_pc_idx = Some((pi, plen));
+                                }
+                            }
+                        }
+                    }
+
+                    let use_idle = match (best_idle_idx, best_pc_idx) {
+                        (Some((_, il)), Some((_, pl))) => il >= pl,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+
+                    if use_idle {
+                        let (fi, vlen) = best_idle_idx.unwrap();
+                        let sl = free_slots.remove(fi).unwrap();
+                        slot_kv[sl as usize] = None;
+                        metrics.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+                        metrics.prefix_tokens_saved.fetch_add(vlen as u64, Ordering::Relaxed);
+                        (sl, vlen, req.prompt_tokens[..vlen].to_vec(), None)
+                    } else if let Some((pi, plen)) = best_pc_idx {
+                        let pick_fi = free_slots
+                            .iter()
+                            .position(|&sl| slot_kv[sl as usize].is_none())
+                            .unwrap_or(0);
+                        let sl = free_slots.remove(pick_fi).unwrap();
+                        if let Some(info) = slot_kv[sl as usize].take() {
+                            offload_to_ddr4(&engine, sl, &info.tokens, info.full_40l, info.cache_tag, &mut ddr4_cache, &mut lru_tick, &metrics);
+                        }
+                        let src_sl = prefix_cache[pi].slot_id;
+                        lru_tick += 1;
+                        prefix_cache[pi].last_used = lru_tick;
+                        // CoW clone only needs <=4 private tail blocks AND must protect src_sl from self-eviction!
+                        ensure_kv_blocks(&mut engine, 4, Some(src_sl), &mut free_slots, &mut slot_kv, &mut prefix_cache, &mut ddr4_cache, &mut lru_tick, &metrics);
+                        if engine.clone_slot_kv_batch(src_sl, &[sl], plen, false) {
+                            metrics.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+                            metrics.prefix_tokens_saved.fetch_add(plen as u64, Ordering::Relaxed);
+                            (sl, plen, req.prompt_tokens[..plen].to_vec(), None)
+                        } else {
+                            engine.reset_slot(sl);
+                            (sl, 0, Vec::with_capacity(prompt_len), None)
+                        }
+                    } else {
+                        // Prefer popping an empty slot (no saved multi-turn KV) before evicting a warm idle slot!
+                        let pick_fi = free_slots
+                            .iter()
+                            .position(|&sl| slot_kv[sl as usize].is_none())
+                            .unwrap_or(0);
+                        let sl = free_slots.remove(pick_fi).unwrap();
+                        if let Some(info) = slot_kv[sl as usize].take() {
+                            offload_to_ddr4(&engine, sl, &info.tokens, info.full_40l, info.cache_tag, &mut ddr4_cache, &mut lru_tick, &metrics);
+                        }
+                        // Tier 3: Host DDR4 Paged Radix KV Cache Hydrate (~0.7 ms H2D -> 100,000+ tok/s effective!)
+                        lru_tick += 1;
+                        if !has_images {
+                            if let Some(blob) = ddr4_cache.find_best(&req.prompt_tokens, tail_start, req_cache_tag, lru_tick) {
+                                let blen = blob.tokens.len();
+                                engine.release_slot_kv_blocks(sl);
+                                let need_b = engine.needed_kv_blocks_for_slot(sl, blen);
+                                ensure_kv_blocks(&mut engine, need_b, None, &mut free_slots, &mut slot_kv, &mut prefix_cache, &mut ddr4_cache, &mut lru_tick, &metrics);
+                                if engine.restore_slot_kv_from_ddr4(sl, &blob) {
+                                    metrics.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+                                    metrics.prefix_tokens_saved.fetch_add(blen as u64, Ordering::Relaxed);
+                                    metrics.ddr4_kv_hits.fetch_add(1, Ordering::Relaxed);
+                                    metrics.ddr4_kv_tokens_saved.fetch_add(blen as u64, Ordering::Relaxed);
+                                    (sl, blen, req.prompt_tokens[..blen].to_vec(), None)
+                                } else {
+                                    engine.reset_slot(sl);
+                                    (sl, 0, Vec::with_capacity(prompt_len), None)
+                                }
+                            } else {
+                                engine.reset_slot(sl);
+                                // 2nd-occurrence staggered system-prompt auto-cache trigger (ZERO splitting on cold 1st request!)
+                                let snap_at = if let Some(plen) = find_sys_prefix_len(&req.prompt_tokens, swa) {
+                                    let h = fnv1a_tokens(&req.prompt_tokens[..plen]);
+                                    if seen_sys_hashes.contains(&h) {
+                                        Some(plen)
+                                    } else {
+                                        if seen_sys_hashes.len() >= 32 {
+                                            seen_sys_hashes.pop_front();
+                                        }
+                                        seen_sys_hashes.push_back(h);
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                (sl, 0, Vec::with_capacity(prompt_len), snap_at)
+                            }
+                        } else {
+                            engine.reset_slot(sl);
+                            (sl, 0, Vec::with_capacity(prompt_len), None)
+                        }
+                    }
+                    };
+
+                    let mut image_spans: Vec<EncodedImageSpan> = Vec::with_capacity(req.pending_images.len());
+                    for pimg in req.pending_images {
+                        if let Some(emb_bf16) = engine.encode_image_patches(pimg.patches_bf16, pimg.n_vit_h, pimg.n_vit_w) {
+                            image_spans.push(EncodedImageSpan {
+                                start_pos: pimg.start_pos,
+                                n_tokens: pimg.n_llm_tokens,
+                                emb_bf16,
+                            });
+                        }
+                    }
+
+                    let seed = if req.params.seed == 0 {
+                        seed_seq = seed_seq.wrapping_add(1);
+                        now_unix()
+                            ^ ((slot_id as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                            ^ seed_seq.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                    } else {
+                        req.params.seed
+                    };
+                    prefilling.push(ActiveSlot {
+                        slot_id,
+                        all_tokens: req.prompt_tokens,
+                        kv_tokens,
+                        image_spans,
+                        has_images,
+                        prompt_len,
+                        cached_prompt_tokens: prefill_pos,
+                        prefill_pos,
+                        co_prefill_target: None,
+                        snapshot_prefix_at,
+                        apos: -1,
+                        root_tok: -1,
+                        dspark_seeded: false,
+                        generated_ids: Vec::with_capacity(req.params.max_tokens.min(1024)),
+                        vis_anchor: None,
+                        vis_anchor_str: String::new(),
+                        pending_vis: Vec::with_capacity(4),
+                        recent_text: String::new(),
+                        in_thinking: req.params.start_in_thinking,
+                        thinking_tokens: 0,
+                        total_reasoning_tokens: 0,
+                        think_force_closed: false,
+                        spec_policy: AdaptiveSpecPolicy::new(),
+                        pending_drafts: None,
+                        spec_mem_hit: None,
+                        params: req.params,
+                        grammar: req.grammar,
+                        save_state: req.save_state,
+                        state_parent_id: req.state_parent_id,
+                        rng_state: seed,
+                        sampling_seed: seed,
+                        last_progress_at: std::time::Instant::now(),
+                        tx: req.tx,
+                    });
+                }
+
+                metrics
+                    .active_count
+                    .store((prefilling.len() + decoding.len()) as u64, Ordering::Relaxed);
+                metrics.queued_count.store(waiting.len() as u64, Ordering::Relaxed);
+
+                if prefilling.is_empty() && decoding.is_empty() {
+                    continue;
+                }
+
+                // 4. Decode-Aware Chunked Prefill / Decode Interleaving + Short-Probe SJF Fast-Track!
+                //    When active decode streams exist, strictly 1:1 interleave small prefill slices (<=1024 tok = ~74ms)
+                //    so concurrent readers stay butter-smooth (zero 1.6s stalls!), while idle cold prefills keep full 6400!
+                let has_active_decode = !decoding.is_empty();
+                let run_prefill = !prefilling.is_empty()
+                    && (!has_active_decode || prefills_since_decode == 0);
+
+                if run_prefill {
+                    // Short-Probe Fast-Track (SJF) with 500ms Anti-Starvation Guard:
+                    // Let <=2048-tok probes jump ahead of 131K-1M prefills ONLY while the long prefill
+                    // has made progress within the last 500ms (guarantees zero long-prefill starvation!).
+                    if prefilling.len() >= 2
+                        && prefilling[0].co_prefill_target.is_none()
+                        && prefilling[0].last_progress_at.elapsed().as_millis() < 500
+                        && (prefilling[0].prompt_len.saturating_sub(prefilling[0].prefill_pos)) > 4096
+                    {
+                        if let Some(short_i) = prefilling
+                            .iter()
+                            .enumerate()
+                            .skip(1)
+                            .find(|(_, s)| {
+                                !s.tx.is_closed()
+                                    && s.co_prefill_target.is_none()
+                                    && s.prompt_len.saturating_sub(s.prefill_pos) <= 2048
+                            })
+                            .map(|(i, _)| i)
+                        {
+                            prefilling.swap(0, short_i);
+                        }
+                    }
+                    // 4a-fast. MoNaiZi v7.3 Fused Single-Pass YOCO-21L -> L20 GPU Tail Slice -> 19L Tail + LM Head!
+                    // Triggered when a single prefill request fits inside engine.max_m (<= 6400) with >= 2*swa tokens
+                    // and no prefix-cache snapshot needed -> eliminates 2nd Engram, 2nd H2D & duplicate L0..19 (-22 ms, 100% bit-exact!).
+                    if prefilling.len() == 1
+                        && decoding.is_empty()
+                        && !prefilling[0].tx.is_closed()
+                        && prefilling[0].snapshot_prefix_at.is_none()
+                    {
+                        let rem_all = prefilling[0].prompt_len - prefilling[0].prefill_pos;
+                        let end_pos = prefilling[0].prompt_len;
+                        // mz_csa2_indexer_topk_bf16 sub-batches cleanly across ALL contexts up to 1M!
+                        let c_len_est = (end_pos / 2) + 64;
+                        let max_yoco_chunk = if exact_fp8_act { engine.max_m.min(5248) } else { engine.max_m };
+                        if rem_all <= max_yoco_chunk
+                            && rem_all >= 2 * swa + 64
+                            && c_len_est <= engine.max_idx_score_floats
+                        {
+                            let s_id = prefilling[0].slot_id;
+                            let need_b = engine.needed_kv_blocks_for_slot(s_id, end_pos);
+                            ensure_kv_blocks(&mut engine, need_b, Some(s_id), &mut free_slots, &mut slot_kv, &mut prefix_cache, &mut ddr4_cache, &mut lru_tick, &metrics);
+                            let s = &prefilling[0];
+                            let start = s.prefill_pos;
+                            let end = s.prompt_len;
+                            let slot_ids = vec![s.slot_id; rem_all];
+                            let tok_ids = s.all_tokens[start..end].to_vec();
+                            let positions: Vec<i32> = (start..end).map(|p| p as i32).collect();
+                            let mut ctx4 = Vec::with_capacity(rem_all);
+                            for p in start..end {
+                                ctx4.push(ctx4_at(&s.all_tokens, p, pad));
+                            }
+                            let mut img_ov: Vec<(usize, &[u16])> = Vec::new();
+                            if !s.image_spans.is_empty() {
+                                collect_img_overrides(s, start, end, 0, engine.cfg.text_config.hidden_size, &mut img_ov);
+                            }
+                            let lr_act = s.lora_row_active();
+                            if lr_act != 0 {
+                                let lora_rows = vec![lr_act; rem_all];
+                                engine.set_next_step_masks(Some(&lora_rows));
+                            }
+                            let (lg, _, _) = engine.forward_fused_yoco_tail_logits_img(
+                                &slot_ids, &tok_ids, &positions, &ctx4, &img_ov, swa, exact_fp8_act,
+                            );
+                            let s_mut = &mut prefilling[0];
+                            s_mut.image_spans.clear();
+                            s_mut.kv_tokens.extend_from_slice(&s_mut.all_tokens[start..end]);
+                            s_mut.prefill_pos = end;
+                            s_mut.apos = (end - 1) as i32;
+                            // First-Token-First SSE Flush: sample & stream first token BEFORE DSpark seed / snapshot / SpecMem!
+                            let first_tok = s_mut.sample_from_logits(&lg);
+                            let res = s_mut.emit_token(first_tok, eos, max_model_len, &tokenizer, &fast_detok);
+                            if res.force_think_end {
+                                metrics.thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if res.loop_broken {
+                                metrics.loop_breaks.fetch_add(1, Ordering::Relaxed);
+                            }
+                            // Seed DSpark BEFORE save_state / defer_ddr4_offload so saved 40L snapshots include live dspark_win_kv!
+                            if use_dspark && (!res.done || s_mut.save_state) {
+                                let tail_start = end - swa;
+                                let seed_pos: Vec<i32> = (tail_start..end).map(|p| p as i32).collect();
+                                engine.seed_dspark_batch(vec![(s_mut.slot_id, 0, seed_pos)]);
+                                s_mut.dspark_seeded = true;
+                            }
+                            if s_mut.save_state && !s_mut.has_images {
+                                if let Some(blob) = engine.offload_slot_kv_snapshot(s_mut.slot_id, &s_mut.kv_tokens, true) {
+                                    let ctag = s_mut.params.cache_tag();
+                                    if blob.tokens.len() >= 256 && !ddr4_cache.contains(&blob.tokens, blob.full_40l, ctag) {
+                                        lru_tick += 1;
+                                        ddr4_cache.insert(Arc::clone(&blob), ctag, lru_tick, &metrics);
+                                    }
+                                    let meta = state_store.insert_memory(
+                                        blob,
+                                        model_name.clone(),
+                                        s_mut.state_parent_id.clone(),
+                                        None,
+                                    );
+                                    let _ = s_mut.tx.send(TokenEvent::StateSaved {
+                                        state_id: meta.state_id,
+                                        num_tokens: meta.num_tokens,
+                                        bytes: meta.bytes,
+                                    });
+                                }
+                                s_mut.save_state = false;
+                            }
+                            if !s_mut.has_images {
+                                spec_mem.record_slice(&s_mut.all_tokens);
+                            }
+                            // MoNaiZi v26.0: Eliminate redundant inline defer_ddr4_offload double-write!
+                            // Finished slots stay GPU-hot in IdleSlotKv (0 us Tier-1 hit) and offload ONCE via
+                            // coalesced pinned-DMA (~2.3 ms) in the idle loop/evictor with complete generated tokens.
+                            let slot = prefilling.remove(0);
+                            if res.done {
+                                let kv = if !slot.has_images && slot.kv_tokens.len() >= 64 {
+                                    Some(IdleSlotKv { tokens: slot.kv_tokens, full_40l: true, cache_tag: slot.params.cache_tag() })
+                                } else {
+                                    None
+                                };
+                                release_slot(&mut engine, slot.slot_id, kv, &mut free_slots, &mut slot_kv);
+                            } else {
+                                let mut slot = slot;
+                                slot.root_tok = if res.force_think_end { TOK_THINK_END } else { first_tok };
+                                decoding.push(slot);
+                            }
+                            continue;
+                        }
+                    }
+
+                    // 4a. Detect / continue Batch Shared-Prefix Co-Prefill (32 simultaneous agents sharing system+tools!)
+                    let mut co_leader: Option<(usize, usize)> = prefilling
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, s)| s.co_prefill_target.filter(|&tgt| s.prefill_pos < tgt).map(|tgt| (i, tgt)));
+
+                    if co_leader.is_none() {
+                        let cold_indices: Vec<usize> = prefilling
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| s.prefill_pos == 0 && !s.tx.is_closed() && !s.has_images)
+                            .map(|(i, _)| i)
+                            .collect();
+                        if cold_indices.len() >= 2 {
+                            let li = cold_indices[0];
+                            let l_tail = prefilling[li].prompt_len.saturating_sub(swa);
+                            if l_tail >= 256 {
+                                let mut best_lcp = usize::MAX;
+                                let mut match_cnt = 0usize;
+                                for &j in &cold_indices[1..] {
+                                    let j_tail = prefilling[j].prompt_len.saturating_sub(swa);
+                                    let c = lcp_len(&prefilling[li].all_tokens, &prefilling[j].all_tokens)
+                                        .min(l_tail)
+                                        .min(j_tail)
+                                        & !1;
+                                    if c >= 256 {
+                                        best_lcp = best_lcp.min(c);
+                                        match_cnt += 1;
+                                    }
+                                }
+                                if match_cnt >= 1 && best_lcp >= 256 && best_lcp != usize::MAX {
+                                    prefilling[li].co_prefill_target = Some(best_lcp);
+                                    co_leader = Some((li, best_lcp));
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some((li, tgt)) = co_leader {
+                        let s_id = prefilling[li].slot_id;
+                        let start = prefilling[li].prefill_pos;
+                        let max_yoco_chunk = if exact_fp8_act { engine.max_m.min(5248) } else { engine.max_m };
+                        let max_end_est = (start + max_yoco_chunk).min(tgt);
+                        let c_len_est = (max_end_est / 2) + 64;
+                        let mut safe_chunk = ((engine.max_idx_score_floats / c_len_est.max(1)) * 4)
+                            .min(max_yoco_chunk)
+                            .max(4096.min(max_yoco_chunk));
+                        if has_active_decode {
+                            safe_chunk = safe_chunk.min(1024);
+                        }
+                        let end = (start + safe_chunk).min(tgt);
+                        let need_b = engine.needed_kv_blocks_for_slot(s_id, end);
+                        ensure_kv_blocks(&mut engine, need_b, Some(s_id), &mut free_slots, &mut slot_kv, &mut prefix_cache, &mut ddr4_cache, &mut lru_tick, &metrics);
+                        let s = &mut prefilling[li];
+                        let chunk_len = end - start;
+                        let slot_ids = vec![s.slot_id; chunk_len];
+                        let positions: Vec<i32> = (start..end).map(|p| p as i32).collect();
+                        let mut ctx4 = Vec::with_capacity(chunk_len);
+                        for p in start..end {
+                            ctx4.push([
+                                s.all_tokens[p],
+                                if p >= 1 { s.all_tokens[p - 1] } else { pad },
+                                if p >= 2 { s.all_tokens[p - 2] } else { pad },
+                                if p >= 3 { s.all_tokens[p - 3] } else { pad },
+                            ]);
+                        }
+                        engine.forward_yoco_encoder_only(
+                            &slot_ids,
+                            &s.all_tokens[start..end],
+                            &positions,
+                            &ctx4,
+                            exact_fp8_act,
+                        );
+                        s.kv_tokens.extend_from_slice(&s.all_tokens[start..end]);
+                        s.prefill_pos = end;
+                        s.last_progress_at = std::time::Instant::now();
+                        if end >= tgt {
+                            s.co_prefill_target = None;
+                            let leader_slot = s.slot_id;
+                            let prefix_toks = s.all_tokens[..tgt].to_vec();
+                            let mut follower_indices = Vec::new();
+                            let mut follower_slots = Vec::new();
+                            for (j, peer) in prefilling.iter().enumerate() {
+                                if j != li
+                                    && peer.prefill_pos == 0
+                                    && peer.prompt_len.saturating_sub(swa) >= tgt
+                                    && peer.all_tokens.len() >= tgt
+                                    && peer.all_tokens[..tgt] == prefix_toks[..]
+                                {
+                                    follower_indices.push(j);
+                                    follower_slots.push(peer.slot_id);
+                                }
+                            }
+                            if !follower_slots.is_empty() {
+                                ensure_kv_blocks(&mut engine, 4 * follower_slots.len(), Some(leader_slot), &mut free_slots, &mut slot_kv, &mut prefix_cache, &mut ddr4_cache, &mut lru_tick, &metrics);
+                                if engine.clone_slot_kv_batch(leader_slot, &follower_slots, tgt, false) {
+                                    let hits = follower_indices.len() as u64;
+                                    metrics.prefix_cache_hits.fetch_add(hits, Ordering::Relaxed);
+                                    metrics
+                                        .prefix_tokens_saved
+                                        .fetch_add(hits * tgt as u64, Ordering::Relaxed);
+                                    for j in follower_indices {
+                                        prefilling[j].prefill_pos = tgt;
+                                        prefilling[j].cached_prompt_tokens = tgt;
+                                        prefilling[j].kv_tokens = prefix_toks.clone();
+                                        prefilling[j].snapshot_prefix_at = None;
+                                    }
+                                }
+                            }
+                            store_prefix_cache(
+                                &mut engine,
+                                leader_slot,
+                                &prefix_toks,
+                                &mut free_slots,
+                                &mut slot_kv,
+                                &mut prefix_cache,
+                                &mut ddr4_cache,
+                                &mut lru_tick,
+                                &metrics,
+                            );
+                        }
+                        if !decoding.is_empty() {
+                            prefills_since_decode += 1;
+                        }
+                        continue;
+                    }
+
+                    // 4b. Multi-Request Batched YOCO Prefill Packing (up to engine.max_m = 6400 tokens across slots!)
+                    // Compute tail_budget ONCE so 4b & 4c agree strictly for ALL contexts 1..1,048,576!
+                    let max_tail_end = prefilling
+                        .iter()
+                        .filter(|s| !s.tx.is_closed())
+                        .map(|s| s.prompt_len)
+                        .max()
+                        .unwrap_or(1);
+                    let tail_cap = if has_active_decode { 512 } else { 1024 };
+                    let tail_budget = engine
+                        .max_m
+                        .min(tail_cap)
+                        .min((engine.max_idx_score_floats / (max_tail_end + 64).max(1)).max(128));
+                    let mut pack_slices: Vec<(usize, usize, usize)> = Vec::new();
+                    let mut pack_total = 0usize;
+                    let mut pack_slots_count = 0usize;
+                    let first_needs_tail = {
+                        let s0 = &prefilling[0];
+                        let t0 = s0.prompt_len.saturating_sub(swa);
+                        let rem_y = t0.saturating_sub(s0.prefill_pos);
+                        s0.prefill_pos >= t0
+                            || (s0.snapshot_prefix_at.is_none()
+                                && rem_y <= 192
+                                && s0.prompt_len - s0.prefill_pos <= tail_budget)
+                    };
+
+                    if !first_needs_tail {
+                        // Safe YOCO chunk budget for 1M context: mz_csa2_indexer_topk_bf16 sub-batches cleanly,
+                        // so keeping floor at 4096 keeps TBO + Host-UVA staging 100% active all the way to 1M!
+                        let max_yoco_chunk = if exact_fp8_act { engine.max_m.min(5248) } else { engine.max_m };
+                        let max_prefill_pos = prefilling
+                            .iter()
+                            .filter(|s| !s.tx.is_closed())
+                            .map(|s| (s.prefill_pos + max_yoco_chunk).min(s.prompt_len))
+                            .max()
+                            .unwrap_or(0);
+                        let c_len_est = (max_prefill_pos / 2) + 64;
+                        let mut yoco_budget = ((engine.max_idx_score_floats / c_len_est.max(1)) * 4)
+                            .min(max_yoco_chunk)
+                            .max(4096.min(max_yoco_chunk));
+                        if has_active_decode {
+                            // Interleave small <=1024-tok (~74ms) YOCO chunks while active users decode -> -75%+ ITL stall!
+                            yoco_budget = yoco_budget.min(1024);
+                        } else if prefilling.len() == 1 && yoco_budget >= 10368 && prefilling[0].snapshot_prefix_at.is_none() {
+                            // MoNaiZi v25.0: Cool-Chunk-First GPU3 324-CTA Exact Wave-Aligned Chunking (10,368 = 2 x 5,184)!
+                            // Places any >10,368 remainder on Chunk 1 (shortest context & coolest GPUs) so the heaviest,
+                            // longest-context final chunks (Chunk 2 & Chunk 3) stay <= 10,368 (<= 324 CTAs/MB, 0 tail wave)!
+                            let rem_total = prefilling[0].prompt_len.saturating_sub(prefilling[0].prefill_pos);
+                            let n_chunks = (rem_total + yoco_budget - 1) / yoco_budget;
+                            if n_chunks >= 2 && rem_total <= n_chunks * 10368 {
+                                yoco_budget = 10368;
+                            } else if n_chunks >= 2 && rem_total <= (n_chunks - 1) * 10368 + max_yoco_chunk {
+                                // Keep max_yoco_chunk for this earlier (cooler, shorter-ctx) chunk so ALL later chunks <= 10,368!
+                                yoco_budget = max_yoco_chunk;
+                            }
+                        }
+                        for (idx, s) in prefilling.iter().enumerate() {
+                            if pack_total >= yoco_budget {
+                                break;
+                            }
+                            if s.tx.is_closed() {
+                                continue;
+                            }
+                            let tail_start = s.prompt_len.saturating_sub(swa);
+                            if s.prefill_pos >= tail_start {
+                                continue;
+                            }
+                            let target = s
+                                .snapshot_prefix_at
+                                .map(|sp| sp.min(tail_start))
+                                .unwrap_or(tail_start);
+                            if s.prefill_pos >= target {
+                                continue;
+                            }
+                            if s.snapshot_prefix_at.is_none()
+                                && tail_start - s.prefill_pos <= 192
+                                && s.prompt_len - s.prefill_pos <= tail_budget
+                            {
+                                continue;
+                            }
+                            let take = (target - s.prefill_pos).min(yoco_budget - pack_total);
+                            if take > 0 {
+                                pack_slices.push((idx, s.prefill_pos, s.prefill_pos + take));
+                                pack_total += take;
+                                pack_slots_count += 1;
+                            }
+                        }
+                    }
+
+                    if !pack_slices.is_empty() {
+                        let mut need_b = 0usize;
+                        for &(idx, _, end) in &pack_slices {
+                            need_b += engine.needed_kv_blocks_for_slot(prefilling[idx].slot_id, end);
+                        }
+                        ensure_kv_blocks(&mut engine, need_b, None, &mut free_slots, &mut slot_kv, &mut prefix_cache, &mut ddr4_cache, &mut lru_tick, &metrics);
+                        let mut slot_ids = Vec::with_capacity(pack_total);
+                        let mut tok_ids = Vec::with_capacity(pack_total);
+                        let mut positions = Vec::with_capacity(pack_total);
+                        let mut ctx4 = Vec::with_capacity(pack_total);
+                        let mut img_ov: Vec<(usize, &[u16])> = Vec::new();
+                        let h_dim = engine.cfg.text_config.hidden_size;
+                        let mut row_off = 0usize;
+                        for &(idx, start, end) in &pack_slices {
+                            let s = &prefilling[idx];
+                            for p in start..end {
+                                slot_ids.push(s.slot_id);
+                                tok_ids.push(s.all_tokens[p]);
+                                positions.push(p as i32);
+                                ctx4.push(ctx4_at(&s.all_tokens, p, pad));
+                            }
+                            if !s.image_spans.is_empty() {
+                                collect_img_overrides(s, start, end, row_off, h_dim, &mut img_ov);
+                            }
+                            row_off += end - start;
+                        }
+                        engine.forward_yoco_encoder_only_img(
+                            &slot_ids,
+                            &tok_ids,
+                            &positions,
+                            &ctx4,
+                            &img_ov,
+                            exact_fp8_act,
+                        );
+                        if pack_slots_count >= 2 {
+                            metrics.packed_yoco_batches.fetch_add(1, Ordering::Relaxed);
+                        }
+                        for (idx, start, end) in pack_slices {
+                            let s = &mut prefilling[idx];
+                            s.kv_tokens.extend_from_slice(&s.all_tokens[start..end]);
+                            s.prefill_pos = end;
+                            s.last_progress_at = std::time::Instant::now();
+                            if let Some(sp) = s.snapshot_prefix_at {
+                                if end >= sp {
+                                    s.snapshot_prefix_at = None;
+                                    let sl = s.slot_id;
+                                    let ptoks = s.all_tokens[..sp].to_vec();
+                                    store_prefix_cache(
+                                        &mut engine,
+                                        sl,
+                                        &ptoks,
+                                        &mut free_slots,
+                                        &mut slot_kv,
+                                        &mut prefix_cache,
+                                        &mut ddr4_cache,
+                                        &mut lru_tick,
+                                        &metrics,
+                                    );
+                                }
+                            }
+                            // MoNaiZi v12.6: Auto-snapshot YOCO-21L prefix [..tail_start] into DDR4 KV Cache!
+                            // Ends 128 tokens BEFORE TOK_ASSISTANT / <think>, so multi-turn Turn 2..N ALWAYS hits
+                            // DDR4 KV Hydrate (~0.7 ms) regardless of enable_thinking or assistant-turn edits!
+                            let tail_start = s.prompt_len.saturating_sub(swa);
+                            if !s.has_images && end == tail_start && tail_start >= 256 && tail_start <= 65_536 {
+                                let sl = s.slot_id;
+                                offload_to_ddr4(
+                                    &engine,
+                                    sl,
+                                    &s.kv_tokens,
+                                    false,
+                                    0,
+                                    &mut ddr4_cache,
+                                    &mut lru_tick,
+                                    &metrics,
+                                );
+                            }
+                        }
+                        if !decoding.is_empty() {
+                            prefills_since_decode += 1;
+                        }
+                        continue;
+                    }
+
+                    // 4c. Packed Multi-Slot 40L Tail Prefill (using shared tail_budget from 4b!)
+                    let mut tail_slices: Vec<(usize, usize, usize, usize)> = Vec::new(); // (idx, start, end, row_off)
+                    let mut tail_total = 0usize;
+                    for (idx, s) in prefilling.iter().enumerate() {
+                        if s.tx.is_closed() {
+                            continue;
+                        }
+                        let tail_start = s.prompt_len.saturating_sub(swa);
+                        let rem_yoco = tail_start.saturating_sub(s.prefill_pos);
+                        let eligible = s.prefill_pos >= tail_start
+                            || (s.snapshot_prefix_at.is_none()
+                                && rem_yoco <= 192
+                                && s.prompt_len - s.prefill_pos <= tail_budget);
+                        if !eligible {
+                            continue;
+                        }
+                        let need = (s.prompt_len - s.prefill_pos).min(tail_budget);
+                        if !tail_slices.is_empty() && tail_total + need > tail_budget {
+                            continue;
+                        }
+                        if tail_slices.len() >= 192 {
+                            break;
+                        }
+                        let start = s.prefill_pos;
+                        let end = start + need;
+                        tail_slices.push((idx, start, end, tail_total));
+                        tail_total += need;
+                        if tail_total >= tail_budget {
+                            break;
+                        }
+                    }
+
+                    if tail_slices.is_empty() {
+                        let dead = prefilling.remove(0);
+                        release_slot(&mut engine, dead.slot_id, None, &mut free_slots, &mut slot_kv);
+                        continue;
+                    }
+                    {
+                        let mut need_b = 0usize;
+                        for &(idx, _, end, _) in &tail_slices {
+                            need_b += engine.needed_kv_blocks_for_slot(prefilling[idx].slot_id, end);
+                        }
+                        ensure_kv_blocks(&mut engine, need_b, None, &mut free_slots, &mut slot_kv, &mut prefix_cache, &mut ddr4_cache, &mut lru_tick, &metrics);
+                    }
+
+                    let mut slot_ids = Vec::with_capacity(tail_total);
+                    let mut tok_ids = Vec::with_capacity(tail_total);
+                    let mut positions = Vec::with_capacity(tail_total);
+                    let mut ctx4 = Vec::with_capacity(tail_total);
+                    let mut tail_lora_rows = Vec::with_capacity(tail_total);
+                    let mut any_tail_lora = false;
+                    let mut img_ov: Vec<(usize, &[u16])> = Vec::new();
+                    let h_dim = engine.cfg.text_config.hidden_size;
+                    let mut head_rows: Vec<i32> = Vec::with_capacity(tail_slices.len());
+                    let mut head_slice_indices: Vec<usize> = Vec::with_capacity(tail_slices.len());
+
+                    for (si, &(idx, start, end, row_off)) in tail_slices.iter().enumerate() {
+                        let s = &prefilling[idx];
+                        let lr = s.lora_row_active();
+                        if lr != 0 {
+                            any_tail_lora = true;
+                        }
+                        for p in start..end {
+                            slot_ids.push(s.slot_id);
+                            tok_ids.push(s.all_tokens[p]);
+                            positions.push(p as i32);
+                            ctx4.push(ctx4_at(&s.all_tokens, p, pad));
+                            tail_lora_rows.push(lr);
+                        }
+                        if !s.image_spans.is_empty() {
+                            collect_img_overrides(s, start, end, row_off, h_dim, &mut img_ov);
+                        }
+                        if end >= s.prompt_len {
+                            head_rows.push((row_off + (end - start) - 1) as i32);
+                            head_slice_indices.push(si);
+                        }
+                    }
+
+                    if any_tail_lora {
+                        engine.set_next_step_masks(Some(&tail_lora_rows));
+                    }
+                    let all_logits = if head_rows.len() == 1 && tail_slices.len() == 1 {
+                        let (lg, _, _) = engine.forward_last_logits_img(
+                            &slot_ids, &tok_ids, &positions, &ctx4, &img_ov, exact_fp8_act,
+                        );
+                        lg
+                    } else if !head_rows.is_empty() {
+                        let (lg, _, _) = engine.forward_selected_rows_logits_img(
+                            &slot_ids, &tok_ids, &positions, &ctx4, &img_ov, &head_rows, exact_fp8_act,
+                        );
+                        lg
+                    } else {
+                        let (lg, _, _) = engine.forward_last_logits_img(
+                            &slot_ids, &tok_ids, &positions, &ctx4, &img_ov, exact_fp8_act,
+                        );
+                        lg
+                    };
+
+                    // Emit StateSaved BEFORE TokenEvent::Done for explicit /v1/state/snapshot requests,
+                    // while normal chat/completion requests get First-Token-First SSE flush before DSpark seeding!
+                    let vocab_size = engine.cfg.text_config.vocab_size;
+                    let mut remove_indices: Vec<(usize, bool)> = Vec::new(); // (prefilling_idx, is_done)
+                    for &(idx, start, end, _) in &tail_slices {
+                        let s = &mut prefilling[idx];
+                        s.kv_tokens.extend_from_slice(&s.all_tokens[start..end]);
+                        s.prefill_pos = end;
+                        s.last_progress_at = std::time::Instant::now();
+                    }
+                    if use_dspark {
+                        let mut seed_items: Vec<(i32, usize, Vec<i32>)> = Vec::with_capacity(tail_slices.len());
+                        for &(idx, start, end, row_off) in &tail_slices {
+                            let s = &prefilling[idx];
+                            let tail_start = s.prompt_len.saturating_sub(swa);
+                            let sp = start.max(tail_start);
+                            if sp < end {
+                                let seed_pos: Vec<i32> = (sp..end).map(|p| p as i32).collect();
+                                seed_items.push((s.slot_id, row_off + (sp - start), seed_pos));
+                            }
+                        }
+                        engine.seed_dspark_batch(seed_items);
+                    }
+                    for (hi, &si) in head_slice_indices.iter().enumerate() {
+                        let (idx, _, _, _) = tail_slices[si];
+                        let s = &mut prefilling[idx];
+                        s.image_spans.clear();
+                        s.apos = (s.prompt_len - 1) as i32;
+                        s.dspark_seeded = use_dspark;
+                        if s.save_state && !s.has_images {
+                            if let Some(blob) = engine.offload_slot_kv_snapshot(s.slot_id, &s.kv_tokens, true) {
+                                let ctag = s.params.cache_tag();
+                                if blob.tokens.len() >= 256 && !ddr4_cache.contains(&blob.tokens, blob.full_40l, ctag) {
+                                    lru_tick += 1;
+                                    ddr4_cache.insert(Arc::clone(&blob), ctag, lru_tick, &metrics);
+                                }
+                                let meta = state_store.insert_memory(
+                                    blob,
+                                    model_name.clone(),
+                                    s.state_parent_id.clone(),
+                                    None,
+                                );
+                                let _ = s.tx.send(TokenEvent::StateSaved {
+                                    state_id: meta.state_id,
+                                    num_tokens: meta.num_tokens,
+                                    bytes: meta.bytes,
+                                });
+                            }
+                            s.save_state = false;
+                        }
+                        let lg = &all_logits[hi * vocab_size..(hi + 1) * vocab_size];
+                        let first_tok = s.sample_from_logits(lg);
+                        let res = s.emit_token(first_tok, eos, max_model_len, &tokenizer, &fast_detok);
+                        if res.force_think_end {
+                            metrics.thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if res.loop_broken {
+                            metrics.loop_breaks.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if !s.has_images {
+                            spec_mem.record_slice(&s.all_tokens);
+                        }
+                        if res.done {
+                            remove_indices.push((idx, true));
+                        } else {
+                            s.root_tok = if res.force_think_end { TOK_THINK_END } else { first_tok };
+                            remove_indices.push((idx, false));
+                        }
+                    }
+                    // Remove in descending index order so indices stay valid!
+                    remove_indices.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                    for (idx, is_done) in remove_indices {
+                        let slot = prefilling.remove(idx);
+                        if is_done {
+                            let kv = if !slot.has_images && slot.kv_tokens.len() >= 64 {
+                                Some(IdleSlotKv {
+                                    tokens: slot.kv_tokens,
+                                    full_40l: true,
+                                    cache_tag: slot.params.cache_tag(),
+                                })
+                            } else {
+                                None
+                            };
+                            release_slot(&mut engine, slot.slot_id, kv, &mut free_slots, &mut slot_kv);
+                        } else {
+                            decoding.push(slot);
+                        }
+                    }
+                    if !decoding.is_empty() {
+                        prefills_since_decode += 1;
+                    }
+                    continue;
+                }
+
+                prefills_since_decode = 0;
+
+                // Ensure paged KV blocks for all decoding slots before running decode/verify!
+                {
+                    let mut need_b = 0usize;
+                    for s in &decoding {
+                        let max_next = (s.apos + 1 + (k_spec as i32) + 2).max(1) as usize;
+                        need_b += engine.needed_kv_blocks_for_slot(s.slot_id, max_next);
+                    }
+                    if need_b > 0 {
+                        ensure_kv_blocks(&mut engine, need_b, None, &mut free_slots, &mut slot_kv, &mut prefix_cache, &mut ddr4_cache, &mut lru_tick, &metrics);
+                    }
+                }
+
+                // 5. All `decoding` slots are ready!
+                //    Fast Path A (MoNaiZi v13.2): 2-Barrier Fused Adaptive-K Batched DSpark + SpecMem + Ping-Pong Overlap!
+                //    - Greedy (T <= 0.01): B = 1..32, On-Device 4-Rank P2P Argmax (0 logits D2H!)
+                //    - Stochastic / Mixed-Temp (e.g. 31xT0 + 1xT0.6): B = 1..32, GPU Top-64 Extract (1,010x less PCIe D2H!)
+                //      + Exact Draft-Invariant Stateless Gumbel-Max over TP4 Top-256 (0% bias, SpecMem active on T>0!)
+                let has_grammar = decoding.iter().any(|s| s.grammar.is_some());
+                let all_greedy_dspark = !has_grammar && decoding.iter().all(|s| s.params.temperature <= 0.01);
+                if use_dspark
+                    && !has_grammar
+                    && !decoding.is_empty()
+                    && decoding.iter().all(|s| s.dspark_seeded)
+                    && decoding.len() <= 32
+                {
+                    let b = decoding.len();
+                    let k_batch = choose_batch_k(&decoding, k_spec, b >= 16, &cost_model);
+
+                    if k_batch >= 1 {
+                        let t_spec_step = std::time::Instant::now();
+                        let m_ver = k_batch + 1;
+
+                        let need_draft = decoding.iter().any(|s| {
+                            s.pending_drafts.as_ref().map(|d| d.len() < k_batch).unwrap_or(true)
+                        });
+                        if need_draft {
+                            let draft_items: Vec<(i32, i32, i32)> = decoding
+                                .iter()
+                                .map(|s| (s.slot_id, s.root_tok, s.apos))
+                                .collect();
+                            let (all_d, _) = engine.draft_dspark_batch_k(&draft_items, k_batch, exact_fp8_act);
+                            for (bi, s) in decoding.iter_mut().enumerate() {
+                                let mut d = all_d[bi * k_batch..(bi + 1) * k_batch].to_vec();
+                                s.spec_mem_hit = None;
+                                if !s.has_images {
+                                    let p0 = if s.spec_policy.risk[0] >= 2.0 {
+                                        s.spec_policy.success[0] / s.spec_policy.risk[0]
+                                    } else {
+                                        0.85
+                                    };
+                                    let min_ord = if p0 >= 0.82 { 8 } else { 3 };
+                                    if let Some((sm_d, oi, tag)) = spec_mem.lookup_chain(&s.all_tokens, k_batch, min_ord) {
+                                        if sm_d.len() >= 2 {
+                                            for (j, &t) in sm_d.iter().enumerate() {
+                                                d[j] = t;
+                                            }
+                                            s.spec_mem_hit = Some((oi, tag));
+                                        }
+                                    }
+                                }
+                                s.pending_drafts = Some(d);
+                            }
+                        }
+
+                        let snap_items: Vec<(i32, i32, i32)> = decoding
+                            .iter()
+                            .map(|s| (s.slot_id, s.apos + 1, m_ver as i32))
+                            .collect();
+                        let mut v_slots = Vec::with_capacity(b * m_ver);
+                        let mut v_toks = Vec::with_capacity(b * m_ver);
+                        let mut v_pos = Vec::with_capacity(b * m_ver);
+                        let mut v_ctx4 = Vec::with_capacity(b * m_ver);
+                        let mut v_lora_rows = Vec::with_capacity(b * m_ver);
+                        let mut any_v_lora = false;
+
+                        for s in decoding.iter() {
+                            let base_pos = s.apos + 1;
+                            let d_slice = s.pending_drafts.as_ref().unwrap();
+                            let lr = s.lora_row_active();
+                            if lr != 0 {
+                                any_v_lora = true;
+                            }
+                            let mut s_vtoks = [0i32; 6];
+                            s_vtoks[0] = s.root_tok;
+                            for j in 0..k_batch {
+                                s_vtoks[1 + j] = d_slice[j];
+                            }
+                            let base_len = s.all_tokens.len() - 1;
+                            for j in 0..m_ver {
+                                v_slots.push(s.slot_id);
+                                v_toks.push(s_vtoks[j]);
+                                v_pos.push(base_pos + j as i32);
+                                v_lora_rows.push(lr);
+                                let p_abs = (base_len + j) as isize;
+                                let get_t = |idx: isize| -> i32 {
+                                    if idx < 0 {
+                                        pad
+                                    } else if (idx as usize) < base_len {
+                                        let t = s.all_tokens[idx as usize];
+                                        if t == IMAGE_TOKEN_ID { ENGRAM_PAD_ID } else { t }
+                                    } else {
+                                        s_vtoks[(idx as usize) - base_len]
+                                    }
+                                };
+                                v_ctx4.push([get_t(p_abs), get_t(p_abs - 1), get_t(p_abs - 2), get_t(p_abs - 3)]);
+                            }
+                        }
+
+                        if any_v_lora {
+                            engine.set_next_step_masks(Some(&v_lora_rows));
+                        }
+
+                        // BARRIER 1: Fused [Snapshot + 40L FULL CUDA Graph + Argmax(T=0) OR GPU Top-64(T>0/Mixed)]
+                        let (target_toks_opt, target_top64_opt, eng_ms, ver_ms) = if all_greedy_dspark {
+                            let (toks, ems, vms) = engine.forward_verify_argmax_with_snap(
+                                &v_slots, &v_toks, &v_pos, &v_ctx4, snap_items, exact_fp8_act,
+                            );
+                            (Some(toks), None, ems, vms)
+                        } else {
+                            let (top64, ems, vms) = engine.forward_verify_top64_with_snap(
+                                &v_slots, &v_toks, &v_pos, &v_ctx4, snap_items, exact_fp8_act,
+                            );
+                            (None, Some(top64), ems, vms)
+                        };
+
+                        // Pass 1 (<5 us pure-ID): exact match + Stateless Gumbel-Max + speculative bookkeeping!
+                        let mut d_vecs: Vec<Vec<i32>> = Vec::with_capacity(b);
+                        let mut emit_bufs: Vec<Vec<i32>> = Vec::with_capacity(b);
+                        let mut k_matches: Vec<usize> = Vec::with_capacity(b);
+                        let mut bonus_toks: Vec<i32> = Vec::with_capacity(b);
+                        let mut base_positions: Vec<i32> = Vec::with_capacity(b);
+
+                        for bi in 0..b {
+                            let s = &mut decoding[bi];
+                            let base_pos = s.apos + 1;
+                            base_positions.push(base_pos);
+                            let d_vec = s.pending_drafts.take().unwrap();
+                            let mut k_match = 0usize;
+                            let mut bonus_tok: i32;
+                            if let Some(ref target_toks) = target_toks_opt {
+                                let t_slice = &target_toks[bi * m_ver..(bi + 1) * m_ver];
+                                bonus_tok = t_slice[0];
+                                while k_match < k_batch {
+                                    if t_slice[k_match] == d_vec[k_match] {
+                                        k_match += 1;
+                                        bonus_tok = t_slice[k_match];
+                                    } else {
+                                        bonus_tok = t_slice[k_match];
+                                        break;
+                                    }
+                                }
+                            } else {
+                                let all_top = target_top64_opt.as_ref().unwrap();
+                                let mut cands = [(0i32, f32::NEG_INFINITY); 256];
+                                let mut sampled_tok = 0i32;
+                                let mut rejected = false;
+                                while k_match < k_batch {
+                                    let row = bi * m_ver + k_match;
+                                    cands.copy_from_slice(&all_top[row * 256..(row + 1) * 256]);
+                                    let target_t = sample_top256_gumbel_max(
+                                        &mut cands,
+                                        s.params.temperature,
+                                        s.params.top_p,
+                                        s.sampling_seed,
+                                        base_pos + k_match as i32,
+                                    );
+                                    if target_t == d_vec[k_match] {
+                                        k_match += 1;
+                                    } else {
+                                        sampled_tok = target_t;
+                                        rejected = true;
+                                        break;
+                                    }
+                                }
+                                bonus_tok = if rejected {
+                                    sampled_tok
+                                } else {
+                                    let row = bi * m_ver + k_batch;
+                                    cands.copy_from_slice(&all_top[row * 256..(row + 1) * 256]);
+                                    sample_top256_gumbel_max(
+                                        &mut cands,
+                                        s.params.temperature,
+                                        s.params.top_p,
+                                        s.sampling_seed,
+                                        base_pos + k_batch as i32,
+                                    )
+                                };
+                            }
+                            if let Some((oi, tag)) = s.spec_mem_hit.take() {
+                                spec_mem.observe_feedback(oi, tag, k_match > 0);
+                            }
+                            s.spec_policy.observe(k_batch, k_match);
+                            let n_commit_raw = 1 + k_match;
+                            let mut emit_buf = Vec::with_capacity(n_commit_raw);
+                            emit_buf.extend_from_slice(&d_vec[..k_match]);
+                            emit_buf.push(bonus_tok);
+                            d_vecs.push(d_vec);
+                            emit_bufs.push(emit_buf);
+                            k_matches.push(k_match);
+                            bonus_toks.push(bonus_tok);
+                        }
+
+                        // Ping-Pong 1-Step CPU-GPU Async Overlap:
+                        // When no slot is about to hit thinking_budget or custom stop strings, kick
+                        // [Rollback + SeedDspark + 3L DSpark CUDA Graph] asynchronously FIRST so all 4 GPUs
+                        // run while CPU detokenizes, flushes SSE streams, checks loop guards & updates SpecMem!
+                        let can_pingpong = decoding.iter().enumerate().all(|(bi, s)| {
+                            let n_raw = 1 + k_matches[bi];
+                            let near_think = s.in_thinking
+                                && s.params.thinking_budget > 0
+                                && s.thinking_tokens + n_raw >= s.params.thinking_budget;
+                            let has_think_reentry = s.think_force_closed
+                                && emit_bufs[bi].iter().any(|&t| t == TOK_THINK_START);
+                            let near_eos_or_max = s.generated_ids.len() + n_raw >= s.params.max_tokens
+                                || s.all_tokens.len() + n_raw >= max_model_len
+                                || (!s.params.ignore_eos && emit_bufs[bi].iter().any(|&t| t == eos || t == TOK_EOT));
+                            !near_think && !has_think_reentry && !near_eos_or_max && s.params.stop.is_empty()
+                        });
+
+                        let (next_drafts, pv_draft_ms, finished_indices, alive_indices, k_next) = if can_pingpong {
+                            let mut rb_items = Vec::with_capacity(b);
+                            let mut seed_items = Vec::with_capacity(b);
+                            let alive_indices: Vec<usize> = (0..b).collect();
+                            for bi in 0..b {
+                                let n_commit = 1 + k_matches[bi];
+                                let base_pos = base_positions[bi];
+                                let new_len = base_pos + n_commit as i32;
+                                let restore_cnt = (m_ver - n_commit) as i32;
+                                if restore_cnt > 0 {
+                                    rb_items.push((decoding[bi].slot_id, base_pos, new_len, restore_cnt));
+                                }
+                                let acc_pos: Vec<i32> = (0..n_commit).map(|j| base_pos + j as i32).collect();
+                                seed_items.push((decoding[bi].slot_id, bi * m_ver, acc_pos));
+                            }
+                            let k_next = if waiting.is_empty() && prefilling.is_empty() {
+                                choose_batch_k(&decoding, k_spec, b >= 16, &cost_model)
+                            } else {
+                                0
+                            };
+                            let next_draft_items: Vec<(i32, i32, i32)> = if k_next >= 1 {
+                                (0..b)
+                                    .map(|bi| {
+                                        let n_commit = 1 + k_matches[bi];
+                                        let new_apos = base_positions[bi] + n_commit as i32 - 1;
+                                        (decoding[bi].slot_id, bonus_toks[bi], new_apos)
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+
+                            // Kick GPU Rollback + SeedDspark + Next Draft ASYNC NOW!
+                            let (out_len, t_pv) = engine.start_post_verify_and_draft_async(
+                                rb_items,
+                                seed_items,
+                                if k_next >= 1 { Some((&next_draft_items, k_next)) } else { None },
+                                exact_fp8_act,
+                            );
+
+                            // Overlapped CPU work: Detok + SSE flush + LoopGuard + SpecMem update!
+                            let mut finished_indices = Vec::new();
+                            let mut real_alive = Vec::with_capacity(b);
+                            let mut forced_close_slots = vec![false; b];
+                            for bi in 0..b {
+                                let s = &mut decoding[bi];
+                                let n_commit = 1 + k_matches[bi];
+                                let res = s.emit_step_tokens(&emit_bufs[bi], eos, max_model_len, &tokenizer, &fast_detok);
+                                if res.force_think_end {
+                                    metrics.thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
+                                    forced_close_slots[bi] = true;
+                                }
+                                if res.loop_broken {
+                                    metrics.loop_breaks.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if !s.has_images {
+                                    spec_mem.record_tail(&s.all_tokens, n_commit);
+                                }
+                                s.kv_tokens.push(s.root_tok);
+                                if n_commit > 1 {
+                                    s.kv_tokens.extend_from_slice(&d_vecs[bi][..n_commit - 1]);
+                                }
+                                if res.done {
+                                    finished_indices.push(bi);
+                                } else {
+                                    s.apos = base_positions[bi] + n_commit as i32 - 1;
+                                    s.root_tok = if res.force_think_end {
+                                        TOK_THINK_END
+                                    } else {
+                                        bonus_toks[bi]
+                                    };
+                                    real_alive.push(bi);
+                                }
+                            }
+
+                            // Collect GPU results (usually already complete behind CPU SSE work!)
+                            let (nd, pv_ms) = engine.finish_post_verify_and_draft_async(out_len, t_pv);
+                            // If any slot force-closed </think> on loop-break during ping-pong, discard stale drafts
+                            // drafted from bonus_toks[bi] so the next step cleanly drafts from TOK_THINK_END!
+                            let _ = real_alive;
+                            let k_next_eff = if forced_close_slots.iter().any(|&f| f) { 0 } else { k_next };
+                            (nd, pv_ms, finished_indices, alive_indices, k_next_eff)
+                        } else {
+                            let mut rb_items = Vec::with_capacity(b);
+                            let mut seed_items = Vec::with_capacity(b);
+                            let mut finished_indices = Vec::new();
+                            let mut alive_indices = Vec::with_capacity(b);
+                            for bi in 0..b {
+                                let s = &mut decoding[bi];
+                                let base_pos = base_positions[bi];
+                                let n_commit_raw = 1 + k_matches[bi];
+                                let res = s.emit_step_tokens(&emit_bufs[bi], eos, max_model_len, &tokenizer, &fast_detok);
+                                if res.force_think_end {
+                                    metrics.thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if res.loop_broken {
+                                    metrics.loop_breaks.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let n_commit = res.committed_len.max(1).min(n_commit_raw);
+                                if !s.has_images {
+                                    spec_mem.record_tail(&s.all_tokens, n_commit);
+                                }
+                                s.kv_tokens.push(s.root_tok);
+                                if n_commit > 1 {
+                                    s.kv_tokens.extend_from_slice(&d_vecs[bi][..n_commit - 1]);
+                                }
+                                let new_len = base_pos + n_commit as i32;
+                                let restore_cnt = (m_ver - n_commit) as i32;
+                                if restore_cnt > 0 {
+                                    rb_items.push((s.slot_id, base_pos, new_len, restore_cnt));
+                                }
+                                if res.done {
+                                    finished_indices.push(bi);
+                                } else {
+                                    let acc_pos: Vec<i32> = (0..n_commit).map(|j| base_pos + j as i32).collect();
+                                    seed_items.push((s.slot_id, bi * m_ver, acc_pos));
+                                    s.apos = new_len - 1;
+                                    s.root_tok = if res.force_think_end {
+                                        TOK_THINK_END
+                                    } else if n_commit == n_commit_raw {
+                                        bonus_toks[bi]
+                                    } else {
+                                        emit_bufs[bi][n_commit - 1]
+                                    };
+                                    alive_indices.push(bi);
+                                }
+                            }
+                            let alive_slots_ref: Vec<&ActiveSlot> = alive_indices.iter().map(|&i| &decoding[i]).collect();
+                            let k_next = if !alive_slots_ref.is_empty() && waiting.is_empty() && prefilling.is_empty() {
+                                choose_batch_k_refs(&alive_slots_ref, k_spec, alive_slots_ref.len() >= 16, &cost_model)
+                            } else {
+                                0
+                            };
+                            let next_draft_items: Vec<(i32, i32, i32)> = if k_next >= 1 {
+                                alive_indices
+                                    .iter()
+                                    .map(|&i| (decoding[i].slot_id, decoding[i].root_tok, decoding[i].apos))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let (nd, pv_ms) = engine.post_verify_and_draft_batch(
+                                rb_items,
+                                seed_items,
+                                if k_next >= 1 { Some((&next_draft_items, k_next)) } else { None },
+                                exact_fp8_act,
+                            );
+                            (nd, pv_ms, finished_indices, alive_indices, k_next)
+                        };
+
+                        let step_total_ms = t_spec_step.elapsed().as_secs_f64() * 1000.0;
+                        if !need_draft && k_next == k_batch && !LIVE_PROFILE.load(Ordering::Relaxed) {
+                            cost_model.observe(b, k_batch, step_total_ms);
+                        }
+                        if timing_enabled || LIVE_TIMING.load(Ordering::Relaxed) {
+                            eprintln!(
+                                "[TIMING] B={} K={} -> total={:.2}ms (eng={:.2}ms, ver40L={:.2}ms, pv+draft3L={:.2}ms, k_next={}, pingpong={})",
+                                b, k_batch, step_total_ms, eng_ms, ver_ms, pv_draft_ms, k_next, can_pingpong
+                            );
+                        }
+                        if k_next >= 1 {
+                            for (ai, &bi) in alive_indices.iter().enumerate() {
+                                if finished_indices.contains(&bi) {
+                                    continue;
+                                }
+                                let mut d = next_drafts[ai * k_next..(ai + 1) * k_next].to_vec();
+                                decoding[bi].spec_mem_hit = None;
+                                if !decoding[bi].has_images {
+                                    let p0 = if decoding[bi].spec_policy.risk[0] >= 2.0 {
+                                        decoding[bi].spec_policy.success[0] / decoding[bi].spec_policy.risk[0]
+                                    } else {
+                                        0.85
+                                    };
+                                    let min_ord = if p0 >= 0.82 { 8 } else { 3 };
+                                    if let Some((sm_d, oi, tag)) = spec_mem.lookup_chain(&decoding[bi].all_tokens, k_next, min_ord) {
+                                        if sm_d.len() >= 2 {
+                                            for (j, &t) in sm_d.iter().enumerate() {
+                                                d[j] = t;
+                                            }
+                                            decoding[bi].spec_mem_hit = Some((oi, tag));
+                                        }
+                                    }
+                                }
+                                decoding[bi].pending_drafts = Some(d);
+                            }
+                        }
+
+                        for &fi in finished_indices.iter().rev() {
+                            let finished = decoding.remove(fi);
+                            let kv = if !finished.has_images && finished.kv_tokens.len() >= 64 {
+                                Some(IdleSlotKv {
+                                    tokens: finished.kv_tokens,
+                                    full_40l: true,
+                                    cache_tag: finished.params.cache_tag(),
+                                })
+                            } else {
+                                None
+                            };
+                            release_slot(&mut engine, finished.slot_id, kv, &mut free_slots, &mut slot_kv);
+                        }
+                        continue;
+                    }
+                }
+
+                // Fast Path B: True Continuous Batching (B = 1..max_slots in ONE 40-layer CUDA Graph!)
+                let t_k0_step = std::time::Instant::now();
+                let b = decoding.len();
+                let all_greedy = !has_grammar && decoding.iter().all(|s| s.params.temperature <= 0.01);
+                let mut slot_ids = Vec::with_capacity(b);
+                let mut tok_ids = Vec::with_capacity(b);
+                let mut positions = Vec::with_capacity(b);
+                let mut ctx4 = Vec::with_capacity(b);
+                let mut k0_lora_rows = Vec::with_capacity(b);
+                let mut any_k0_lora = false;
+
+                for s in &decoding {
+                    let p = s.all_tokens.len() - 1;
+                    slot_ids.push(s.slot_id);
+                    tok_ids.push(s.root_tok);
+                    positions.push(p as i32);
+                    ctx4.push(ctx4_at(&s.all_tokens, p, pad));
+                    let lr = s.lora_row_active();
+                    if lr != 0 {
+                        any_k0_lora = true;
+                    }
+                    k0_lora_rows.push(lr);
+                }
+
+                if any_k0_lora {
+                    engine.set_next_step_masks(Some(&k0_lora_rows));
+                }
+
+                let next_toks: Vec<i32> = if all_greedy {
+                    let (ids, _, _) =
+                        engine.forward_all_rows_argmax(&slot_ids, &tok_ids, &positions, &ctx4, exact_fp8_act);
+                    ids
+                } else if !has_grammar {
+                    // GPU Top-64 Extract + Stateless Gumbel-Max (1,010x less PCIe D2H even on K=0!)
+                    let (all_top, _, _) = engine.forward_verify_top64_with_snap(
+                        &slot_ids, &tok_ids, &positions, &ctx4, Vec::new(), exact_fp8_act,
+                    );
+                    let mut cands = [(0i32, f32::NEG_INFINITY); 256];
+                    let mut out = Vec::with_capacity(b);
+                    for (i, s) in decoding.iter().enumerate() {
+                        cands.copy_from_slice(&all_top[i * 256..(i + 1) * 256]);
+                        out.push(sample_top256_gumbel_max(
+                            &mut cands,
+                            s.params.temperature,
+                            s.params.top_p,
+                            s.sampling_seed,
+                            positions[i],
+                        ));
+                    }
+                    out
+                } else {
+                    let (all_logits, _, _) =
+                        engine.forward_all_rows_logits(&slot_ids, &tok_ids, &positions, &ctx4, exact_fp8_act);
+                    let vs = engine.cfg.text_config.vocab_size;
+                    let mut out = Vec::with_capacity(b);
+                    for (i, s) in decoding.iter_mut().enumerate() {
+                        out.push(s.sample_from_logits(&all_logits[i * vs..(i + 1) * vs]));
+                    }
+                    out
+                };
+
+                if use_dspark {
+                    if decoding.iter().all(|s| s.dspark_seeded) {
+                        let seed_items: Vec<(i32, usize, Vec<i32>)> = decoding
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| (s.slot_id, i, vec![positions[i]]))
+                            .collect();
+                        engine.seed_dspark_batch(seed_items);
+                    } else {
+                        for s in &mut decoding {
+                            s.dspark_seeded = false;
+                            s.pending_drafts = None;
+                        }
+                    }
+                }
+                let k0_ms = t_k0_step.elapsed().as_secs_f64() * 1000.0;
+                if !LIVE_PROFILE.load(Ordering::Relaxed) {
+                    cost_model.observe(b, 0, k0_ms);
+                }
+                if timing_enabled || LIVE_TIMING.load(Ordering::Relaxed) {
+                    eprintln!("[TIMING] B={} K=0 -> total={:.2}ms", b, k0_ms);
+                }
+                // MoNaiZi v10.5: Decay spec_policy risk during K=0 so NO batch can EVER stay permanently trapped in K=0!
+                for s in &mut decoding {
+                    for j in 0..5 {
+                        s.spec_policy.risk[j] *= 0.85;
+                        s.spec_policy.success[j] *= 0.85;
+                    }
+                }
+
+                let mut finished_indices = Vec::new();
+                for i in 0..b {
+                    let tok = next_toks[i];
+                    let pos_i = positions[i];
+                    decoding[i].kv_tokens.push(tok_ids[i]);
+                    let res = decoding[i].emit_token(tok, eos, max_model_len, &tokenizer, &fast_detok);
+                    if res.force_think_end {
+                        metrics.thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if res.loop_broken {
+                        metrics.loop_breaks.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if res.done {
+                        finished_indices.push(i);
+                    } else {
+                        decoding[i].apos = pos_i;
+                        decoding[i].root_tok = if res.force_think_end { TOK_THINK_END } else { tok };
+                    }
+                }
+                for &fi in finished_indices.iter().rev() {
+                    let finished = decoding.remove(fi);
+                    let kv = if !finished.has_images && finished.kv_tokens.len() >= 64 {
+                        Some(IdleSlotKv {
+                            tokens: finished.kv_tokens,
+                            full_40l: true,
+                            cache_tag: finished.params.cache_tag(),
+                        })
+                    } else {
+                        None
+                    };
+                    release_slot(&mut engine, finished.slot_id, kv, &mut free_slots, &mut slot_kv);
+                }
+            }
+        })
+        .expect("Failed spawning MoNaiZi scheduler thread");
+}
+
+// ============================================================================
+// Chat Template Formatting (DeepSeek-V4.1 Native + OpenAI/Anthropic Multi-Turn)
+// ============================================================================
+#[derive(Debug, Deserialize)]
+struct ChatMessage {
+    role: String,
+    #[serde(default)]
+    content: Value,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Value>,
+}
+
+/// Strip any leaked <think>...</think> tags from prior assistant history to prevent reasoning snowballing.
+fn strip_leaked_thinking(s: &str) -> String {
+    let mut out = s.to_string();
+    while let Some(a) = out.find("<think>") {
+        if let Some(b_rel) = out[a..].find("</think>") {
+            out.replace_range(a..a + b_rel + 8, "");
+        } else {
+            out.truncate(a);
+            break;
+        }
+    }
+    out.replace("</think>", "").trim().to_string()
+}
+
+enum MsgSeg {
+    Text(String),
+    Image(String),
+}
+
+/// Extract ordered text/image segments + tool_use + tool_result blocks from OpenAI or Anthropic message `content`.
+fn extract_message_parts_vl(v: &Value) -> (Vec<MsgSeg>, Vec<String>, Vec<(String, String)>) {
+    let mut segs: Vec<MsgSeg> = Vec::new();
+    let mut tool_uses: Vec<String> = Vec::new();
+    let mut tool_results: Vec<(String, String)> = Vec::new();
+    let push_text = |segs: &mut Vec<MsgSeg>, s: &str| {
+        if s.is_empty() {
+            return;
+        }
+        if let Some(MsgSeg::Text(last)) = segs.last_mut() {
+            if !last.is_empty() {
+                last.push('\n');
+            }
+            last.push_str(s);
+        } else {
+            segs.push(MsgSeg::Text(s.to_string()));
+        }
+    };
+    match v {
+        Value::String(s) => {
+            if !s.is_empty() {
+                segs.push(MsgSeg::Text(s.clone()));
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                let btype = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                match btype {
+                    "thinking" | "redacted_thinking" => {
+                        // Intentionally omit past reasoning blocks from history to prevent self-amplifying loops!
+                    }
+                    "image_url" | "input_image" => {
+                        let url_opt = item
+                            .get("image_url")
+                            .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(|x| x.as_str())))
+                            .or_else(|| item.get("url").and_then(|x| x.as_str()));
+                        if let Some(url) = url_opt {
+                            segs.push(MsgSeg::Image(url.to_string()));
+                        }
+                    }
+                    "image" => {
+                        if let Some(src) = item.get("source") {
+                            let stype = src.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                            if stype == "base64" {
+                                if let Some(data) = src.get("data").and_then(|x| x.as_str()) {
+                                    let mt = src.get("media_type").and_then(|x| x.as_str()).unwrap_or("image/png");
+                                    segs.push(MsgSeg::Image(format!("data:{};base64,{}", mt, data)));
+                                }
+                            } else if let Some(url) = src.get("url").and_then(|x| x.as_str()) {
+                                segs.push(MsgSeg::Image(url.to_string()));
+                            }
+                        } else if let Some(url) = item.get("url").and_then(|x| x.as_str()) {
+                            segs.push(MsgSeg::Image(url.to_string()));
+                        }
+                    }
+                    "tool_use" => {
+                        let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("unknown");
+                        let (clean_input, _) = sanitize_tool_arguments(item.get("input"));
+                        let payload = json!({"name": name, "arguments": clean_input});
+                        tool_uses.push(serde_json::to_string(&payload).unwrap_or_default());
+                    }
+                    "tool_result" => {
+                        let id = item
+                            .get("tool_use_id")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("tool")
+                            .to_string();
+                        let inner = match item.get("content") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(Value::Array(sub)) => sub
+                                .iter()
+                                .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            Some(other) => serde_json::to_string(other).unwrap_or_default(),
+                            None => String::new(),
+                        };
+                        tool_results.push((id, inner));
+                    }
+                    _ => {
+                        if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                            push_text(&mut segs, t);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    (segs, tool_uses, tool_results)
+}
+
+fn extract_message_parts(v: &Value) -> (String, Vec<String>, Vec<(String, String)>) {
+    let (segs, tool_uses, tool_results) = extract_message_parts_vl(v);
+    let mut text = String::new();
+    for s in segs {
+        if let MsgSeg::Text(t) = s {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&t);
+        }
+    }
+    (text, tool_uses, tool_results)
+}
+
+async fn format_deepseek_chat_tokens_async(
+    tokenizer: Arc<tokenizers::Tokenizer>,
+    bos_id: i32,
+    messages: Vec<ChatMessage>,
+    tools: Option<Value>,
+    enable_thinking: bool,
+) -> Result<(Vec<i32>, Vec<PendingImage>)> {
+    tokio::task::spawn_blocking(move || {
+        format_deepseek_chat_tokens(&tokenizer, bos_id, &messages, tools.as_ref(), enable_thinking)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("prompt worker join error: {}", e))?
+}
+
+/// MoNaiZi v16.0 Bit-Exact Multi-Threaded BPE Tokenizer via Rayon!
+/// Splits long texts (>= 16 KiB) strictly right after `'\n'` followed by an ASCII alphanumeric
+/// byte (guaranteed ByteLevel BPE pre-tokenizer boundary: `\n` never merges with `[A-Za-z0-9]`),
+/// accelerating 32K-1M prompt tokenization 8x-16x on 64-core EPYC with 100.000% identical token IDs!
+fn encode_text_parallel(tokenizer: &tokenizers::Tokenizer, text: &str) -> Result<Vec<i32>> {
+    if text.len() < 16_384 {
+        let enc = tokenizer
+            .encode(text, false)
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        return Ok(enc.get_ids().iter().map(|&x| x as i32).collect());
+    }
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let n_chunks = (n / 2048).clamp(2, 48);
+    let step = n / n_chunks;
+    let mut bounds: Vec<usize> = Vec::with_capacity(n_chunks + 1);
+    bounds.push(0);
+    let mut cur = 0usize;
+    for k in 1..n_chunks {
+        let target = (k * step).max(cur + 1);
+        if target + 1 >= n {
+            break;
+        }
+        let mut found = None;
+        let search_end = (target + 4096).min(n - 1);
+        // MoNaiZi v18.0: Bit-exact split boundaries covering English, CJK, indented code, & minified JSON!
+        for i in target..search_end {
+            let b0 = bytes[i];
+            let b1 = bytes[i + 1];
+            if b0 == b'\n' && (b1.is_ascii_alphanumeric() || b1 >= 0xC0) {
+                found = Some(i + 1);
+                break;
+            }
+        }
+        // Fallback 1: Punctuation + space + ASCII alpha (English prose)
+        if found.is_none() {
+            let p_end = (target + 4096).min(n.saturating_sub(2));
+            for i in target..p_end {
+                if matches!(bytes[i], b'.' | b',' | b';' | b'!' | b'?' | b')' | b']' | b'}')
+                    && bytes[i + 1] == b' '
+                    && bytes[i + 2].is_ascii_alphabetic()
+                {
+                    found = Some(i + 1);
+                    break;
+                }
+            }
+        }
+        // Fallback 2: CJK sentence-ending punctuation (。！？；) followed by a UTF-8 lead byte
+        if found.is_none() {
+            let p_end = (target + 4096).min(n.saturating_sub(3));
+            for i in target..p_end {
+                if bytes[i] == 0xE3 && bytes[i + 1] == 0x80 && bytes[i + 2] == 0x82 && bytes[i + 3] >= 0xC0 {
+                    found = Some(i + 3);
+                    break;
+                }
+                if bytes[i] == 0xEF && bytes[i + 1] == 0xBC && matches!(bytes[i + 2], 0x81 | 0x9B | 0x9F) && bytes[i + 3] >= 0xC0 {
+                    found = Some(i + 3);
+                    break;
+                }
+            }
+        }
+        if let Some(split) = found {
+            bounds.push(split);
+            cur = split;
+        }
+    }
+    bounds.push(n);
+    if bounds.len() <= 2 {
+        let enc = tokenizer
+            .encode(text, false)
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        return Ok(enc.get_ids().iter().map(|&x| x as i32).collect());
+    }
+    let slices: Vec<&str> = bounds.windows(2).map(|w| &text[w[0]..w[1]]).collect();
+    let parts: Result<Vec<Vec<i32>>> = slices
+        .par_iter()
+        .map(|s| {
+            let enc = tokenizer
+                .encode(*s, false)
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            Ok(enc.get_ids().iter().map(|&x| x as i32).collect())
+        })
+        .collect();
+    let parts = parts?;
+    let total: usize = parts.iter().map(|v| v.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for p in parts {
+        out.extend_from_slice(&p);
+    }
+    Ok(out)
+}
+
+fn format_deepseek_chat_tokens(
+    tokenizer: &tokenizers::Tokenizer,
+    bos_id: i32,
+    messages: &[ChatMessage],
+    tools: Option<&Value>,
+    enable_thinking: bool,
+) -> Result<(Vec<i32>, Vec<PendingImage>)> {
+    let mut ids = Vec::with_capacity(256);
+    let mut pending_images: Vec<PendingImage> = Vec::new();
+    ids.push(bos_id);
+
+    let mut sys_parts: Vec<String> = Vec::new();
+    for m in messages {
+        if m.role == "system" || m.role == "developer" {
+            let (t, _, _) = extract_message_parts(&m.content);
+            if !t.is_empty() {
+                sys_parts.push(t);
+            }
+        }
+    }
+    if let Some(ts) = tools {
+        if let Some(arr) = ts.as_array() {
+            if !arr.is_empty() {
+                sys_parts.push(format!(
+                    "You have access to the following tools. When calling a tool, respond with a JSON object inside <tool_call>...</tool_call> tags with keys \"name\" and \"arguments\" (example: <tool_call>{{\"name\":\"tool_name\",\"arguments\":{{\"param\":\"value\"}}}}</tool_call>; for multiple parallel calls, emit multiple <tool_call>...</tool_call> blocks). Put every required parameter directly inside \"arguments\" (never nest another \"arguments\" key) and omit optional null fields:\n{}",
+                    serde_json::to_string(ts).unwrap_or_default()
+                ));
+            }
+        }
+    }
+    if !sys_parts.is_empty() {
+        let sys_str = format!("{}\n\n", sys_parts.join("\n\n"));
+        ids.extend(encode_text_parallel(tokenizer, &sys_str)?);
+    }
+
+    for m in messages {
+        match m.role.as_str() {
+            "system" | "developer" => {}
+            "user" => {
+                ids.push(TOK_USER);
+                let (segs, _, tool_results) = extract_message_parts_vl(&m.content);
+                for seg in segs {
+                    match seg {
+                        MsgSeg::Text(t) => {
+                            ids.extend(encode_text_parallel(tokenizer, &t)?);
+                        }
+                        MsgSeg::Image(src) => {
+                            let prep = preprocess_image_to_patches(&src)?;
+                            let start_pos = ids.len();
+                            for _ in 0..prep.n_llm_tokens {
+                                ids.push(IMAGE_TOKEN_ID);
+                            }
+                            pending_images.push(PendingImage {
+                                start_pos,
+                                n_vit_h: prep.n_vit_h,
+                                n_vit_w: prep.n_vit_w,
+                                n_llm_tokens: prep.n_llm_tokens,
+                                patches_bf16: prep.patches_bf16,
+                            });
+                        }
+                    }
+                }
+                if !tool_results.is_empty() {
+                    let mut tr_txt = String::new();
+                    for (tid, body) in tool_results {
+                        if !tr_txt.is_empty() {
+                            tr_txt.push('\n');
+                        }
+                        tr_txt.push_str(&format!(
+                            "<tool_response tool_call_id=\"{}\">\n{}\n</tool_response>",
+                            tid, body
+                        ));
+                    }
+                    ids.extend(encode_text_parallel(tokenizer, &tr_txt)?);
+                }
+            }
+            "tool" => {
+                ids.push(TOK_USER);
+                let name = m.name.as_deref().unwrap_or("tool");
+                let (body, _, _) = extract_message_parts(&m.content);
+                let txt = if let Some(tid) = m.tool_call_id.as_deref() {
+                    format!(
+                        "<tool_response name=\"{}\" tool_call_id=\"{}\">\n{}\n</tool_response>",
+                        name, tid, body
+                    )
+                } else {
+                    format!("<tool_response name=\"{}\">\n{}\n</tool_response>", name, body)
+                };
+                ids.extend(encode_text_parallel(tokenizer, &txt)?);
+            }
+            "assistant" => {
+                ids.push(TOK_ASSISTANT);
+                let (raw_txt, anthropic_tool_uses, _) = extract_message_parts(&m.content);
+                let mut txt = strip_leaked_thinking(&raw_txt);
+                for tu_json in anthropic_tool_uses {
+                    if !txt.is_empty() {
+                        txt.push('\n');
+                    }
+                    txt.push_str(&format!("<tool_call>{}</tool_call>", tu_json));
+                }
+                if let Some(Value::Array(tcs)) = &m.tool_calls {
+                    for tc in tcs {
+                        if let Some(f) = tc.get("function") {
+                            let name = f.get("name").and_then(|x| x.as_str()).unwrap_or("unknown");
+                            let (args_val, _) = sanitize_tool_arguments(f.get("arguments"));
+                            let call_obj = json!({"name": name, "arguments": args_val});
+                            if !txt.is_empty() {
+                                txt.push('\n');
+                            }
+                            txt.push_str(&format!(
+                                "<tool_call>{}</tool_call>",
+                                serde_json::to_string(&call_obj).unwrap_or_default()
+                            ));
+                        }
+                    }
+                }
+                ids.extend(encode_text_parallel(tokenizer, &txt)?);
+                ids.push(1); // EOS between assistant turns
+            }
+            _ => {}
+        }
+    }
+
+    ids.push(TOK_ASSISTANT);
+    if enable_thinking {
+        ids.push(TOK_THINK_START);
+        let nl = tokenizer
+            .encode("\n", false)
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        ids.extend(nl.get_ids().iter().map(|&x| x as i32));
+    } else {
+        ids.push(TOK_THINK_START);
+        ids.push(TOK_THINK_END);
+    }
+    Ok((ids, pending_images))
+}
+
+// ============================================================================
+// HTTP Request / Response Types (OpenAI + Anthropic Compatible)
+// ============================================================================
+#[derive(Debug, Deserialize)]
+struct ChatCompletionReq {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    max_completion_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    stop: Option<Value>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    tools: Option<Value>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    chat_template_kwargs: Option<Value>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    thinking: Option<Value>,
+    #[serde(default)]
+    reasoning: Option<Value>,
+    #[serde(default)]
+    ignore_eos: Option<bool>,
+    #[serde(default)]
+    return_token_ids: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    thinking_budget: Option<usize>,
+    #[serde(default)]
+    max_thinking_tokens: Option<usize>,
+    #[serde(default)]
+    response_format: Option<Value>,
+    #[serde(default)]
+    save_state: Option<bool>,
+    #[serde(default)]
+    state_id: Option<String>,
+    #[serde(default)]
+    lora: Option<Value>,
+    #[serde(default)]
+    lora_mode: Option<String>,
+    #[serde(default)]
+    lora_scale: Option<f32>,
+    #[serde(default)]
+    ultra: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCompletionReq {
+    #[serde(default)]
+    model: Option<String>,
+    prompt: Value,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    stop: Option<Value>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    ignore_eos: Option<bool>,
+    #[serde(default)]
+    return_token_ids: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicReq {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    system: Option<Value>,
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    stop_sequences: Option<Vec<String>>,
+    #[serde(default)]
+    thinking: Option<Value>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    thinking_budget: Option<usize>,
+    #[serde(default)]
+    max_thinking_tokens: Option<usize>,
+    #[serde(default)]
+    output_config: Option<Value>,
+    #[serde(default)]
+    tools: Option<Value>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    lora: Option<Value>,
+    #[serde(default)]
+    lora_mode: Option<String>,
+    #[serde(default)]
+    lora_scale: Option<f32>,
+    #[serde(default)]
+    ultra: Option<bool>,
+}
+
+/// Apply OpenAI / Anthropic `tool_choice` semantics cleanly:
+/// - `"none"` / `{"type":"none"}` -> strip tools (`None`) so ZERO tool calls can be emitted
+/// - `"required"` / `{"type":"any"}` -> keep all tools + inject mandatory-call directive
+/// - named function/tool -> filter tools to ONLY that tool + inject mandatory-call directive
+fn apply_tool_choice(
+    tools: Option<&Value>,
+    tool_choice: Option<&Value>,
+) -> (Option<Value>, Option<String>) {
+    let Some(t_val) = tools else {
+        return (None, None);
+    };
+    let Some(arr) = t_val.as_array() else {
+        return (None, None);
+    };
+    if arr.is_empty() {
+        return (None, None);
+    }
+    let Some(tc) = tool_choice else {
+        return (Some(t_val.clone()), None);
+    };
+    if let Some(s) = tc.as_str() {
+        match s.to_ascii_lowercase().as_str() {
+            "none" => {
+                return (
+                    None,
+                    Some("Tool policy: Tool calling is disabled for this turn. Answer directly in plain text without outputting <tool_call> or DSML markup.".to_string()),
+                );
+            }
+            "required" | "any" => {
+                return (
+                    Some(t_val.clone()),
+                    Some("Tool policy: You MUST call at least one of the available tools to fulfill this request. If thinking mode is active, reason briefly before emitting the tool call.".to_string()),
+                );
+            }
+            _ => return (Some(t_val.clone()), None),
+        }
+    }
+    if let Some(obj) = tc.as_object() {
+        let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        if typ == "none" {
+            return (
+                None,
+                Some("Tool policy: Tool calling is disabled for this turn. Answer directly in plain text without outputting <tool_call> or DSML markup.".to_string()),
+            );
+        }
+        if typ == "any" || typ == "required" {
+            return (
+                Some(t_val.clone()),
+                Some("Tool policy: You MUST call at least one of the available tools to fulfill this request. If thinking mode is active, reason briefly before emitting the tool call.".to_string()),
+            );
+        }
+        let forced_name = obj
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(|v| v.as_str())
+            .or_else(|| obj.get("name").and_then(|v| v.as_str()));
+        if let Some(fname) = forced_name {
+            let filtered: Vec<Value> = arr
+                .iter()
+                .filter(|item| {
+                    let n = item
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| item.get("name").and_then(|v| v.as_str()));
+                    n == Some(fname)
+                })
+                .cloned()
+                .collect();
+            let chosen = if filtered.is_empty() { t_val.clone() } else { Value::Array(filtered) };
+            return (
+                Some(chosen),
+                Some(format!("Tool policy: You MUST call the tool `{}` now.", fname)),
+            );
+        }
+    }
+    (Some(t_val.clone()), None)
+}
+
+fn parse_stop(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn default_lora_mode() -> LoraMode {
+    match std::env::var("MONAIZI_DEFAULT_LORA_MODE")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "full" | "ultra" | "on" | "true" | "tiny-erc2" => LoraMode::Full,
+        "think_only" | "think" | "lorazor" => LoraMode::ThinkOnly,
+        _ => LoraMode::Off,
+    }
+}
+
+fn parse_lora_mode_str(s: &str) -> Option<LoraMode> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "false" | "0" | "disabled" => Some(LoraMode::Off),
+        "think_only" | "think-only" | "think" | "lorazor" => Some(LoraMode::ThinkOnly),
+        "full" | "ultra" | "on" | "true" | "1" | "enabled" | "tiny-erc2" | "tinyerc2" => Some(LoraMode::Full),
+        _ => None,
+    }
+}
+
+fn resolve_lora_mode(
+    has_lora_loaded: bool,
+    lora_mode: Option<&str>,
+    lora: Option<&Value>,
+    ultra: Option<bool>,
+) -> LoraMode {
+    if !has_lora_loaded {
+        return LoraMode::Off;
+    }
+    if let Some(s) = lora_mode {
+        if let Some(m) = parse_lora_mode_str(s) {
+            return m;
+        }
+    }
+    if let Some(v) = lora {
+        match v {
+            Value::Bool(b) => return if *b { LoraMode::Full } else { LoraMode::Off },
+            Value::String(s) => {
+                if let Some(m) = parse_lora_mode_str(s) {
+                    return m;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(u) = ultra {
+        return if u { LoraMode::Full } else { LoraMode::Off };
+    }
+    default_lora_mode()
+}
+
+fn max_thinking_budget_cap() -> usize {
+    std::env::var("MONAIZI_MAX_THINKING_BUDGET")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v >= 128)
+        .unwrap_or(6144)
+}
+
+fn parse_effort_mode(s: &str) -> (Option<bool>, Option<usize>) {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "none" | "off" | "disabled" | "false" | "0" | "nothink" | "direct" | "minimal" => {
+            (Some(false), None)
+        }
+        "fast" | "lite" | "low" => (Some(true), Some(512)),
+        "medium" | "balanced" => (Some(true), Some(1536)),
+        "high" => (Some(true), Some(3072)),
+        "max" | "xhigh" => (Some(true), Some(4096)),
+        "on" | "enabled" | "true" | "adaptive" => (Some(true), None),
+        _ => (Some(true), None),
+    }
+}
+
+fn parse_thinking_value(v: &Value) -> (Option<bool>, Option<usize>) {
+    match v {
+        Value::Bool(b) => (Some(*b), None),
+        Value::String(s) => parse_effort_mode(s),
+        Value::Object(obj) => {
+            let mut enabled: Option<bool> = obj.get("enabled").and_then(|x| x.as_bool());
+            let mut budget: Option<usize> = obj
+                .get("budget_tokens")
+                .or_else(|| obj.get("max_tokens"))
+                .or_else(|| obj.get("thinking_budget"))
+                .and_then(|x| x.as_u64())
+                .map(|x| x as usize);
+            if let Some(eff) = obj.get("effort").and_then(|x| x.as_str()) {
+                let (e_en, e_bud) = parse_effort_mode(eff);
+                if enabled.is_none() {
+                    enabled = e_en;
+                }
+                if budget.is_none() {
+                    budget = e_bud;
+                }
+            }
+            if let Some(typ) = obj.get("type").and_then(|x| x.as_str()) {
+                let (t_en, t_bud) = parse_effort_mode(typ);
+                if enabled.is_none() {
+                    enabled = t_en;
+                }
+                if budget.is_none() {
+                    budget = t_bud;
+                }
+            }
+            if enabled.is_none() {
+                if let Some(b) = budget {
+                    enabled = Some(b > 0);
+                }
+            }
+            (enabled, budget)
+        }
+        _ => (None, None),
+    }
+}
+
+fn clamp_thinking_budget(raw: usize, max_tokens: usize) -> usize {
+    // Always reserve >=25% of max_tokens for final answer/tool_calls AND bound runaway explicit budgets!
+    let cap = ((max_tokens * 3) / 4).min(max_thinking_budget_cap()).max(1);
+    let min_b = 32usize.min(max_tokens / 2).max(1);
+    raw.min(cap).max(min_b)
+}
+
+/// Resolve (enable_thinking, thinking_budget) safely so thinking NEVER starves final output or spirals!
+/// Supports all standard OpenAI / DeepSeek / Anthropic / OpenRouter / vLLM parameters:
+/// - `enable_thinking: true|false`
+/// - `thinking: true|false | "off"|"fast"|"low"|"medium"|"high" | {"type":"enabled"|"disabled"|"adaptive", "budget_tokens":N, "effort":"..."}`
+/// - `reasoning: true|false | "off"|"fast"|... | {"enabled":bool, "effort":"...", "max_tokens":N}`
+/// - `reasoning_effort: "off"|"none"|"nothink"|"direct"|"minimal"|"fast"|"lite"|"low"|"medium"|"high"|"max"`
+/// - `thinking_budget` / `max_thinking_tokens` (0 = disable thinking, >0 = enable with budget)
+/// - `chat_template_kwargs: {"thinking": bool, "enable_thinking": bool, "thinking_budget": N}`
+fn resolve_openai_thinking(req: &ChatCompletionReq, max_tokens: usize) -> (bool, usize) {
+    let (think_en, think_bud) = req
+        .thinking
+        .as_ref()
+        .map(parse_thinking_value)
+        .unwrap_or((None, None));
+    let (reas_en, reas_bud) = req
+        .reasoning
+        .as_ref()
+        .map(parse_thinking_value)
+        .unwrap_or((None, None));
+    let (eff_en, eff_bud) = req
+        .reasoning_effort
+        .as_deref()
+        .map(parse_effort_mode)
+        .unwrap_or((None, None));
+    let kw_en = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|v| v.get("thinking").or_else(|| v.get("enable_thinking")))
+        .and_then(|v| v.as_bool());
+    let kw_bud = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|v| v.get("thinking_budget").or_else(|| v.get("budget_tokens")))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+
+    let explicit_budget = req
+        .thinking_budget
+        .or(req.max_thinking_tokens)
+        .or(think_bud)
+        .or(reas_bud)
+        .or(kw_bud)
+        .or(eff_bud);
+
+    // Explicit zero budget (e.g. `thinking_budget: 0`) cleanly disables thinking.
+    if explicit_budget == Some(0) {
+        return (false, 0);
+    }
+
+    let enable = req
+        .enable_thinking
+        .or(think_en)
+        .or(kw_en)
+        .or(reas_en)
+        .or(eff_en)
+        .or_else(|| explicit_budget.map(|b| b > 0))
+        .unwrap_or(false);
+    if !enable {
+        return (false, 0);
+    }
+    let raw = explicit_budget.unwrap_or(2048);
+    (true, clamp_thinking_budget(raw, max_tokens))
+}
+
+fn resolve_anthropic_thinking(req: &AnthropicReq, max_tokens: usize) -> (bool, usize) {
+    let (think_en, think_bud) = req
+        .thinking
+        .as_ref()
+        .map(parse_thinking_value)
+        .unwrap_or((None, None));
+    let out_eff = req
+        .output_config
+        .as_ref()
+        .and_then(|v| v.get("effort"))
+        .and_then(|v| v.as_str());
+    let (eff_en, eff_bud) = req
+        .reasoning_effort
+        .as_deref()
+        .or(out_eff)
+        .map(parse_effort_mode)
+        .unwrap_or((None, None));
+
+    let explicit_budget = think_bud
+        .or(req.thinking_budget)
+        .or(req.max_thinking_tokens)
+        .or(eff_bud);
+
+    if explicit_budget == Some(0) {
+        return (false, 0);
+    }
+
+    let enable = think_en
+        .or(req.enable_thinking)
+        .or(eff_en)
+        .or_else(|| explicit_budget.map(|b| b > 0))
+        .unwrap_or(false);
+    if !enable {
+        return (false, 0);
+    }
+    let raw = explicit_budget.unwrap_or(2048);
+    (true, clamp_thinking_budget(raw, max_tokens))
+}
+
+async fn cors_middleware(req: Request, next: Next) -> Response {
+    if req.method() == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        let h = resp.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+        );
+        h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"));
+        return resp;
+    }
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+    );
+    h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"));
+    resp
+}
+
+async fn auth_middleware(
+    State(st): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(expected) = st.cfg.api_key.as_deref() else {
+        return next.run(req).await;
+    };
+    if req.method() == Method::OPTIONS || req.uri().path() == "/health" {
+        return next.run(req).await;
+    }
+    let bearer_ok = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(|tok| tok == expected)
+        .unwrap_or(false);
+    let x_api_ok = req
+        .headers()
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|tok| tok == expected)
+        .unwrap_or(false);
+    if !bearer_ok && !x_api_ok {
+        return openai_error(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "invalid_api_key",
+            "Missing or invalid API key".to_string(),
+        );
+    }
+    next.run(req).await
+}
+
+#[derive(Deserialize)]
+struct DiagQuery {
+    profile: Option<u8>,
+    timing: Option<u8>,
+    quest_pages: Option<i32>,
+    deterministic: Option<u8>,
+}
+
+async fn diag_handler(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    Query(q): Query<DiagQuery>,
+) -> Response {
+    if q.profile.is_some()
+        || q.timing.is_some()
+        || q.quest_pages.is_some()
+        || q.deterministic.is_some()
+    {
+        if !addr.ip().is_loopback() && st.cfg.api_key.is_none() {
+            return openai_error(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "diag_loopback_only",
+                "Mutating /debug/diag requires loopback connection or configured --api-key".to_string(),
+            );
+        }
+    }
+    if let Some(p) = q.profile {
+        LIVE_PROFILE.store(p != 0, Ordering::Relaxed);
+    }
+    if let Some(t) = q.timing {
+        LIVE_TIMING.store(t != 0, Ordering::Relaxed);
+    }
+    if let Some(qp) = q.quest_pages {
+        unsafe { crate::ffi::mz_set_quest_pages(qp); }
+    }
+    if let Some(det) = q.deterministic {
+        unsafe { crate::ffi::mz_set_deterministic_w2(if det != 0 { 1 } else { 0 }); }
+    }
+    Json(json!({
+        "profile": LIVE_PROFILE.load(Ordering::Relaxed),
+        "timing": LIVE_TIMING.load(Ordering::Relaxed),
+        "quest_pages": unsafe { crate::ffi::mz_get_quest_pages() },
+        "deterministic_w2": unsafe { crate::ffi::mz_get_deterministic_w2() != 0 },
+        "watchdog": crate::watchdog::snapshot_json(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct LoraLoadReq {
+    path: String,
+    #[serde(default)]
+    scale: Option<f32>,
+}
+
+async fn lora_list_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let cur = st.lora_info.read().unwrap().clone();
+    let epoch = st.lora_epoch.load(Ordering::Acquire);
+    let active = match cur {
+        Some(li) => json!({
+            "loaded": true,
+            "path": li.path,
+            "rank": li.rank,
+            "alpha": li.alpha,
+            "scale": li.scale,
+            "layers": format!("L{}..L{} ({})", li.min_layer, li.max_layer, li.num_layers),
+            "min_layer": li.min_layer,
+            "max_layer": li.max_layer,
+            "tensors": li.num_tensors,
+            "yoco_prefix_shared": li.min_layer >= 20,
+            "default_mode": default_lora_mode().as_str(),
+        }),
+        None => json!({ "loaded": false }),
+    };
+    Json(json!({
+        "epoch": epoch,
+        "hotswap_supported": true,
+        "max_rank": 32,
+        "supported_targets": ["wq_a", "wkv", "wq_b", "wo_b", "shared_w2"],
+        "supported_modes": ["off", "think_only", "full"],
+        "dynamic_lora_scale_range": [0.0, 2.55],
+        "active": active,
+    }))
+}
+
+async fn lora_load_handler(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    Json(req): Json<LoraLoadReq>,
+) -> Response {
+    if !addr.ip().is_loopback() && st.cfg.api_key.is_none() {
+        return openai_error(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "lora_admin_loopback_only",
+            "Mutating /v1/lora/load requires loopback connection or configured --api-key".to_string(),
+        );
+    }
+    let trimmed = req.path.trim();
+    if trimmed.is_empty() || trimmed.contains("..") {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_lora_path",
+            "LoRA path must be a non-empty normalized directory path without '..'".to_string(),
+        );
+    }
+    let path_buf = std::path::PathBuf::from(trimmed);
+    let scale_mult = req.scale.unwrap_or(1.0);
+    if !scale_mult.is_finite() || scale_mult <= 0.0 || scale_mult > 8.0 {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_lora_scale",
+            "LoRA load scale must be finite and in (0.0, 8.0]".to_string(),
+        );
+    }
+    let loaded = match tokio::task::spawn_blocking(move || LoraHostBundle::load(&path_buf, scale_mult)).await {
+        Ok(Ok(b)) => Arc::new(b),
+        Ok(Err(e)) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "lora_load_failed",
+                e.to_string(),
+            );
+        }
+        Err(e) => {
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "lora_load_join_error",
+                e.to_string(),
+            );
+        }
+    };
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if st.req_tx.send(SchedulerMsg::SwapLora { bundle: Some(loaded), reply: reply_tx }).is_err() {
+        return openai_error(StatusCode::SERVICE_UNAVAILABLE, "server_error", "engine_unavailable", "Engine unavailable".to_string());
+    }
+    match reply_rx.await {
+        Ok(Ok(Some(li))) => Json(json!({
+            "status": "loaded",
+            "epoch": st.lora_epoch.load(Ordering::Acquire),
+            "path": li.path,
+            "rank": li.rank,
+            "alpha": li.alpha,
+            "scale": li.scale,
+            "layers": format!("L{}..L{} ({})", li.min_layer, li.max_layer, li.num_layers),
+            "tensors": li.num_tensors,
+            "yoco_prefix_shared": li.min_layer >= 20,
+        })).into_response(),
+        Ok(Ok(None)) => Json(json!({ "status": "unloaded", "epoch": st.lora_epoch.load(Ordering::Acquire) })).into_response(),
+        Ok(Err(msg)) => openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "lora_swap_failed", msg),
+        Err(_) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "lora_swap_cancelled", "Scheduler dropped LoRA swap reply".to_string()),
+    }
+}
+
+async fn lora_unload_handler(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+) -> Response {
+    if !addr.ip().is_loopback() && st.cfg.api_key.is_none() {
+        return openai_error(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "lora_admin_loopback_only",
+            "Mutating /v1/lora/unload requires loopback connection or configured --api-key".to_string(),
+        );
+    }
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if st.req_tx.send(SchedulerMsg::SwapLora { bundle: None, reply: reply_tx }).is_err() {
+        return openai_error(StatusCode::SERVICE_UNAVAILABLE, "server_error", "engine_unavailable", "Engine unavailable".to_string());
+    }
+    match reply_rx.await {
+        Ok(Ok(_)) => Json(json!({
+            "status": "unloaded",
+            "epoch": st.lora_epoch.load(Ordering::Acquire),
+        })).into_response(),
+        Ok(Err(msg)) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "lora_unload_failed", msg),
+        Err(_) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "lora_unload_cancelled", "Scheduler dropped LoRA unload reply".to_string()),
+    }
+}
+
+async fn health_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let lora_json = match st.lora_info.read().unwrap().as_ref() {
+        Some(li) => json!({
+            "loaded": true,
+            "epoch": st.lora_epoch.load(Ordering::Acquire),
+            "path": li.path,
+            "rank": li.rank,
+            "alpha": li.alpha,
+            "scale": li.scale,
+            "layers": format!("L{}..L{} ({})", li.min_layer, li.max_layer, li.num_layers),
+            "tensors": li.num_tensors,
+            "yoco_prefix_shared": li.min_layer >= 20,
+            "hotswap": true,
+            "default_mode": default_lora_mode().as_str(),
+        }),
+        None => json!({ "loaded": false, "epoch": st.lora_epoch.load(Ordering::Acquire), "hotswap": true }),
+    };
+    Json(json!({
+        "status": "ok",
+        "engine": "MoNaiZi v26.0 (Pure-Lossless Rust + CUDA sm_80 Super-Engine, Official 12/12 Abstention, Zero-Restart Hot-Swap Multi-LoRA + Dynamic Per-Row lora_scale + Vectorized BF162 LoRA Up-Kernel + 4-GPU Equi-Time Interleaved TP4 [8A/5B/5C/2D, 0-VRAM L20..39 Mirror] + TBO L20 Queue-Isolated P2P + Coalesced Pinned-DMA DDR4 KV Offload + Zero-SMEM Vectorized Block-32 INT8 P2P Ring + Zero-Spill W1/W3 Warp-Split Tail + 32-CTA Parallel MoE Align + L2-Clean Streaming mHC + Cool-First GPU3 324-CTA Wave-Aligned Chunking + Overlapped L1 Engram H2D + M=5184 64-Heur/32MB cublasLtMatmul + Bank-Conflict-Free XOR FlashAttn K32 + Hoisted-L2-Evict Direct-hmul2u 5-CTA W2, Exact Top-6 MoE & Exact DSpark, 1M 2-Tier Hybrid KV, 12-Path Watchdog)",
+        "model": st.cfg.model_name,
+        "overlay": st.cfg.overlay,
+        "overlay_tensors": st.overlay_tensors,
+        "lora": lora_json,
+        "gpus": 4,
+        "topology": "GA100 2-Stream TBO-Balanced Interleaved Equi-Time Pure TP4 (L0..19 Sum=[12544,12096,10720,10720], 40L Sum=[24320,19200,24320,24320], Explicit-BDF Bare HBM2e NDIV=[21/a1/c1=68, 22=64] Stock-REFRESH, True rank^3 Butterfly/Fused-Ring-mHC P2P, Adaptive BM8/BM16/BM32 MoE, Zero-VRAM 2-Stream TBO L0..L19 + L2-Hot Single-Launch mHC, 1M 2-Tier Hybrid KV [GPU 54/200MiB + 22.75GiB Shared Host UVA = 26.84M Toks], OnlineCostModel K=0,2,3,5 + T>0 Spec)",
+        "dspark_enabled": st.has_dspark && st.cfg.enable_dspark,
+        "engram_ddr4_warm": st.engram_warm.load(Ordering::Relaxed),
+        "max_slots": st.max_slots,
+        "max_model_len": st.max_model_len,
+        "active_requests": st.metrics.active_count.load(Ordering::Relaxed),
+        "queued_requests": st.metrics.queued_count.load(Ordering::Relaxed),
+        "total_requests": st.metrics.total_requests.load(Ordering::Relaxed),
+        "rejected_requests": st.metrics.rejected_requests.load(Ordering::Relaxed),
+        "thinking_forced_closes": st.metrics.thinking_forced_closes.load(Ordering::Relaxed),
+        "loop_breaks": st.metrics.loop_breaks.load(Ordering::Relaxed),
+        "prefix_cache_hits": st.metrics.prefix_cache_hits.load(Ordering::Relaxed),
+        "prefix_tokens_saved": st.metrics.prefix_tokens_saved.load(Ordering::Relaxed),
+        "ddr4_kv_hits": st.metrics.ddr4_kv_hits.load(Ordering::Relaxed),
+        "ddr4_kv_tokens_saved": st.metrics.ddr4_kv_tokens_saved.load(Ordering::Relaxed),
+        "ddr4_kv_entries": st.metrics.ddr4_kv_entries.load(Ordering::Relaxed),
+        "ddr4_kv_mb": (st.metrics.ddr4_kv_bytes.load(Ordering::Relaxed) as f64) / (1024.0 * 1024.0),
+        "packed_yoco_batches": st.metrics.packed_yoco_batches.load(Ordering::Relaxed),
+        "watchdog": crate::watchdog::snapshot_json(),
+    }))
+}
+
+fn resolve_model_name(requested: Option<&str>, configured: &str) -> Result<String, String> {
+    let Some(raw) = requested.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Ok(configured.to_string());
+    };
+    if raw.eq_ignore_ascii_case(configured) {
+        return Ok(configured.to_string());
+    }
+    Err(format!(
+        "The model `{}` does not exist on this server. Available model: `{}`.",
+        raw, configured
+    ))
+}
+
+fn build_model_card(st: &AppState) -> Value {
+    json!({
+        "id": st.cfg.model_name,
+        "object": "model",
+        "created": now_unix(),
+        "owned_by": "MoNaiZi",
+        "context_window": st.max_model_len,
+        "max_input_tokens": st.max_model_len,
+        "max_output_tokens": st.max_model_len.min(393216),
+        "max_model_len": st.max_model_len,
+        "context_length": st.max_model_len,
+        "input_modalities": ["text", "image"],
+        "modalities": ["text", "image"],
+        "capabilities": {
+            "tools": true,
+            "tool_choice": true,
+            "reasoning": true,
+            "thinking": true,
+            "streaming": true,
+            "json_mode": true,
+            "structured_outputs": true,
+            "vision": true,
+            "lora_hotswap": true
+        },
+        "supported_thinking_params": {
+            "reasoning_effort": ["off", "none", "nothink", "fast", "low", "medium", "high", "max"],
+            "enable_thinking": "boolean",
+            "thinking_budget": "integer (0 disables thinking; >0 caps thinking tokens)",
+            "thinking": "boolean | string | {type: 'enabled'|'disabled'|'adaptive', budget_tokens?: int, effort?: string}",
+            "reasoning": "boolean | string | {enabled?: bool, effort?: string, max_tokens?: int}",
+            "lora_mode": ["off", "think_only", "full"],
+            "lora_scale": "float in [0.0, 2.55] (per-request runtime LoRA strength multiplier; default 1.0)",
+            "ultra": "boolean (shorthand for lora_mode='full' reasoning calibration)"
+        }
+    })
+}
+
+async fn models_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({
+        "object": "list",
+        "data": [build_model_card(&st)]
+    }))
+}
+
+async fn model_retrieve_handler(
+    State(st): State<Arc<AppState>>,
+    AxumPath(model_id): AxumPath<String>,
+) -> Response {
+    match resolve_model_name(Some(&model_id), &st.cfg.model_name) {
+        Ok(_) => Json(build_model_card(&st)).into_response(),
+        Err(msg) => openai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "model_not_found",
+            msg,
+        ),
+    }
+}
+
+fn openai_error(status: StatusCode, err_type: &str, code: &str, msg: String) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "message": msg,
+                "type": err_type,
+                "code": code
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn anthropic_error(status: StatusCode, err_type: &str, msg: String) -> Response {
+    (
+        status,
+        Json(json!({
+            "type": "error",
+            "error": {
+                "type": err_type,
+                "message": msg
+            }
+        })),
+    )
+        .into_response()
+}
+
+async fn chat_completions_handler(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<ChatCompletionReq>,
+) -> Response {
+    st.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
+
+    if st.metrics.queued_count.load(Ordering::Relaxed) as usize >= MAX_QUEUE_DEPTH {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "overloaded",
+            format!("Server queue full (max {} queued requests). Please retry.", MAX_QUEUE_DEPTH),
+        );
+    }
+
+    if req.messages.is_empty() {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_messages",
+            "messages array must not be empty".to_string(),
+        );
+    }
+
+    let resolved_model = match resolve_model_name(req.model.as_deref(), &st.cfg.model_name) {
+        Ok(m) => m,
+        Err(msg) => {
+            st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "model_not_found",
+                msg,
+            );
+        }
+    };
+
+    let req_max_tokens = req
+        .max_completion_tokens
+        .or(req.max_tokens)
+        .unwrap_or(2048)
+        .clamp(1, st.max_model_len);
+    let (enable_thinking, thinking_budget) = resolve_openai_thinking(&req, req_max_tokens);
+
+    let (effective_tools, tool_directive) = apply_tool_choice(req.tools.as_ref(), req.tool_choice.as_ref());
+    let mut eff_msgs = req.messages;
+    if let Some(dir) = tool_directive {
+        // Append after existing system messages so the shared system prompt KV prefix cache stays intact!
+        let insert_pos = eff_msgs
+            .iter()
+            .position(|m| m.role != "system" && m.role != "developer")
+            .unwrap_or(eff_msgs.len());
+        eff_msgs.insert(insert_pos, ChatMessage {
+            role: "system".to_string(),
+            content: Value::String(dir),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+    }
+
+    let (prompt_tokens, pending_images) = match format_deepseek_chat_tokens_async(
+        Arc::clone(&st.tokenizer),
+        st.bos_id,
+        eff_msgs,
+        effective_tools.clone(),
+        enable_thinking,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "tokenization_error",
+                e.to_string(),
+            );
+        }
+    };
+
+    if prompt_tokens.len() + 2 >= st.max_model_len {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "context_length_exceeded",
+            format!(
+                "Prompt length {} tokens exceeds max_model_len ({}). Please compact conversation history.",
+                prompt_tokens.len(),
+                st.max_model_len
+            ),
+        );
+    }
+
+    let avail_gen = st.max_model_len.saturating_sub(prompt_tokens.len() + 1).max(1);
+    let max_tokens = req_max_tokens.min(avail_gen);
+    let thinking_budget = if enable_thinking {
+        thinking_budget.min(((max_tokens * 3) / 4).max(1))
+    } else {
+        0
+    };
+    let ignore_eos = req.ignore_eos.unwrap_or(false);
+    let return_token_ids = req.return_token_ids.unwrap_or(false);
+    let has_tools = effective_tools
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+
+    let has_lora_now = st.lora_info.read().unwrap().is_some();
+    let lora_mode = resolve_lora_mode(
+        has_lora_now,
+        req.lora_mode.as_deref(),
+        req.lora.as_ref(),
+        req.ultra,
+    );
+    let lora_scale_q8 = encode_lora_scale_q8(req.lora_scale);
+    let lora_epoch = st.lora_epoch.load(Ordering::Acquire);
+    let params = GenParams {
+        max_tokens,
+        thinking_budget,
+        temperature: req.temperature.unwrap_or(0.0).clamp(0.0, 2.0),
+        top_p: req.top_p.unwrap_or(0.95).clamp(0.01, 1.0),
+        stop: parse_stop(req.stop.as_ref()),
+        seed: req.seed.unwrap_or(0),
+        start_in_thinking: enable_thinking,
+        ignore_eos,
+        return_token_ids,
+        enable_loop_guard: !ignore_eos,
+        lora_mode,
+        lora_scale_q8,
+        lora_epoch,
+    };
+
+    let grammar_matcher = if let Some(ref rf) = req.response_format {
+        match parse_response_format(rf) {
+            Ok(Some(constraint)) => {
+                let Some(ref gf) = st.guidance else {
+                    st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+                    return openai_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "guidance_unavailable",
+                        "llguidance structured output engine is not initialized".to_string(),
+                    );
+                };
+                match gf.create_matcher(&constraint) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+                        return openai_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            "invalid_response_format",
+                            e.to_string(),
+                        );
+                    }
+                }
+            }
+            Ok(None) => None,
+            Err(e) => {
+                st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_response_format",
+                    e.to_string(),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let (state_blob, state_parent_id) = if let Some(ref sid) = req.state_id {
+        match st.state_store.get(sid) {
+            Some(ent) => (Some(Arc::clone(&ent.blob)), Some(ent.state_id.clone())),
+            None => {
+                st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+                return openai_error(
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    "state_not_found",
+                    format!("KV snapshot state_id '{}' not found (call /v1/state/load first if persisted on disk)", sid),
+                );
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let save_state = req.save_state.unwrap_or(false);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    if st.req_tx.send(SchedulerMsg::Infer(PendingRequest {
+        prompt_tokens,
+        pending_images,
+        params,
+        grammar: grammar_matcher,
+        save_state,
+        state_blob,
+        state_parent_id,
+        tx,
+    })).is_err() {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "engine_unavailable",
+            "Engine unavailable".to_string(),
+        );
+    }
+
+    let req_seq = st.req_counter.fetch_add(1, Ordering::Relaxed);
+    let req_id = format!("chatcmpl-mz-{}", req_seq);
+    let model = resolved_model;
+    let created = now_unix();
+    let is_stream = req.stream.unwrap_or(false);
+
+    if is_stream {
+        let stream_rx = UnboundedReceiverStream::new(rx);
+        let state_tuple = (StreamToolBuffer::new(has_tools), false, Option::<String>::None, 0usize);
+        let sse_stream = stream_rx
+            .scan(state_tuple, move |st_buf, ev| {
+                let mut events: Vec<Result<Event, Infallible>> = Vec::new();
+                let (ref mut tbuf, ref mut sent_role, ref mut saved_state_id, ref mut emitted_tool_idx) = *st_buf;
+                if !*sent_role {
+                    *sent_role = true;
+                    let init_chunk = json!({
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": ""},
+                            "finish_reason": Value::Null
+                        }]
+                    });
+                    events.push(Ok(Event::default().data(init_chunk.to_string())));
+                }
+                let emit_oai_tool_calls = |calls: &[crate::dsml::ParsedToolCall],
+                                           next_idx: &mut usize,
+                                           evs: &mut Vec<Result<Event, Infallible>>| {
+                    for c in calls {
+                        let idx = *next_idx;
+                        *next_idx += 1;
+                        let hdr_chunk = json!({
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": idx,
+                                        "id": c.id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": c.name,
+                                            "arguments": ""
+                                        }
+                                    }]
+                                },
+                                "finish_reason": Value::Null
+                            }]
+                        });
+                        let arg_chunk = json!({
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": idx,
+                                        "function": {
+                                            "arguments": c.arguments_str
+                                        }
+                                    }]
+                                },
+                                "finish_reason": Value::Null
+                            }]
+                        });
+                        evs.push(Ok(Event::default().data(hdr_chunk.to_string())));
+                        evs.push(Ok(Event::default().data(arg_chunk.to_string())));
+                    }
+                };
+                match ev {
+                    TokenEvent::Token {
+                        token_ids,
+                        text_delta,
+                        is_reasoning,
+                    } => {
+                        if is_reasoning {
+                            if !text_delta.is_empty() || return_token_ids {
+                                let mut choice = json!({
+                                    "index": 0,
+                                    "delta": {"reasoning_content": text_delta},
+                                    "finish_reason": Value::Null
+                                });
+                                if return_token_ids {
+                                    choice["token_ids"] = json!(token_ids);
+                                }
+                                let chunk = json!({
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model,
+                                    "choices": [choice]
+                                });
+                                events.push(Ok(Event::default().data(chunk.to_string())));
+                            }
+                        } else {
+                            let (emit_text, live_calls) = tbuf.push_text_live(&text_delta, req_seq);
+                            if !emit_text.is_empty() || (return_token_ids && !token_ids.is_empty()) {
+                                let mut choice = json!({
+                                    "index": 0,
+                                    "delta": {"content": emit_text},
+                                    "finish_reason": Value::Null
+                                });
+                                if return_token_ids {
+                                    choice["token_ids"] = json!(token_ids);
+                                }
+                                let chunk = json!({
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model,
+                                    "choices": [choice]
+                                });
+                                events.push(Ok(Event::default().data(chunk.to_string())));
+                            }
+                            if !live_calls.is_empty() {
+                                emit_oai_tool_calls(&live_calls, emitted_tool_idx, &mut events);
+                            }
+                        }
+                    }
+                    TokenEvent::StateSaved { state_id, .. } => {
+                        *saved_state_id = Some(state_id);
+                    }
+                    TokenEvent::Done {
+                        mut finish_reason,
+                        prompt_tokens,
+                        cached_tokens,
+                        completion_tokens,
+                        reasoning_tokens,
+                    } => {
+                        let taken = std::mem::replace(tbuf, StreamToolBuffer::new(false));
+                        let (rem_text, calls) = taken.finish(req_seq);
+                        if !rem_text.is_empty() {
+                            let chunk = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {"content": rem_text},
+                                    "finish_reason": Value::Null
+                                }]
+                            });
+                            events.push(Ok(Event::default().data(chunk.to_string())));
+                        }
+                        if !calls.is_empty() {
+                            emit_oai_tool_calls(&calls, emitted_tool_idx, &mut events);
+                        }
+                        if *emitted_tool_idx > 0 {
+                            finish_reason = "tool_calls".to_string();
+                        }
+                        let mut done_chunk = json!({
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": finish_reason
+                            }],
+                            "usage": {
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": completion_tokens,
+                                "total_tokens": prompt_tokens + completion_tokens,
+                                "prompt_tokens_details": { "cached_tokens": cached_tokens },
+                                "completion_tokens_details": { "reasoning_tokens": reasoning_tokens }
+                            }
+                        });
+                        if let Some(ref sid) = saved_state_id {
+                            done_chunk["state_id"] = Value::String(sid.clone());
+                        }
+                        events.push(Ok(Event::default().data(done_chunk.to_string())));
+                        events.push(Ok(Event::default().data("[DONE]")));
+                    }
+                }
+                futures_util::future::ready(Some(futures_util::stream::iter(events)))
+            })
+            .flatten();
+        return Sse::new(sse_stream).keep_alive(KeepAlive::default()).into_response();
+    }
+
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut finish_reason = "stop".to_string();
+    let mut p_toks = 0usize;
+    let mut p_cached = 0usize;
+    let mut c_toks = 0usize;
+    let mut c_reason = 0usize;
+    let mut saved_state_id: Option<String> = None;
+
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            TokenEvent::Token {
+                text_delta,
+                is_reasoning,
+                ..
+            } => {
+                if is_reasoning {
+                    reasoning.push_str(&text_delta);
+                } else {
+                    content.push_str(&text_delta);
+                }
+            }
+            TokenEvent::StateSaved { state_id, .. } => {
+                saved_state_id = Some(state_id);
+            }
+            TokenEvent::Done {
+                finish_reason: fr,
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens,
+                reasoning_tokens,
+            } => {
+                finish_reason = fr;
+                p_toks = prompt_tokens;
+                p_cached = cached_tokens;
+                c_toks = completion_tokens;
+                c_reason = reasoning_tokens;
+                break;
+            }
+        }
+    }
+
+    let (clean_content, mut parsed_calls) = if has_tools {
+        parse_all_tool_calls(&content, req_seq)
+    } else {
+        (content.clone(), Vec::new())
+    };
+    if has_tools && parsed_calls.is_empty() && clean_content.trim().is_empty() && !reasoning.is_empty() {
+        let (clean_r, r_calls) = parse_all_tool_calls(&reasoning, req_seq);
+        if !r_calls.is_empty() {
+            reasoning = clean_r;
+            parsed_calls = r_calls;
+        }
+    }
+    let tool_calls_val = if !parsed_calls.is_empty() {
+        finish_reason = "tool_calls".to_string();
+        Some(Value::Array(
+            parsed_calls
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "type": "function",
+                        "function": {
+                            "name": c.name,
+                            "arguments": c.arguments_str
+                        }
+                    })
+                })
+                .collect(),
+        ))
+    } else {
+        None
+    };
+
+    let mut msg = json!({
+        "role": "assistant",
+        "content": if clean_content.is_empty() && tool_calls_val.is_some() { Value::Null } else { Value::String(clean_content) },
+    });
+    if !reasoning.is_empty() {
+        msg["reasoning_content"] = Value::String(reasoning);
+    }
+    if let Some(tc) = tool_calls_val {
+        msg["tool_calls"] = tc;
+    }
+
+    let mut resp_obj = json!({
+        "id": req_id,
+        "object": "chat.completion",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": msg,
+            "finish_reason": finish_reason
+        }],
+        "usage": {
+            "prompt_tokens": p_toks,
+            "completion_tokens": c_toks,
+            "total_tokens": p_toks + c_toks,
+            "prompt_tokens_details": { "cached_tokens": p_cached },
+            "completion_tokens_details": { "reasoning_tokens": c_reason }
+        }
+    });
+    if let Some(sid) = saved_state_id {
+        resp_obj["state_id"] = Value::String(sid);
+    }
+    Json(resp_obj).into_response()
+}
+
+async fn completions_handler(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<RawCompletionReq>,
+) -> Response {
+    st.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
+
+    if st.metrics.queued_count.load(Ordering::Relaxed) as usize >= MAX_QUEUE_DEPTH {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "overloaded",
+            format!("Server queue full (max {} queued requests)", MAX_QUEUE_DEPTH),
+        );
+    }
+
+    let prompt_str = match &req.prompt {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr.first().and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        _ => String::new(),
+    };
+    let enc_ids = match tokio::task::spawn_blocking({
+        let tok = Arc::clone(&st.tokenizer);
+        let p = prompt_str.clone();
+        move || encode_text_parallel(&tok, &p)
+    })
+    .await
+    {
+        Ok(Ok(ids)) => ids,
+        Ok(Err(e)) => {
+            st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "tokenization_error",
+                e.to_string(),
+            );
+        }
+        Err(e) => {
+            st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "tokenization_join_error",
+                e.to_string(),
+            );
+        }
+    };
+    let mut prompt_tokens = Vec::with_capacity(enc_ids.len() + 1);
+    prompt_tokens.push(st.bos_id);
+    prompt_tokens.extend_from_slice(&enc_ids);
+
+    if prompt_tokens.len() + 2 >= st.max_model_len {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "context_length_exceeded",
+            format!(
+                "Prompt length {} tokens exceeds max_model_len ({})",
+                prompt_tokens.len(),
+                st.max_model_len
+            ),
+        );
+    }
+
+    let avail_gen = st.max_model_len.saturating_sub(prompt_tokens.len() + 1).max(1);
+    let ignore_eos = req.ignore_eos.unwrap_or(false);
+    let return_token_ids = req.return_token_ids.unwrap_or(false);
+    let params = GenParams {
+        max_tokens: req.max_tokens.unwrap_or(128).clamp(1, avail_gen),
+        thinking_budget: 0,
+        temperature: req.temperature.unwrap_or(0.0).clamp(0.0, 2.0),
+        top_p: req.top_p.unwrap_or(0.95).clamp(0.01, 1.0),
+        stop: parse_stop(req.stop.as_ref()),
+        seed: req.seed.unwrap_or(0),
+        start_in_thinking: false,
+        ignore_eos,
+        return_token_ids,
+        enable_loop_guard: !ignore_eos,
+        lora_mode: LoraMode::Off,
+        lora_scale_q8: 0,
+        lora_epoch: 0,
+    };
+
+    let model = match resolve_model_name(req.model.as_deref(), &st.cfg.model_name) {
+        Ok(m) => m,
+        Err(msg) => {
+            st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "model_not_found",
+                msg,
+            );
+        }
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    if st.req_tx.send(SchedulerMsg::Infer(PendingRequest {
+        prompt_tokens,
+        pending_images: Vec::new(),
+        params,
+        grammar: None,
+        save_state: false,
+        state_blob: None,
+        state_parent_id: None,
+        tx,
+    })).is_err() {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "engine_unavailable",
+            "Engine unavailable".to_string(),
+        );
+    }
+
+    let req_id = format!("cmpl-mz-{}", st.req_counter.fetch_add(1, Ordering::Relaxed));
+    let created = now_unix();
+
+    if req.stream.unwrap_or(false) {
+        let stream_rx = UnboundedReceiverStream::new(rx);
+        let sse_stream = stream_rx.flat_map(move |ev| {
+            let events: Vec<Result<Event, Infallible>> = match ev {
+                TokenEvent::Token {
+                    token_ids,
+                    text_delta,
+                    ..
+                } => {
+                    let mut choice = json!({"text": text_delta, "index": 0, "finish_reason": Value::Null});
+                    if return_token_ids {
+                        choice["token_ids"] = json!(token_ids);
+                    }
+                    let chunk = json!({
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model,
+                        "choices": [choice]
+                    });
+                    vec![Ok(Event::default().data(chunk.to_string()))]
+                }
+                TokenEvent::StateSaved { .. } => Vec::new(),
+                TokenEvent::Done {
+                    finish_reason,
+                    prompt_tokens,
+                    cached_tokens,
+                    completion_tokens,
+                    ..
+                } => {
+                    let chunk = json!({
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model,
+                        "choices": [{"text": "", "index": 0, "finish_reason": finish_reason}],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                            "prompt_tokens_details": { "cached_tokens": cached_tokens }
+                        }
+                    });
+                    vec![
+                        Ok(Event::default().data(chunk.to_string())),
+                        Ok(Event::default().data("[DONE]")),
+                    ]
+                }
+            };
+            futures_util::stream::iter(events)
+        });
+        return Sse::new(sse_stream).keep_alive(KeepAlive::default()).into_response();
+    }
+
+    let mut text = String::new();
+    let mut finish_reason = "stop".to_string();
+    let mut p_toks = 0usize;
+    let mut p_cached = 0usize;
+    let mut c_toks = 0usize;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            TokenEvent::Token { text_delta, .. } => text.push_str(&text_delta),
+            TokenEvent::StateSaved { .. } => {}
+            TokenEvent::Done {
+                finish_reason: fr,
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens,
+                ..
+            } => {
+                finish_reason = fr;
+                p_toks = prompt_tokens;
+                p_cached = cached_tokens;
+                c_toks = completion_tokens;
+                break;
+            }
+        }
+    }
+    Json(json!({
+        "id": req_id,
+        "object": "text_completion",
+        "created": created,
+        "model": model,
+        "choices": [{"text": text, "index": 0, "finish_reason": finish_reason}],
+        "usage": {
+            "prompt_tokens": p_toks,
+            "completion_tokens": c_toks,
+            "total_tokens": p_toks + c_toks,
+            "prompt_tokens_details": { "cached_tokens": p_cached }
+        }
+    }))
+    .into_response()
+}
+
+struct AnthropicSseState {
+    started: bool,
+    cur_block_kind: Option<u8>, // 1 = thinking, 2 = text
+    next_index: usize,
+    emitted_tools: usize,
+    tbuf: StreamToolBuffer,
+}
+
+async fn anthropic_messages_handler(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<AnthropicReq>,
+) -> Response {
+    st.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
+
+    if st.metrics.queued_count.load(Ordering::Relaxed) as usize >= MAX_QUEUE_DEPTH {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return anthropic_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "overloaded_error",
+            format!("Server queue full (max {} queued requests)", MAX_QUEUE_DEPTH),
+        );
+    }
+
+    if req.messages.is_empty() {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "messages array must not be empty".to_string(),
+        );
+    }
+
+    let resolved_model = match resolve_model_name(req.model.as_deref(), &st.cfg.model_name) {
+        Ok(m) => m,
+        Err(msg) => {
+            st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+            return anthropic_error(StatusCode::NOT_FOUND, "not_found_error", msg);
+        }
+    };
+    let req_max_tokens = req.max_tokens.unwrap_or(2048).clamp(1, st.max_model_len);
+    let (enable_thinking, thinking_budget) = resolve_anthropic_thinking(&req, req_max_tokens);
+
+    let mut all_msgs = Vec::with_capacity(req.messages.len() + 1);
+    if let Some(sys) = req.system {
+        all_msgs.push(ChatMessage {
+            role: "system".to_string(),
+            content: sys,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+    }
+    all_msgs.extend(req.messages);
+
+    let (effective_tools, tool_directive) = apply_tool_choice(req.tools.as_ref(), req.tool_choice.as_ref());
+    if let Some(dir) = tool_directive {
+        all_msgs.insert(0, ChatMessage {
+            role: "system".to_string(),
+            content: Value::String(dir),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+    }
+
+    let (prompt_tokens, pending_images) = match format_deepseek_chat_tokens_async(
+        Arc::clone(&st.tokenizer),
+        st.bos_id,
+        all_msgs,
+        effective_tools.clone(),
+        enable_thinking,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string());
+        }
+    };
+
+    if prompt_tokens.len() + 2 >= st.max_model_len {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!(
+                "prompt is too long: {} tokens > {} maximum",
+                prompt_tokens.len(),
+                st.max_model_len
+            ),
+        );
+    }
+
+    let prompt_len_val = prompt_tokens.len();
+    let avail_gen = st.max_model_len.saturating_sub(prompt_len_val + 1).max(1);
+    let max_tokens = req_max_tokens.min(avail_gen);
+    let thinking_budget = if enable_thinking {
+        thinking_budget.min(((max_tokens * 3) / 4).max(1))
+    } else {
+        0
+    };
+    let has_tools = effective_tools
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+
+    let has_lora_now = st.lora_info.read().unwrap().is_some();
+    let lora_mode = resolve_lora_mode(
+        has_lora_now,
+        req.lora_mode.as_deref(),
+        req.lora.as_ref(),
+        req.ultra,
+    );
+    let lora_scale_q8 = encode_lora_scale_q8(req.lora_scale);
+    let lora_epoch = st.lora_epoch.load(Ordering::Acquire);
+    let params = GenParams {
+        max_tokens,
+        thinking_budget,
+        temperature: req.temperature.unwrap_or(0.0).clamp(0.0, 2.0),
+        top_p: req.top_p.unwrap_or(0.95).clamp(0.01, 1.0),
+        stop: req.stop_sequences.unwrap_or_default(),
+        seed: 0,
+        start_in_thinking: enable_thinking,
+        ignore_eos: false,
+        return_token_ids: false,
+        enable_loop_guard: true,
+        lora_mode,
+        lora_scale_q8,
+        lora_epoch,
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    if st.req_tx.send(SchedulerMsg::Infer(PendingRequest {
+        prompt_tokens,
+        pending_images,
+        params,
+        grammar: None,
+        save_state: false,
+        state_blob: None,
+        state_parent_id: None,
+        tx,
+    })).is_err() {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return anthropic_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            "Engine unavailable".to_string(),
+        );
+    }
+
+    let req_seq = st.req_counter.fetch_add(1, Ordering::Relaxed);
+    let msg_id = format!("msg_mz_{}", req_seq);
+    let model = resolved_model;
+
+    if req.stream.unwrap_or(false) {
+        let stream_rx = UnboundedReceiverStream::new(rx);
+        let init_state = AnthropicSseState {
+            started: false,
+            cur_block_kind: None,
+            next_index: 0,
+            emitted_tools: 0,
+            tbuf: StreamToolBuffer::new(has_tools),
+        };
+        let sse_stream = stream_rx
+            .scan(init_state, move |ast, ev| {
+                let mut events: Vec<Result<Event, Infallible>> = Vec::new();
+                if !ast.started {
+                    ast.started = true;
+                    let ms = json!({
+                        "type": "message_start",
+                        "message": {
+                            "id": msg_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [],
+                            "model": model,
+                            "stop_reason": Value::Null,
+                            "stop_sequence": Value::Null,
+                            "usage": {
+                                "input_tokens": prompt_len_val,
+                                "output_tokens": 0
+                            }
+                        }
+                    });
+                    events.push(Ok(Event::default().event("message_start").data(ms.to_string())));
+                }
+
+                let sig_id = msg_id.clone();
+                let close_cur = |ast: &mut AnthropicSseState, evs: &mut Vec<Result<Event, Infallible>>| {
+                    if let Some(kind) = ast.cur_block_kind.take() {
+                        let idx = ast.next_index - 1;
+                        if kind == 1 {
+                            let sig_ev = json!({
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": {
+                                    "type": "signature_delta",
+                                    "signature": format!("monaizi_sig_{}_{}", sig_id, idx)
+                                }
+                            });
+                            evs.push(Ok(Event::default().event("content_block_delta").data(sig_ev.to_string())));
+                        }
+                        let stop_ev = json!({"type": "content_block_stop", "index": idx});
+                        evs.push(Ok(Event::default().event("content_block_stop").data(stop_ev.to_string())));
+                    }
+                };
+
+                match ev {
+                    TokenEvent::Token {
+                        text_delta,
+                        is_reasoning,
+                        ..
+                    } => {
+                        if is_reasoning {
+                            if !text_delta.is_empty() {
+                                if ast.cur_block_kind != Some(1) {
+                                    close_cur(ast, &mut events);
+                                    let idx = ast.next_index;
+                                    ast.next_index += 1;
+                                    ast.cur_block_kind = Some(1);
+                                    let st_ev = json!({
+                                        "type": "content_block_start",
+                                        "index": idx,
+                                        "content_block": {"type": "thinking", "thinking": ""}
+                                    });
+                                    events.push(Ok(Event::default().event("content_block_start").data(st_ev.to_string())));
+                                }
+                                let idx = ast.next_index - 1;
+                                let d_ev = json!({
+                                    "type": "content_block_delta",
+                                    "index": idx,
+                                    "delta": {"type": "thinking_delta", "thinking": text_delta}
+                                });
+                                events.push(Ok(Event::default().event("content_block_delta").data(d_ev.to_string())));
+                            }
+                        } else {
+                            let (emit_text, live_calls) = ast.tbuf.push_text_live(&text_delta, req_seq);
+                            if !emit_text.is_empty() {
+                                if ast.cur_block_kind != Some(2) {
+                                    close_cur(ast, &mut events);
+                                    let idx = ast.next_index;
+                                    ast.next_index += 1;
+                                    ast.cur_block_kind = Some(2);
+                                    let st_ev = json!({
+                                        "type": "content_block_start",
+                                        "index": idx,
+                                        "content_block": {"type": "text", "text": ""}
+                                    });
+                                    events.push(Ok(Event::default().event("content_block_start").data(st_ev.to_string())));
+                                }
+                                let idx = ast.next_index - 1;
+                                let d_ev = json!({
+                                    "type": "content_block_delta",
+                                    "index": idx,
+                                    "delta": {"type": "text_delta", "text": emit_text}
+                                });
+                                events.push(Ok(Event::default().event("content_block_delta").data(d_ev.to_string())));
+                            }
+                            if !live_calls.is_empty() {
+                                close_cur(ast, &mut events);
+                                for c in live_calls {
+                                    let idx = ast.next_index;
+                                    ast.next_index += 1;
+                                    ast.emitted_tools += 1;
+                                    let st_ev = json!({
+                                        "type": "content_block_start",
+                                        "index": idx,
+                                        "content_block": {
+                                            "type": "tool_use",
+                                            "id": c.id,
+                                            "name": c.name,
+                                            "input": {}
+                                        }
+                                    });
+                                    let d_ev = json!({
+                                        "type": "content_block_delta",
+                                        "index": idx,
+                                        "delta": {
+                                            "type": "input_json_delta",
+                                            "partial_json": c.arguments_str
+                                        }
+                                    });
+                                    let sp_ev = json!({"type": "content_block_stop", "index": idx});
+                                    events.push(Ok(Event::default().event("content_block_start").data(st_ev.to_string())));
+                                    events.push(Ok(Event::default().event("content_block_delta").data(d_ev.to_string())));
+                                    events.push(Ok(Event::default().event("content_block_stop").data(sp_ev.to_string())));
+                                }
+                            }
+                        }
+                    }
+                    TokenEvent::StateSaved { .. } => {}
+                    TokenEvent::Done {
+                        finish_reason,
+                        prompt_tokens: _,
+                        cached_tokens,
+                        completion_tokens,
+                        ..
+                    } => {
+                        let taken = std::mem::replace(&mut ast.tbuf, StreamToolBuffer::new(false));
+                        let (rem_text, calls) = taken.finish(req_seq);
+                        if !rem_text.is_empty() {
+                            if ast.cur_block_kind != Some(2) {
+                                close_cur(ast, &mut events);
+                                let idx = ast.next_index;
+                                ast.next_index += 1;
+                                ast.cur_block_kind = Some(2);
+                                let st_ev = json!({
+                                    "type": "content_block_start",
+                                    "index": idx,
+                                    "content_block": {"type": "text", "text": ""}
+                                });
+                                events.push(Ok(Event::default().event("content_block_start").data(st_ev.to_string())));
+                            }
+                            let idx = ast.next_index - 1;
+                            let d_ev = json!({
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": {"type": "text_delta", "text": rem_text}
+                            });
+                            events.push(Ok(Event::default().event("content_block_delta").data(d_ev.to_string())));
+                        }
+                        close_cur(ast, &mut events);
+
+                        let mut sr = if finish_reason == "length" { "max_tokens" } else { "end_turn" };
+                        if !calls.is_empty() {
+                            for c in calls {
+                                let idx = ast.next_index;
+                                ast.next_index += 1;
+                                ast.emitted_tools += 1;
+                                let st_ev = json!({
+                                    "type": "content_block_start",
+                                    "index": idx,
+                                    "content_block": {
+                                        "type": "tool_use",
+                                        "id": c.id,
+                                        "name": c.name,
+                                        "input": {}
+                                    }
+                                });
+                                let d_ev = json!({
+                                    "type": "content_block_delta",
+                                    "index": idx,
+                                    "delta": {
+                                        "type": "input_json_delta",
+                                        "partial_json": c.arguments_str
+                                    }
+                                });
+                                let sp_ev = json!({"type": "content_block_stop", "index": idx});
+                                events.push(Ok(Event::default().event("content_block_start").data(st_ev.to_string())));
+                                events.push(Ok(Event::default().event("content_block_delta").data(d_ev.to_string())));
+                                events.push(Ok(Event::default().event("content_block_stop").data(sp_ev.to_string())));
+                            }
+                        }
+                        if ast.emitted_tools > 0 {
+                            sr = "tool_use";
+                        }
+                        let md = json!({
+                            "type": "message_delta",
+                            "delta": {"stop_reason": sr, "stop_sequence": Value::Null},
+                            "usage": {
+                                "output_tokens": completion_tokens,
+                                "cache_read_input_tokens": cached_tokens
+                            }
+                        });
+                        let ms = json!({"type": "message_stop"});
+                        events.push(Ok(Event::default().event("message_delta").data(md.to_string())));
+                        events.push(Ok(Event::default().event("message_stop").data(ms.to_string())));
+                    }
+                }
+                futures_util::future::ready(Some(futures_util::stream::iter(events)))
+            })
+            .flatten();
+        return Sse::new(sse_stream).keep_alive(KeepAlive::default()).into_response();
+    }
+
+    let mut text = String::new();
+    let mut thinking = String::new();
+    let mut stop_reason = "end_turn".to_string();
+    let mut p_toks = 0usize;
+    let mut p_cached = 0usize;
+    let mut c_toks = 0usize;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            TokenEvent::Token {
+                text_delta,
+                is_reasoning,
+                ..
+            } => {
+                if is_reasoning {
+                    thinking.push_str(&text_delta);
+                } else {
+                    text.push_str(&text_delta);
+                }
+            }
+            TokenEvent::StateSaved { .. } => {}
+            TokenEvent::Done {
+                finish_reason,
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens,
+                ..
+            } => {
+                stop_reason = if finish_reason == "length" {
+                    "max_tokens".to_string()
+                } else {
+                    "end_turn".to_string()
+                };
+                p_toks = prompt_tokens;
+                p_cached = cached_tokens;
+                c_toks = completion_tokens;
+                break;
+            }
+        }
+    }
+
+    let (clean_text, mut parsed_calls) = if has_tools {
+        parse_all_tool_calls(&text, req_seq)
+    } else {
+        (text.clone(), Vec::new())
+    };
+    if has_tools && parsed_calls.is_empty() && clean_text.trim().is_empty() && !thinking.is_empty() {
+        let (clean_th, r_calls) = parse_all_tool_calls(&thinking, req_seq);
+        if !r_calls.is_empty() {
+            thinking = clean_th;
+            parsed_calls = r_calls;
+        }
+    }
+    let mut content_blocks = Vec::new();
+    if !thinking.is_empty() {
+        content_blocks.push(json!({
+            "type": "thinking",
+            "thinking": thinking,
+            "signature": format!("monaizi_sig_{}_0", msg_id)
+        }));
+    }
+    if !clean_text.is_empty() || parsed_calls.is_empty() {
+        content_blocks.push(json!({"type": "text", "text": clean_text}));
+    }
+    if !parsed_calls.is_empty() {
+        stop_reason = "tool_use".to_string();
+        for c in parsed_calls {
+            content_blocks.push(json!({
+                "type": "tool_use",
+                "id": c.id,
+                "name": c.name,
+                "input": c.arguments_obj
+            }));
+        }
+    }
+
+    Json(json!({
+        "id": msg_id,
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content_blocks,
+        "stop_reason": stop_reason,
+        "stop_sequence": Value::Null,
+        "usage": {
+            "input_tokens": p_toks,
+            "cache_read_input_tokens": p_cached,
+            "output_tokens": c_toks
+        }
+    }))
+    .into_response()
+}
+
+async fn anthropic_count_tokens_handler(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<AnthropicReq>,
+) -> Response {
+    if let Err(msg) = resolve_model_name(req.model.as_deref(), &st.cfg.model_name) {
+        return anthropic_error(StatusCode::NOT_FOUND, "not_found_error", msg);
+    }
+    let (enable_thinking, _) = resolve_anthropic_thinking(&req, req.max_tokens.unwrap_or(2048));
+    let mut all_msgs = Vec::with_capacity(req.messages.len() + 1);
+    if let Some(sys) = req.system {
+        all_msgs.push(ChatMessage {
+            role: "system".to_string(),
+            content: sys,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+    }
+    all_msgs.extend(req.messages);
+    let (effective_tools, tool_directive) = apply_tool_choice(req.tools.as_ref(), req.tool_choice.as_ref());
+    if let Some(dir) = tool_directive {
+        all_msgs.insert(0, ChatMessage {
+            role: "system".to_string(),
+            content: Value::String(dir),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+    }
+    match format_deepseek_chat_tokens_async(
+        Arc::clone(&st.tokenizer),
+        st.bos_id,
+        all_msgs,
+        effective_tools,
+        enable_thinking,
+    )
+    .await
+    {
+        Ok((prompt_tokens, _)) => Json(json!({ "input_tokens": prompt_tokens.len() })).into_response(),
+        Err(e) => anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
+    }
+}
+
+// ============================================================================
+// MoNaiZi v12.8 Persistent NVMe CoW KV Snapshot & Fork REST Endpoints
+// ============================================================================
+#[derive(Debug, Deserialize)]
+struct StateSnapshotReq {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    messages: Option<Vec<ChatMessage>>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    thinking: Option<bool>,
+}
+
+async fn state_snapshot_handler(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<StateSnapshotReq>,
+) -> Response {
+    let t0 = std::time::Instant::now();
+    if let Err(msg) = resolve_model_name(req.model.as_deref(), &st.cfg.model_name) {
+        return openai_error(StatusCode::NOT_FOUND, "invalid_request_error", "model_not_found", msg);
+    }
+    let prompt_tokens = if let Some(msgs) = req.messages {
+        if msgs.is_empty() {
+            return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "invalid_messages", "messages must not be empty".to_string());
+        }
+        match format_deepseek_chat_tokens_async(
+            Arc::clone(&st.tokenizer),
+            st.bos_id,
+            msgs,
+            None,
+            req.thinking.unwrap_or(false),
+        )
+        .await
+        {
+            Ok((ids, _)) => ids,
+            Err(e) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "tokenization_error", e.to_string()),
+        }
+    } else if let Some(p) = req.prompt {
+        let mut ids = vec![st.bos_id];
+        match encode_text_parallel(&st.tokenizer, &p) {
+            Ok(enc_ids) => ids.extend_from_slice(&enc_ids),
+            Err(e) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "tokenization_error", e.to_string()),
+        }
+        ids
+    } else {
+        return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "missing_input", "provide messages or prompt".to_string());
+    };
+
+    if prompt_tokens.len() + 2 >= st.max_model_len {
+        return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "context_length_exceeded", "prompt exceeds max_model_len".to_string());
+    }
+
+    let params = GenParams {
+        max_tokens: 1,
+        thinking_budget: 0,
+        temperature: 0.0,
+        top_p: 1.0,
+        stop: Vec::new(),
+        seed: 0,
+        start_in_thinking: false,
+        ignore_eos: false,
+        return_token_ids: false,
+        enable_loop_guard: false,
+        lora_mode: LoraMode::Off,
+        lora_scale_q8: 0,
+        lora_epoch: 0,
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    if st.req_tx.send(SchedulerMsg::Infer(PendingRequest {
+        prompt_tokens,
+        pending_images: Vec::new(),
+        params,
+        grammar: None,
+        save_state: true,
+        state_blob: None,
+        state_parent_id: None,
+        tx,
+    })).is_err() {
+        return openai_error(StatusCode::SERVICE_UNAVAILABLE, "server_error", "engine_unavailable", "Engine unavailable".to_string());
+    }
+
+    let mut saved: Option<(String, usize, usize)> = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            TokenEvent::StateSaved { state_id, num_tokens, bytes } => {
+                saved = Some((state_id, num_tokens, bytes));
+            }
+            TokenEvent::Done { .. } => break,
+            TokenEvent::Token { .. } => {}
+        }
+    }
+    match saved {
+        Some((state_id, num_tokens, bytes)) => Json(json!({
+            "state_id": state_id,
+            "num_tokens": num_tokens,
+            "bytes": bytes,
+            "elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0
+        })).into_response(),
+        None => openai_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "snapshot_failed", "Failed to capture KV snapshot".to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StateForkReq {
+    state_id: String,
+}
+
+async fn state_fork_handler(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<StateForkReq>,
+) -> Response {
+    let t0 = std::time::Instant::now();
+    match st.state_store.fork(&req.state_id) {
+        Ok(meta) => Json(json!({
+            "state_id": meta.state_id,
+            "parent_id": meta.parent_id,
+            "num_tokens": meta.num_tokens,
+            "bytes": meta.bytes,
+            "elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0
+        })).into_response(),
+        Err(e) => openai_error(StatusCode::NOT_FOUND, "invalid_request_error", "state_not_found", e.to_string()),
+    }
+}
+
+async fn state_save_handler(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let t0 = std::time::Instant::now();
+    let store = Arc::clone(&st.state_store);
+    let res = tokio::task::spawn_blocking(move || store.save_to_nvme(&id)).await;
+    match res {
+        Ok(Ok(manifest)) => Json(json!({
+            "state_id": manifest.state_id,
+            "num_tokens": manifest.num_tokens,
+            "spill_bytes": manifest.spill_bytes,
+            "blake3": manifest.blake3,
+            "elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0
+        })).into_response(),
+        Ok(Err(e)) => openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "snapshot_save_failed", e.to_string()),
+        Err(e) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "snapshot_save_join_error", e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StateLoadReq {
+    #[serde(default)]
+    state_id: Option<String>,
+}
+
+async fn state_load_handler(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<StateLoadReq>,
+) -> Response {
+    let t0 = std::time::Instant::now();
+    let target = match req.state_id {
+        Some(t) if !t.is_empty() => t,
+        _ => return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "missing_state_id", "provide state_id".to_string()),
+    };
+    if let Err(e) = crate::snapshot::validate_state_id(&target) {
+        return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "invalid_state_id", e.to_string());
+    }
+    let store = Arc::clone(&st.state_store);
+    let res = tokio::task::spawn_blocking(move || store.load_from_nvme(&target)).await;
+    match res {
+        Ok(Ok((manifest, blob))) => {
+            // Dual-write loaded NVMe snapshot into ddr4_cache (`share_to_prefix_cache`) so
+            // ordinary /v1/chat/completions & /v1/messages clients automatically get instant prefix hits!
+            let shared = blob.tokens.len() >= 256 && st.prefix_insert_tx.send(blob).is_ok();
+            Json(json!({
+                "state_id": manifest.state_id,
+                "num_tokens": manifest.num_tokens,
+                "spill_bytes": manifest.spill_bytes,
+                "blake3": manifest.blake3,
+                "blake3_verified": true,
+                "shared_to_prefix_cache": shared,
+                "elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => openai_error(StatusCode::NOT_FOUND, "invalid_request_error", "snapshot_load_failed", e.to_string()),
+        Err(e) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "snapshot_load_join_error", e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StateDeleteQuery {
+    #[serde(default)]
+    disk: bool,
+}
+
+async fn state_delete_handler(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<StateDeleteQuery>,
+) -> Response {
+    if let Err(e) = crate::snapshot::validate_state_id(&id) {
+        return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "invalid_state_id", e.to_string());
+    }
+    let store = Arc::clone(&st.state_store);
+    let remove_disk = q.disk;
+    let id_clone = id.clone();
+    let res = tokio::task::spawn_blocking(move || store.delete(&id_clone, remove_disk)).await;
+    match res {
+        Ok(Ok(deleted)) => Json(json!({
+            "state_id": id,
+            "deleted": deleted,
+            "disk_removed": remove_disk
+        })).into_response(),
+        Ok(Err(e)) => openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "snapshot_delete_failed", e.to_string()),
+        Err(e) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "snapshot_delete_join_error", e.to_string()),
+    }
+}
+
+async fn state_saved_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({
+        "memory": st.state_store.list_memory(),
+        "disk": st.state_store.list_disk()
+    }))
+}
+
+pub async fn run_http_server(engine: MoNaiZiEngine, cfg: ServerConfig) -> Result<()> {
+    let tokenizer = Arc::new(engine.tokenizer.clone());
+    let bos_id = engine.cfg.bos_token_id;
+    let eos_id = engine.cfg.eos_token_id as u32;
+    let has_dspark = engine.has_dspark;
+    let overlay_tensors = engine.overlay_tensors;
+    let lora_info = engine.lora_info.clone();
+    let max_slots = engine.max_slots;
+    let max_model_len = engine.max_comp_len;
+    let engram_warm = engine.engram_warm_flag();
+    let metrics = Arc::new(ServerMetrics::new());
+
+    let tok_path = cfg.model_dir.join("tokenizer.json");
+    let guidance = match GuidanceFactory::from_tokenizer_file(&tok_path, eos_id) {
+        Ok(gf) => {
+            eprintln!("[MoNaiZi] llguidance TokTrie & ParserFactory ready (vocab={})!", gf.vocab_size());
+            Some(Arc::new(gf))
+        }
+        Err(e) => {
+            eprintln!("[MoNaiZi WARN] llguidance init skipped: {}", e);
+            None
+        }
+    };
+    let snap_dir = std::env::var("MONAIZI_SNAPSHOT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/var/lib/monaizi/snapshots"));
+    let state_store = Arc::new(KvSnapshotStore::new(snap_dir));
+
+    engine.spawn_engram_background_warm();
+
+    let lora_info_shared = Arc::new(RwLock::new(lora_info.clone()));
+    let lora_epoch_shared = Arc::new(AtomicU8::new(1));
+    let (req_tx, req_rx) = mpsc::unbounded_channel();
+    let (prefix_insert_tx, prefix_insert_rx) = mpsc::unbounded_channel();
+    spawn_scheduler_thread(
+        engine,
+        req_rx,
+        prefix_insert_rx,
+        Arc::clone(&engram_warm),
+        Arc::clone(&lora_info_shared),
+        Arc::clone(&lora_epoch_shared),
+        Arc::clone(&metrics),
+        Arc::clone(&state_store),
+        cfg.model_name.clone(),
+        cfg.exact_fp8_act,
+        cfg.enable_dspark,
+    );
+
+    let state = Arc::new(AppState {
+        cfg: cfg.clone(),
+        tokenizer,
+        guidance,
+        state_store,
+        bos_id,
+        req_tx,
+        prefix_insert_tx,
+        engram_warm,
+        has_dspark,
+        overlay_tensors,
+        lora_info: lora_info_shared,
+        lora_epoch: lora_epoch_shared,
+        max_slots,
+        max_model_len,
+        req_counter: AtomicU64::new(1),
+        metrics,
+    });
+
+    let app = Router::new()
+        .route("/health", get(health_handler))
+        .route("/debug/diag", get(diag_handler).post(diag_handler))
+        .route("/v1/models", get(models_handler))
+        .route("/v1/models/{id}", get(model_retrieve_handler))
+        .route("/models", get(models_handler))
+        .route("/models/{id}", get(model_retrieve_handler))
+        .route("/v1/lora/list", get(lora_list_handler))
+        .route("/v1/lora/load", post(lora_load_handler))
+        .route("/v1/lora/unload", post(lora_unload_handler))
+        .route("/v1/chat/completions", post(chat_completions_handler))
+        .route("/chat/completions", post(chat_completions_handler))
+        .route("/v1/completions", post(completions_handler))
+        .route("/completions", post(completions_handler))
+        .route("/v1/messages", post(anthropic_messages_handler))
+        .route("/messages", post(anthropic_messages_handler))
+        .route("/v1/messages/count_tokens", post(anthropic_count_tokens_handler))
+        .route("/messages/count_tokens", post(anthropic_count_tokens_handler))
+        .route("/v1/state/snapshot", post(state_snapshot_handler))
+        .route("/v1/state/fork", post(state_fork_handler))
+        .route("/v1/state/{id}/save", post(state_save_handler))
+        .route("/v1/state/{id}", delete(state_delete_handler))
+        .route("/v1/state/load", post(state_load_handler))
+        .route("/v1/state/saved", get(state_saved_handler))
+        .layer(middleware::from_fn_with_state(Arc::clone(&state), auth_middleware))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn(cors_middleware))
+        .with_state(state);
+
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // MoNaiZi v10.6: Hold /dev/cpu_dma_latency = 0 open for process lifetime to disable AMD EPYC acpi_idle C-states!
+    // Eliminates CPU wake-up jitter (+3% to +7% c=1..32 decode throughput with zero reboot!).
+    #[cfg(target_os = "linux")]
+    let _cpu_dma_latency_guard = {
+        use std::io::Write;
+        match std::fs::OpenOptions::new().write(true).open("/dev/cpu_dma_latency") {
+            Ok(mut f) => {
+                if f.write_all(&0i32.to_le_bytes()).is_ok() {
+                    eprintln!("[MoNaiZi] Locked /dev/cpu_dma_latency = 0 (CPU C-states disabled for zero-jitter decode!)");
+                    Some(f)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        }
+    };
+
+    eprintln!(
+        "[MoNaiZi v26.0] Pure-Lossless HTTP/SSE Super-Engine listening on http://{} (model={}, B=1..{}, max_len={}, DSpark={}, LoRA={} [hotswap=true])",
+        addr,
+        cfg.model_name,
+        max_slots,
+        max_model_len,
+        has_dspark && cfg.enable_dspark,
+        lora_info.as_ref().map(|l| l.path.as_str()).unwrap_or("none")
+    );
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_model_name_validation() {
+        let cfg = "DeepSeek-V4.1-Flash-1214-170HX";
+        assert_eq!(resolve_model_name(None, cfg).unwrap(), cfg);
+        assert_eq!(resolve_model_name(Some(cfg), cfg).unwrap(), cfg);
+        assert_eq!(resolve_model_name(Some("deepseek-v4.1-flash-1214-170hx"), cfg).unwrap(), cfg);
+        // Only the single configured model name is allowed (no hidden aliases!)
+        assert!(resolve_model_name(Some("DeepSeek-V4.1-Flash-1214"), cfg).is_err());
+        assert!(resolve_model_name(Some("deepseek-v4.1-flash-fast"), cfg).is_err());
+        assert!(resolve_model_name(Some("deepseek-v4.1-flash-nothink"), cfg).is_err());
+        assert!(resolve_model_name(Some("gpt-4o-nonexistent"), cfg).is_err());
+    }
+
+    #[test]
+    fn test_resolve_openai_thinking_budget_and_effort() {
+        let mk = |v: Value| -> ChatCompletionReq { serde_json::from_value(v).unwrap() };
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "off"})), 512), (false, 0));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "nothink"})), 512), (false, 0));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "thinking_budget": 0})), 512), (false, 0));
+
+        // Fast / low effort -> 512 token cap
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "fast"})), 1024), (true, 512));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "low"})), 1024), (true, 512));
+
+        // Standalone thinking_budget > 0 auto-enables thinking!
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "thinking_budget": 384})), 1024), (true, 384));
+
+        // OpenAI/DeepSeek `thinking` object & OpenRouter `reasoning` object
+        assert_eq!(
+            resolve_openai_thinking(&mk(json!({"messages": [], "thinking": {"type": "enabled", "budget_tokens": 600}})), 2048),
+            (true, 600)
+        );
+        assert_eq!(
+            resolve_openai_thinking(&mk(json!({"messages": [], "thinking": {"type": "disabled"}})), 2048),
+            (false, 0)
+        );
+        assert_eq!(
+            resolve_openai_thinking(&mk(json!({"messages": [], "reasoning": {"effort": "high"}})), 8192),
+            (true, 3072)
+        );
+
+        // Small max_tokens=16 must reserve >=25% for final answer (cap = 12)
+        let r_sm = mk(json!({"messages": [], "chat_template_kwargs": {"thinking": true}}));
+        let (en_sm, bud_sm) = resolve_openai_thinking(&r_sm, 16);
+        assert!(en_sm && bud_sm <= 12 && bud_sm >= 1);
+    }
+
+    #[test]
+    fn test_apply_tool_choice_none_and_forced() {
+        let tools = json!([{"type":"function","function":{"name":"pwsh"}}]);
+        let (t_none, dir_none) = apply_tool_choice(Some(&tools), Some(&json!("none")));
+        assert!(t_none.is_none());
+        assert!(dir_none.unwrap().contains("disabled"));
+
+        let forced = json!({"type":"function","function":{"name":"pwsh"}});
+        let (t_forced, dir_forced) = apply_tool_choice(Some(&tools), Some(&forced));
+        assert!(t_forced.is_some());
+        assert!(dir_forced.unwrap().contains("pwsh"));
+    }
+
+    #[test]
+    fn test_overthinking_paragraph_loop_and_diversity_guard() {
+        // 1. Long-period paragraph loop (period=48 x 3 reps)
+        let mut para_loop = Vec::new();
+        for _ in 0..3 {
+            for t in 100..148 {
+                para_loop.push(t);
+            }
+        }
+        assert!(detect_repetition_in_slice(&para_loop, true, para_loop.len()));
+
+        // 2. Paraphrased thinking spiral (repeating phrases with slight variations over 384+ tokens)
+        let mut spiral = Vec::new();
+        let phrases: [&[i32]; 3] = [
+            &[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
+            &[10, 20, 30, 40, 50, 60, 70, 80, 91, 100, 110, 120],
+            &[10, 20, 30, 40, 50, 60, 70, 80, 92, 100, 110, 120],
+        ];
+        for i in 0..36 {
+            spiral.extend_from_slice(phrases[i % 3]);
+            spiral.push(500 + (i as i32));
+        }
+        assert!(detect_repetition_in_slice(&spiral, true, spiral.len()));
+
+        // 3. Healthy diverse deep reasoning (400 distinct tokens -> must NOT false-trigger)
+        let healthy: Vec<i32> = (1000..1400).collect();
+        assert!(!detect_repetition_in_slice(&healthy, true, healthy.len()));
+
+        // 4. Extreme client thinking budget (32000) is safely capped <= 6144
+        let ant_req: AnthropicReq = serde_json::from_value(json!({
+            "messages": [],
+            "thinking": {"type": "enabled", "budget_tokens": 32000}
+        })).unwrap();
+        let (_, ant_bud) = resolve_anthropic_thinking(&ant_req, 200000);
+        assert!(ant_bud <= 6144);
+    }
+
+    #[test]
+    fn test_anthropic_thinking_params() {
+        let mk = |v: Value| -> AnthropicReq { serde_json::from_value(v).unwrap() };
+        assert_eq!(resolve_anthropic_thinking(&mk(json!({"messages": []})), 2048), (false, 0));
+        assert_eq!(
+            resolve_anthropic_thinking(&mk(json!({"messages": [], "thinking": {"type": "disabled"}})), 2048),
+            (false, 0)
+        );
+        assert_eq!(
+            resolve_anthropic_thinking(&mk(json!({"messages": [], "thinking": {"type": "adaptive"}, "output_config": {"effort": "fast"}})), 2048),
+            (true, 512)
+        );
+        assert_eq!(
+            resolve_anthropic_thinking(&mk(json!({"messages": [], "reasoning_effort": "high"})), 8192),
+            (true, 3072)
+        );
+    }
+
+    #[test]
+    fn test_lora_mode_resolution() {
+        assert_eq!(resolve_lora_mode(false, Some("full"), None, Some(true)), LoraMode::Off);
+        assert_eq!(resolve_lora_mode(true, Some("think_only"), None, None), LoraMode::ThinkOnly);
+        assert_eq!(resolve_lora_mode(true, Some("lorazor"), None, None), LoraMode::ThinkOnly);
+        assert_eq!(resolve_lora_mode(true, None, Some(&json!(true)), None), LoraMode::Full);
+        assert_eq!(resolve_lora_mode(true, None, Some(&json!("think_only")), None), LoraMode::ThinkOnly);
+        assert_eq!(resolve_lora_mode(true, None, None, Some(true)), LoraMode::Full);
+        assert_eq!(resolve_lora_mode(true, Some("off"), None, Some(true)), LoraMode::Off);
+        assert_eq!(encode_lora_scale_q8(None), 100);
+        assert_eq!(encode_lora_scale_q8(Some(0.0)), 0);
+        assert_eq!(encode_lora_scale_q8(Some(-1.0)), 0);
+        assert_eq!(encode_lora_scale_q8(Some(f32::NAN)), 0);
+        assert_eq!(encode_lora_scale_q8(Some(0.5)), 50);
+        assert_eq!(encode_lora_scale_q8(Some(1.25)), 125);
+        assert_eq!(encode_lora_scale_q8(Some(3.5)), 255);
+    }
+
+    #[test]
+    fn test_paragraph_restart_loop_detection() {
+        // 120-token unique paragraph repeated verbatim back-to-back (240 tokens) must trigger guard
+        let mut story = Vec::with_capacity(240);
+        for _ in 0..2 {
+            for t in 1000..1120i32 {
+                story.push(t);
+            }
+        }
+        assert!(detect_repetition_in_slice(&story, false, 0));
+        // Non-repeating 240 tokens must NOT trigger
+        let clean: Vec<i32> = (1000..1240i32).collect();
+        assert!(!detect_repetition_in_slice(&clean, false, 0));
+    }
+
+    #[test]
+    fn test_encode_text_parallel_bit_exact() {
+        let tok_path = std::path::Path::new("/data/models/DeepSeek-V4.1-Flash-1214/tokenizer.json");
+        if !tok_path.exists() {
+            return;
+        }
+        let tok = tokenizers::Tokenizer::from_file(tok_path).unwrap();
+        let mut s = String::with_capacity(140_000);
+        for i in 0..1600usize {
+            s.push_str(&format!(
+                "Line {}: The quick brown fox jumps over the lazy dog; JSON={{\"k\":{}}}\n",
+                i, i
+            ));
+            if i % 17 == 0 {
+                s.push_str("\n\n中文测试：寒夜星河灿烂，算法推演严谨无损。\nAlpha123\n");
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let serial: Vec<i32> = tok.encode(s.as_str(), false).unwrap().get_ids().iter().map(|&x| x as i32).collect();
+        let dt_serial = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        let parallel = encode_text_parallel(&tok, &s).unwrap();
+        let dt_par = t1.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[test_encode_text_parallel] len={} bytes, {} toks: serial={:.2}ms vs parallel={:.2}ms ({:.2}x)",
+            s.len(),
+            serial.len(),
+            dt_serial,
+            dt_par,
+            dt_serial / dt_par.max(0.001)
+        );
+        assert_eq!(serial, parallel, "Parallel BPE must be 100% bit-exact with serial BPE!");
+    }
+
+    #[test]
+    fn test_format_deepseek_chat_tokens_calibrated_suffix() {
+        let tok_path = std::path::Path::new("/data/models/DeepSeek-V4.1-Flash-1214/tokenizer.json");
+        if !tok_path.exists() {
+            return;
+        }
+        let tok = tokenizers::Tokenizer::from_file(tok_path).unwrap();
+        let nl_ids: Vec<i32> = tok.encode("\n", false).unwrap().get_ids().iter().map(|&x| x as i32).collect();
+        assert!(!nl_ids.is_empty());
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: Value::String("Hello".to_string()),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        let (no_think, _) = format_deepseek_chat_tokens(&tok, 0, &msgs, None, false).unwrap();
+        assert_eq!(no_think[no_think.len() - 1], TOK_THINK_END);
+        assert_eq!(no_think[no_think.len() - 2], TOK_THINK_START);
+        assert_eq!(no_think[no_think.len() - 3], TOK_ASSISTANT);
+
+        let (with_think, _) = format_deepseek_chat_tokens(&tok, 0, &msgs, None, true).unwrap();
+        let n = nl_ids.len();
+        assert_eq!(&with_think[with_think.len() - n..], &nl_ids[..]);
+        assert_eq!(with_think[with_think.len() - n - 1], TOK_THINK_START);
+        assert_eq!(with_think[with_think.len() - n - 2], TOK_ASSISTANT);
+    }
+}

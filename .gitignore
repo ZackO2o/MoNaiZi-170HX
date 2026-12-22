@@ -1,0 +1,37 @@
+# Build artifacts
+/target
+Cargo.lock
+**/*.rs.bk
+*.o
+*.a
+*.so
+*.out
+
+# Model weights, adapters, and local dumps
+loras/
+models/
+overlays/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+*.onnx
+
+# Internal scratch, micro-bench dumps, logs, and local reports
+bench/
+bug/
+logs/
+*.log
+*.tmp
+*.bak
+.env
+*token*
+*.pem
+*.key
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
