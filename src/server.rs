@@ -3723,8 +3723,13 @@ fn parse_lora_mode_str(s: &str) -> Option<LoraMode> {
     }
 }
 
-fn resolve_lora_mode(
+fn uncensored_model_name(configured: &str) -> String {
+    format!("{}-Uncensored", configured)
+}
+
+fn resolve_lora_mode_for_model(
     has_lora_loaded: bool,
+    is_uncensored_model: bool,
     lora: Option<&Value>,
 ) -> LoraMode {
     if !has_lora_loaded {
@@ -3741,7 +3746,19 @@ fn resolve_lora_mode(
             _ => {}
         }
     }
-    default_lora_mode()
+    if is_uncensored_model {
+        LoraMode::Full
+    } else {
+        default_lora_mode()
+    }
+}
+
+#[cfg(test)]
+fn resolve_lora_mode(
+    has_lora_loaded: bool,
+    lora: Option<&Value>,
+) -> LoraMode {
+    resolve_lora_mode_for_model(has_lora_loaded, false, lora)
 }
 
 fn default_openai_thinking_enabled() -> bool {
@@ -4285,10 +4302,17 @@ async fn health_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         }),
         None => json!({ "loaded": false, "epoch": st.lora_epoch.load(Ordering::Acquire), "hotswap": true }),
     };
+    let has_lora_now = st.lora_info.read().unwrap().is_some();
+    let models_list = if has_lora_now {
+        vec![st.cfg.model_name.clone(), uncensored_model_name(&st.cfg.model_name)]
+    } else {
+        vec![st.cfg.model_name.clone()]
+    };
     Json(json!({
         "status": "ok",
         "engine": "MoNaiZi 1.0.0 (Pure-Lossless Rust + CUDA sm_80 Engine)",
         "model": st.cfg.model_name,
+        "models": models_list,
         "lora": lora_json,
         "gpus": 4,
         "topology": "4x GA100 Asymmetric TP4 (2-Stream TBO, Exact-BF16 P2P Decode M<=192, Exact CSA2 1M 2-Tier Hybrid KV, Exact DSpark)",
@@ -4313,22 +4337,37 @@ async fn health_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     }))
 }
 
-fn resolve_model_name(requested: Option<&str>, configured: &str) -> Result<String, String> {
+fn resolve_model_target(
+    requested: Option<&str>,
+    configured: &str,
+    has_lora_loaded: bool,
+) -> Result<(String, bool), String> {
     let Some(raw) = requested.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
-        return Ok(configured.to_string());
+        return Ok((configured.to_string(), false));
     };
     if raw.eq_ignore_ascii_case(configured) {
-        return Ok(configured.to_string());
+        return Ok((configured.to_string(), false));
     }
-    Err(format!(
-        "The model `{}` does not exist on this server. Available model: `{}`.",
-        raw, configured
-    ))
+    let uncensored = uncensored_model_name(configured);
+    if has_lora_loaded && raw.eq_ignore_ascii_case(&uncensored) {
+        return Ok((uncensored, true));
+    }
+    if has_lora_loaded {
+        Err(format!(
+            "The model `{}` does not exist on this server. Available models: `{}`, `{}`.",
+            raw, configured, uncensored
+        ))
+    } else {
+        Err(format!(
+            "The model `{}` does not exist on this server. Available model: `{}`.",
+            raw, configured
+        ))
+    }
 }
 
-fn build_model_card(st: &AppState) -> Value {
+fn build_model_card(st: &AppState, model_id: &str, is_uncensored: bool) -> Value {
     json!({
-        "id": st.cfg.model_name,
+        "id": model_id,
         "object": "model",
         "created": now_unix(),
         "owned_by": "MoNaiZi",
@@ -4339,6 +4378,7 @@ fn build_model_card(st: &AppState) -> Value {
         "context_length": st.max_model_len,
         "input_modalities": ["text", "image"],
         "modalities": ["text", "image"],
+        "default_lora_mode": if is_uncensored { "on" } else { "off" },
         "capabilities": {
             "tools": true,
             "tool_choice": true,
@@ -4356,16 +4396,22 @@ fn build_model_card(st: &AppState) -> Value {
             "thinking_budget": "integer (0 disables thinking; >0 caps thinking tokens)",
             "thinking": "boolean | string | {type: 'enabled'|'disabled'|'adaptive', budget_tokens?: int, effort?: string}",
             "reasoning": "boolean | string | {enabled?: bool, effort?: string, max_tokens?: int}",
-            "lora": "boolean | 'off' | 'on' (per-request PEFT LoRA toggle; default 'off')",
+            "lora": "boolean | 'off' | 'on' (per-request PEFT LoRA toggle; defaults to 'on' for -Uncensored, 'off' for base)",
             "lora_scale": "float in [0.0, 2.55] (per-request runtime LoRA strength multiplier; default 1.0)"
         }
     })
 }
 
 async fn models_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let has_lora_now = st.lora_info.read().unwrap().is_some();
+    let mut data = vec![build_model_card(&st, &st.cfg.model_name, false)];
+    if has_lora_now {
+        let unc = uncensored_model_name(&st.cfg.model_name);
+        data.push(build_model_card(&st, &unc, true));
+    }
     Json(json!({
         "object": "list",
-        "data": [build_model_card(&st)]
+        "data": data
     }))
 }
 
@@ -4373,8 +4419,9 @@ async fn model_retrieve_handler(
     State(st): State<Arc<AppState>>,
     AxumPath(model_id): AxumPath<String>,
 ) -> Response {
-    match resolve_model_name(Some(&model_id), &st.cfg.model_name) {
-        Ok(_) => Json(build_model_card(&st)).into_response(),
+    let has_lora_now = st.lora_info.read().unwrap().is_some();
+    match resolve_model_target(Some(&model_id), &st.cfg.model_name, has_lora_now) {
+        Ok((resolved_id, is_unc)) => Json(build_model_card(&st, &resolved_id, is_unc)).into_response(),
         Err(msg) => openai_error(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
@@ -4438,7 +4485,8 @@ async fn chat_completions_handler(
         );
     }
 
-    let resolved_model = match resolve_model_name(req.model.as_deref(), &st.cfg.model_name) {
+    let has_lora_now = st.lora_info.read().unwrap().is_some();
+    let (resolved_model, is_uncensored_model) = match resolve_model_target(req.model.as_deref(), &st.cfg.model_name, has_lora_now) {
         Ok(m) => m,
         Err(msg) => {
             st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
@@ -4539,8 +4587,7 @@ async fn chat_completions_handler(
         .map(|a| !a.is_empty())
         .unwrap_or(false);
 
-    let has_lora_now = st.lora_info.read().unwrap().is_some();
-    let lora_mode = resolve_lora_mode(has_lora_now, req.lora.as_ref());
+    let lora_mode = resolve_lora_mode_for_model(has_lora_now, is_uncensored_model, req.lora.as_ref());
     let lora_scale_q8 = encode_lora_scale_q8(req.lora_scale);
     let lora_epoch = st.lora_epoch.load(Ordering::Acquire);
     let params = GenParams {
@@ -4942,8 +4989,9 @@ async fn tokenize_handler(
     State(st): State<Arc<AppState>>,
     Json(req): Json<TokenizeReq>,
 ) -> Response {
+    let has_lora_now = st.lora_info.read().unwrap().is_some();
     if let Some(ref m) = req.model {
-        if let Err(msg) = resolve_model_name(Some(m.as_str()), &st.cfg.model_name) {
+        if let Err(msg) = resolve_model_target(Some(m.as_str()), &st.cfg.model_name, has_lora_now) {
             return openai_error(
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
@@ -5008,7 +5056,8 @@ async fn completions_handler(
         );
     }
 
-    let model = match resolve_model_name(req.model.as_deref(), &st.cfg.model_name) {
+    let has_lora_now = st.lora_info.read().unwrap().is_some();
+    let (model, is_uncensored_model) = match resolve_model_target(req.model.as_deref(), &st.cfg.model_name, has_lora_now) {
         Ok(m) => m,
         Err(msg) => {
             st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
@@ -5156,6 +5205,9 @@ async fn completions_handler(
     let avail_gen = st.max_model_len.saturating_sub(prompt_tokens.len() + 1).max(1);
     let ignore_eos = req.ignore_eos.unwrap_or(false);
     let return_token_ids = req.return_token_ids.unwrap_or(false);
+    let lora_mode = if has_lora_now && is_uncensored_model { LoraMode::Full } else { LoraMode::Off };
+    let lora_scale_q8 = if lora_mode == LoraMode::Full { 100 } else { 0 };
+    let lora_epoch = if lora_mode == LoraMode::Full { st.lora_epoch.load(Ordering::Acquire) } else { 0 };
     let params = GenParams {
         max_tokens: req.max_tokens.unwrap_or(128).clamp(1, avail_gen),
         thinking_budget: 0,
@@ -5167,9 +5219,9 @@ async fn completions_handler(
         ignore_eos,
         return_token_ids,
         enable_loop_guard: !ignore_eos,
-        lora_mode: LoraMode::Off,
-        lora_scale_q8: 0,
-        lora_epoch: 0,
+        lora_mode,
+        lora_scale_q8,
+        lora_epoch,
         cache_salt_hash: hash_cache_salt(req.cache_salt.as_deref()),
     };
 
@@ -5322,7 +5374,8 @@ async fn anthropic_messages_handler(
         );
     }
 
-    let resolved_model = match resolve_model_name(req.model.as_deref(), &st.cfg.model_name) {
+    let has_lora_now = st.lora_info.read().unwrap().is_some();
+    let (resolved_model, is_uncensored_model) = match resolve_model_target(req.model.as_deref(), &st.cfg.model_name, has_lora_now) {
         Ok(m) => m,
         Err(msg) => {
             st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
@@ -5413,8 +5466,7 @@ async fn anthropic_messages_handler(
         .map(|a| !a.is_empty())
         .unwrap_or(false);
 
-    let has_lora_now = st.lora_info.read().unwrap().is_some();
-    let lora_mode = resolve_lora_mode(has_lora_now, req.lora.as_ref());
+    let lora_mode = resolve_lora_mode_for_model(has_lora_now, is_uncensored_model, req.lora.as_ref());
     let lora_scale_q8 = encode_lora_scale_q8(req.lora_scale);
     let lora_epoch = st.lora_epoch.load(Ordering::Acquire);
     let params = GenParams {
@@ -5774,7 +5826,8 @@ async fn anthropic_count_tokens_handler(
     State(st): State<Arc<AppState>>,
     Json(req): Json<AnthropicReq>,
 ) -> Response {
-    if let Err(msg) = resolve_model_name(req.model.as_deref(), &st.cfg.model_name) {
+    let has_lora_now = st.lora_info.read().unwrap().is_some();
+    if let Err(msg) = resolve_model_target(req.model.as_deref(), &st.cfg.model_name, has_lora_now) {
         return anthropic_error(StatusCode::NOT_FOUND, "not_found_error", msg);
     }
     let (enable_thinking, _) = resolve_anthropic_thinking(&req, req.max_tokens.unwrap_or(2048));
@@ -5848,7 +5901,8 @@ async fn state_snapshot_handler(
     Json(req): Json<StateSnapshotReq>,
 ) -> Response {
     let t0 = std::time::Instant::now();
-    if let Err(msg) = resolve_model_name(req.model.as_deref(), &st.cfg.model_name) {
+    let has_lora_now = st.lora_info.read().unwrap().is_some();
+    if let Err(msg) = resolve_model_target(req.model.as_deref(), &st.cfg.model_name, has_lora_now) {
         return openai_error(StatusCode::NOT_FOUND, "invalid_request_error", "model_not_found", msg);
     }
     let prompt_tokens = if let Some(msgs) = req.messages {
@@ -6193,14 +6247,17 @@ mod tests {
     #[test]
     fn test_resolve_model_name_validation() {
         let cfg = "DeepSeek-V4.1-Flash-1214-170HX";
-        assert_eq!(resolve_model_name(None, cfg).unwrap(), cfg);
-        assert_eq!(resolve_model_name(Some(cfg), cfg).unwrap(), cfg);
-        assert_eq!(resolve_model_name(Some("deepseek-v4.1-flash-1214-170hx"), cfg).unwrap(), cfg);
-        // Only the single configured model name is allowed (no hidden aliases!)
-        assert!(resolve_model_name(Some("DeepSeek-V4.1-Flash-1214"), cfg).is_err());
-        assert!(resolve_model_name(Some("deepseek-v4.1-flash-fast"), cfg).is_err());
-        assert!(resolve_model_name(Some("deepseek-v4.1-flash-nothink"), cfg).is_err());
-        assert!(resolve_model_name(Some("gpt-4o-nonexistent"), cfg).is_err());
+        let unc = "DeepSeek-V4.1-Flash-1214-170HX-Uncensored";
+        assert_eq!(resolve_model_target(None, cfg, false).unwrap(), (cfg.to_string(), false));
+        assert_eq!(resolve_model_target(Some(cfg), cfg, false).unwrap(), (cfg.to_string(), false));
+        assert_eq!(resolve_model_target(Some("deepseek-v4.1-flash-1214-170hx"), cfg, false).unwrap(), (cfg.to_string(), false));
+        assert!(resolve_model_target(Some(unc), cfg, false).is_err());
+        assert_eq!(resolve_model_target(Some(unc), cfg, true).unwrap(), (unc.to_string(), true));
+        // Only the configured base model and (when LoRA loaded) -Uncensored are allowed
+        assert!(resolve_model_target(Some("DeepSeek-V4.1-Flash-1214"), cfg, true).is_err());
+        assert!(resolve_model_target(Some("deepseek-v4.1-flash-fast"), cfg, true).is_err());
+        assert!(resolve_model_target(Some("deepseek-v4.1-flash-nothink"), cfg, true).is_err());
+        assert!(resolve_model_target(Some("gpt-4o-nonexistent"), cfg, true).is_err());
     }
 
     #[test]
@@ -6331,6 +6388,16 @@ mod tests {
         assert_eq!(encode_lora_scale_q8(Some(0.5)), 50);
         assert_eq!(encode_lora_scale_q8(Some(1.25)), 125);
         assert_eq!(encode_lora_scale_q8(Some(3.5)), 255);
+        // Dual-model routing: base -> Off, -Uncensored -> Full (only when LoRA loaded)
+        let base = "DeepSeek-V4.1-Flash-1214-170HX";
+        let unc = "DeepSeek-V4.1-Flash-1214-170HX-Uncensored";
+        assert_eq!(resolve_model_target(Some(base), base, true).unwrap(), (base.to_string(), false));
+        assert_eq!(resolve_model_target(Some(unc), base, true).unwrap(), (unc.to_string(), true));
+        assert_eq!(resolve_model_target(Some("deepseek-v4.1-flash-1214-170hx-uncensored"), base, true).unwrap(), (unc.to_string(), true));
+        assert!(resolve_model_target(Some(unc), base, false).is_err());
+        assert_eq!(resolve_lora_mode_for_model(true, false, None), LoraMode::Off);
+        assert_eq!(resolve_lora_mode_for_model(true, true, None), LoraMode::Full);
+        assert_eq!(resolve_lora_mode_for_model(true, true, Some(&json!("off"))), LoraMode::Off);
     }
 
     #[test]
