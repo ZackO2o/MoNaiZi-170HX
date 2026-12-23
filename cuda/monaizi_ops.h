@@ -358,6 +358,7 @@ int mz_csa2_compress_pool_bf16(
 int mz_paged_kv_clone_blocks(
     void* comp_kv_gpu, void* comp_kv_host, int gpu_comp_blocks,
     void* index_k_gpu, void* index_k_host, int gpu_ik_blocks,
+    void* ik_bbox_gpu, void* ik_bbox_host, uint8_t* ik_bbox_valid_gpu, uint8_t* ik_bbox_valid_host,
     const int32_t* src_blks_dev, const int32_t* dst_blks_dev,
     int num_blocks, cudaStream_t stream
 );
@@ -371,12 +372,14 @@ int mz_csa2_commit_compressed_kv_bf16(
 int mz_csa2_commit_index_k_bf16(
     const void* index_k_bf16, const int32_t* slot_ids, const int32_t* emit_cpos,
     const int32_t* kv_block_table, void* index_k_gpu, void* index_k_host, int gpu_ik_blocks,
+    void* ik_bbox_gpu, void* ik_bbox_host, uint8_t* ik_bbox_valid_gpu, uint8_t* ik_bbox_valid_host,
     int M, int kv_src_idx, int max_comp_len, int max_kv_blocks, cudaStream_t stream
 );
 
 int mz_csa2_indexer_topk_bf16(
     const void* iq_bf16, const void* iw_bf16,
     const void* index_k_gpu, const void* index_k_host, int gpu_ik_blocks,
+    const void* ik_bbox_gpu, const void* ik_bbox_host, const uint8_t* ik_bbox_valid_gpu, const uint8_t* ik_bbox_valid_host,
     const int32_t* kv_block_table,
     const int32_t* slot_ids, const int32_t* positions,
     float* scratch_scores_f32, size_t max_score_floats,
@@ -386,12 +389,20 @@ int mz_csa2_indexer_topk_bf16(
     int cand_topk_blocks, int cand_block_size, cudaStream_t stream
 );
 
+int mz_csa2_stage_persist_comp_kv(
+    const void* comp_kv_host, int gpu_comp_blocks,
+    const int32_t* kv_block_table, int single_slot, int kv_src_idx,
+    int max_kv_blocks, int n_blks, int prev_n_blks,
+    void* persist_scratch, int persist_cap_blocks, cudaStream_t stream
+);
+
 int mz_csa2_flash_attn_bf16(
     const void* q_bf16, const void* kv_win_cur, const void* win_ring_bf16,
     const void* comp_kv_gpu, const void* comp_kv_host, int gpu_comp_blocks,
     const int32_t* kv_block_table, const int32_t* topk_idxs, const float* attn_sink,
     const int32_t* slot_ids, const int32_t* positions, const float* inv_freqs,
-    void* out_bf16, void* split_scratch, int M, int H_local, int layer_id, int num_layers,
+    void* out_bf16, void* split_scratch, const void* persist_stage, int persist_cap_blocks,
+    int M, int H_local, int layer_id, int num_layers,
     int kv_src_idx, int max_comp_len, int max_kv_blocks, int ratio, int index_topk, int swa_window,
     int ctx_bucket, int single_slot, int single_c_len, cudaStream_t stream
 );

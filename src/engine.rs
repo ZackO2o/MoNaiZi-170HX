@@ -21,10 +21,11 @@ const WORLD_SIZE: usize = 4;
 const MAX_HEAD_ROWS: usize = 192;
 const MAX_SNAP_SLOTS: usize = 8;
 pub const KV_BLOCK_SIZE: usize = 256;
-// MoNaiZi v16.0 2-Tier Hybrid Paged KV Pool (GPU HBM2e Hot Tier + 1x Shared Pinned Host DDR4 UVA Tier):
-//   - GPU comp_kv:    768 blocks x 256 x 288 B =  54.0 MiB/GPU (78.6K tokens 100% HBM2e hot!)
-//   - GPU index_k:   4096 blocks x 256 x  80 B =  80.0 MiB/GPU (400K+ tokens 100% HBM2e hot + seamless UVA to 1M+!)
-//   - Host UVA:    262144 total blocks = 67.11M vecs = 26.84 MILLION active tokens (25.6x 1M!) in 22.87 GiB DDR4!
+// MoNaiZi 1.0.0 2-Tier Hybrid Paged KV Pool (GPU HBM2e Hot Tier + 1x Shared Pinned Host DDR4 UVA Tier):
+//   - GPU comp_kv:     768 blocks x 256 x 288 B =  54.0 MiB/GPU (78.6K tokens 100% HBM2e hot!)
+//   - GPU index_k:    4096 blocks x 256 x  80 B =  80.0 MiB/GPU (400K+ tokens HBM2e hot + seamless UVA to 1M+!)
+//   - GPU ik_bbox:    4096 blocks x   8 x 512 B =  16.0 MiB/GPU (exact 32-key page bounds + 1.0 GiB Host UVA!)
+//   - Host UVA:     262144 total blocks = 67.11M vecs = 26.84 MILLION active tokens in DDR4!
 pub const GPU_COMP_BLOCKS: usize = 768;
 pub const GPU_IK_BLOCKS: usize = 4_096;
 pub const TOTAL_KV_BLOCKS: usize = 262_144;
@@ -32,8 +33,10 @@ pub const HOST_EXTRA_COMP_BLOCKS: usize = TOTAL_KV_BLOCKS - GPU_COMP_BLOCKS;
 pub const HOST_EXTRA_IK_BLOCKS: usize = TOTAL_KV_BLOCKS - GPU_IK_BLOCKS;
 
 struct SharedHostKvPool {
-    comp_kv_host: *mut u8, // [HOST_EXTRA_COMP_BLOCKS * 256 * 288] (~17.95 GiB, 1x shared portable mapped UVA!)
-    index_k_host: *mut u8, // [HOST_EXTRA_IK_BLOCKS   * 256 *  80] (~4.80 GiB, 1x shared portable mapped UVA!)
+    comp_kv_host: *mut u8,       // [HOST_EXTRA_COMP_BLOCKS * 256 * 288] (~17.95 GiB, 1x shared portable mapped UVA!)
+    index_k_host: *mut u8,       // [HOST_EXTRA_IK_BLOCKS   * 256 *  80] (~4.92 GiB, 1x shared portable mapped UVA!)
+    ik_bbox_host: *mut u16,      // [HOST_EXTRA_IK_BLOCKS   *   8 * 256] (~0.98 GiB, exact 32-key page bounds UVA!)
+    ik_bbox_valid_host: *mut u8, // [HOST_EXTRA_IK_BLOCKS   *   8]       (~2.0 MiB, page validity mask UVA!)
 }
 unsafe impl Send for SharedHostKvPool {}
 unsafe impl Sync for SharedHostKvPool {}
@@ -42,21 +45,31 @@ impl SharedHostKvPool {
     fn alloc() -> Self {
         let comp_bytes = HOST_EXTRA_COMP_BLOCKS * KV_BLOCK_SIZE * 288;
         let ik_bytes = HOST_EXTRA_IK_BLOCKS * KV_BLOCK_SIZE * 80;
+        let bbox_bytes = HOST_EXTRA_IK_BLOCKS * 8 * 256 * 2;
+        let valid_bytes = HOST_EXTRA_IK_BLOCKS * 8;
         let mut comp_ptr: *mut c_void = std::ptr::null_mut();
         let mut ik_ptr: *mut c_void = std::ptr::null_mut();
+        let mut bbox_ptr: *mut c_void = std::ptr::null_mut();
+        let mut valid_ptr: *mut c_void = std::ptr::null_mut();
         let flags = CUDA_HOST_ALLOC_PORTABLE | CUDA_HOST_ALLOC_MAPPED;
         cuda_check(unsafe { cudaHostAlloc(&mut comp_ptr, comp_bytes, flags) }, "cudaHostAlloc comp_kv_host");
         cuda_check(unsafe { cudaHostAlloc(&mut ik_ptr, ik_bytes, flags) }, "cudaHostAlloc index_k_host");
+        cuda_check(unsafe { cudaHostAlloc(&mut bbox_ptr, bbox_bytes, flags) }, "cudaHostAlloc ik_bbox_host");
+        cuda_check(unsafe { cudaHostAlloc(&mut valid_ptr, valid_bytes, flags) }, "cudaHostAlloc ik_bbox_valid_host");
+        unsafe { std::ptr::write_bytes(valid_ptr as *mut u8, 0, valid_bytes); }
         eprintln!(
-            "[MoNaiZi v12.0] Allocated 1x Shared Portable Pinned Host UVA KV Pool: {:.2} GiB comp_kv + {:.2} GiB index_k = {:.2} GiB ({} total blocks -> 26.84M active tokens / 25.6x 1M!)",
+            "[MoNaiZi 1.0.0] Allocated 1x Shared Portable Pinned Host UVA KV Pool: {:.2} GiB comp_kv + {:.2} GiB index_k + {:.2} GiB ik_bbox = {:.2} GiB ({} total blocks -> 26.84M active tokens!)",
             comp_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             ik_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            (comp_bytes + ik_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+            (bbox_bytes + valid_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+            (comp_bytes + ik_bytes + bbox_bytes + valid_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
             TOTAL_KV_BLOCKS
         );
         Self {
             comp_kv_host: comp_ptr as *mut u8,
             index_k_host: ik_ptr as *mut u8,
+            ik_bbox_host: bbox_ptr as *mut u16,
+            ik_bbox_valid_host: valid_ptr as *mut u8,
         }
     }
 }
@@ -69,6 +82,12 @@ impl Drop for SharedHostKvPool {
             }
             if !self.index_k_host.is_null() {
                 let _ = cudaFreeHost(self.index_k_host as *mut c_void);
+            }
+            if !self.ik_bbox_host.is_null() {
+                let _ = cudaFreeHost(self.ik_bbox_host as *mut c_void);
+            }
+            if !self.ik_bbox_valid_host.is_null() {
+                let _ = cudaFreeHost(self.ik_bbox_valid_host as *mut c_void);
             }
         }
     }
@@ -719,9 +738,13 @@ struct GpuScratch {
     // KV Cache (MoNaiZi v12.0 2-Tier Hybrid Paged 1M+ Pool: GPU HBM2e Hot + 1x Shared Host DDR4 UVA!)
     win_ring: *mut u16,
     comp_kv: *mut u8,          // 768 blocks x 256 vecs x 288 B =  54.0 MiB/GPU (HBM2e hot tier!)
-    index_k: *mut u8,          // 10240 blocks x 256 vecs x 80 B = 200.0 MiB/GPU (full 1M HBM2e hot tier!)
-    comp_kv_host: *mut u8,     // SharedHostKvPool UVA pointer (8.95 GiB -> 13.42M tokens!)
-    index_k_host: *mut u8,     // SharedHostKvPool UVA pointer (2.30 GiB -> 13.42M tokens!)
+    index_k: *mut u8,          // 4096 blocks x 256 vecs x 80 B =  80.0 MiB/GPU (HBM2e hot tier!)
+    ik_bbox_gpu: *mut u16,     // 4096 blocks x 8 pages x 256 bf16 = 16.0 MiB/GPU (exact 32-key page bounds!)
+    ik_bbox_valid: *mut u8,    // 4096 blocks x 8 pages = 32 KiB/GPU (page validity mask)
+    comp_kv_host: *mut u8,     // SharedHostKvPool UVA pointer
+    index_k_host: *mut u8,     // SharedHostKvPool UVA pointer
+    ik_bbox_host: *mut u16,    // SharedHostKvPool UVA pointer (0 MiB GPU VRAM!)
+    ik_bbox_valid_host: *mut u8, // SharedHostKvPool UVA pointer (0 MiB GPU VRAM!)
     d_kv_block_table: *mut i32, // [max_slots, 4, max_kv_blocks] = 2.0 MiB @ 1M!
     carry_ckv: *mut u16,
     carry_cgate: *mut u16,
@@ -910,8 +933,12 @@ impl GpuScratch {
             win_ring: arena.alloc_bigpage_zeroed::<u16>(max_slots * tc.num_hidden_layers * tc.sliding_window * tc.head_dim),
             comp_kv: arena.alloc_bigpage_zeroed::<u8>(GPU_COMP_BLOCKS * KV_BLOCK_SIZE * 288),
             index_k: arena.alloc_bigpage_zeroed::<u8>(GPU_IK_BLOCKS * KV_BLOCK_SIZE * 80),
+            ik_bbox_gpu: arena.alloc_bigpage_zeroed::<u16>(GPU_IK_BLOCKS * 8 * 256),
+            ik_bbox_valid: arena.alloc_zeroed::<u8>(GPU_IK_BLOCKS * 8),
             comp_kv_host: host_kv.comp_kv_host,
             index_k_host: host_kv.index_k_host,
+            ik_bbox_host: host_kv.ik_bbox_host,
+            ik_bbox_valid_host: host_kv.ik_bbox_valid_host,
             d_kv_block_table: arena.alloc_filled_ff::<i32>(max_slots * 4 * max_kv_blocks),
             carry_ckv: arena.alloc_zeroed::<u16>(4 * max_slots * tc.head_dim),
             carry_cgate: arena.alloc_zeroed::<u16>(4 * max_slots * tc.head_dim),
@@ -1147,14 +1174,20 @@ unsafe fn emit_yoco_tbo_layers(
     let mut p2p_has_work = false;
     let mut need_p2p_wait_ag = false;
     let mut cached_kv_src: i32 = -1;
-    // MoNaiZi v17.1: Strictly 2 streams (stream + p2p_stream) during TBO!
-    // Real 4-GPU silicon verified: ANY side_stream compute (Sinkhorn20 or Shared MoE) starves GA100
-    // p2p_stream from 3.0 ms -> 7.4 ms (+66.6 ms/chunk = +200 ms/31K!).
+    let mut persist_kv_src: i32 = -1;
+    let mut persist_n_blks: i32 = 0;
+    let persist_cand_bytes = s.max_m * tc.candidate_topk_blocks.max(1) * 4;
+    let persist_cap_blocks: i32 = if persist_cand_bytes > 24_832 + 73_728 {
+        (((persist_cand_bytes - 24_832) / 73_728).min(1152)) as i32
+    } else {
+        0
+    };
+    // Strictly 2 streams (stream + p2p_stream) during TBO!
     let _ = (side_cublas, side_stream, ev_join);
 
     macro_rules! pmark { ($tag:expr) => { if let Some(ref mut p) = prof { p.mark($tag); } }; }
 
-    let emit_attn_mb = |lid: usize, k: usize, h4_ptr: *mut u16, pre_ready: bool, p2p_busy: bool, wait_ag_flag: &mut bool, c_kv_src: &mut i32, prof_opt: &mut Option<&mut OpProfiler>| {
+    let emit_attn_mb = |lid: usize, k: usize, h4_ptr: *mut u16, pre_ready: bool, p2p_busy: bool, wait_ag_flag: &mut bool, c_kv_src: &mut i32, p_kv_src: &mut i32, p_n_blks: &mut i32, prof_opt: &mut Option<&mut OpProfiler>| {
         let lw = &w.layers[lid];
         let ratio = tc.compress_ratios[lid] as i32;
         let kv_src_idx = cfg.kv_src_idx(lid);
@@ -1224,6 +1257,7 @@ unsafe fn emit_yoco_tbo_layers(
             ),
             "tbo_qrope_kv_prep",
         );
+        if let Some(ref mut p) = prof_opt { p.mark("tbo_attn_qkv"); }
 
         if ratio > 0 {
             if is_kv_src {
@@ -1280,6 +1314,7 @@ unsafe fn emit_yoco_tbo_layers(
                         mz_csa2_commit_index_k_bf16(
                             s.d_ik as *const c_void, d_slots, s.d_emit_cpos,
                             s.d_kv_block_table, s.index_k as *mut c_void, s.index_k_host as *mut c_void, GPU_IK_BLOCKS as i32,
+                            s.ik_bbox_gpu as *mut c_void, s.ik_bbox_host as *mut c_void, s.ik_bbox_valid, s.ik_bbox_valid_host,
                             mk, kv_src_idx, s.max_comp_len as i32, s.max_kv_blocks as i32, stream,
                         ),
                         "tbo_commit_ik",
@@ -1317,6 +1352,7 @@ unsafe fn emit_yoco_tbo_layers(
                                 s.d_iq.add(rs * tc.index_n_heads * tc.index_head_dim) as *const c_void,
                                 s.d_iw.add(rs * tc.index_n_heads) as *const c_void,
                                 s.index_k as *const c_void, s.index_k_host as *const c_void, GPU_IK_BLOCKS as i32,
+                                s.ik_bbox_gpu as *const c_void, s.ik_bbox_host as *const c_void, s.ik_bbox_valid, s.ik_bbox_valid_host,
                                 s.d_kv_block_table,
                                 d_slots.add(rs), d_pos.add(rs), tbo_idx_scores, tbo_idx_floats,
                                 s.d_topk_kv.add(rs * tc.index_topk), cb_ptr,
@@ -1364,6 +1400,7 @@ unsafe fn emit_yoco_tbo_layers(
                         mz_csa2_indexer_topk_bf16(
                             s.d_iq as *const c_void, s.d_iw as *const c_void,
                             s.index_k as *const c_void, s.index_k_host as *const c_void, GPU_IK_BLOCKS as i32,
+                            s.ik_bbox_gpu as *const c_void, s.ik_bbox_host as *const c_void, s.ik_bbox_valid, s.ik_bbox_valid_host,
                             s.d_kv_block_table, d_slots, d_pos, tbo_idx_scores, tbo_idx_floats, s.d_topk_kv, cb_ptr,
                             mk, kv_src_idx, s.max_comp_len as i32, s.max_kv_blocks as i32,
                             c_len_max, ratio, tc.index_topk as i32,
@@ -1395,9 +1432,58 @@ unsafe fn emit_yoco_tbo_layers(
         } else {
             0
         };
-        // MoNaiZi v17.2 Win G: Persistent comp_kv_bf16 cache in upper d_deq_scratch (+39M u16 = 78..96 MB).
-        // On is_kv_src (L2/L8/L14): MB0 commits half so invalidates (-1); MB1 commits rest so caches kv_src_idx!
-        // On non-kv_src (L3..7/L9..13/L15..19): skip NVFP4 dequant when cached_kv_src == kv_src_idx (6 vs 36/chk!).
+        if let Some(ref mut p) = prof_opt { p.mark("tbo_attn_idx"); }
+        // Zero-extra-VRAM persistent single-slot NVFP4 comp_kv staging in idle d_cand_blocks (L2..L19 ONLY!):
+        //   Covers up to 1,152 host blocks (~688K raw tokens) across all 6 layers of each kv_src group (12x less PCIe!),
+        //   and pairs with 1,280-block overflow staging in d_deq_scratch for 100% HBM2e coverage up to 1,048,576 tokens!
+        let use_persist_stage = lid < tc.candidate_source_layer_id
+            && ratio > 0
+            && has_host_kv
+            && single_slot >= 0
+            && single_c_len > 93_184
+            && persist_cap_blocks > 0;
+        let (p_stage_ptr, p_stage_cap) = if use_persist_stage {
+            let cur_blks = ((single_c_len + KV_BLOCK_SIZE as i32 - 1) / KV_BLOCK_SIZE as i32).min(s.max_kv_blocks as i32);
+            // On is_kv_src MB0 (k==0), exclude tail blocks that MB1 will commit later so p_buf NEVER caches unwritten MB1 data!
+            let mb1_guard_blks = if is_kv_src && k == 0 {
+                ((mb_len[1] as i32 / ratio.max(1) + KV_BLOCK_SIZE as i32 - 1) / KV_BLOCK_SIZE as i32) + 2
+            } else {
+                0
+            };
+            let stage_blks = (cur_blks - mb1_guard_blks).max(0);
+            if *p_kv_src != kv_src_idx {
+                if stage_blks > 0 {
+                    cuda_check(
+                        mz_csa2_stage_persist_comp_kv(
+                            s.comp_kv_host as *const c_void, GPU_COMP_BLOCKS as i32,
+                            s.d_kv_block_table, single_slot, kv_src_idx, s.max_kv_blocks as i32,
+                            stage_blks, 0, s.d_cand_blocks as *mut c_void, persist_cap_blocks, stream,
+                        ),
+                        "tbo_stage_persist_init",
+                    );
+                }
+                *p_kv_src = kv_src_idx;
+                *p_n_blks = stage_blks;
+            } else if is_kv_src && stage_blks > *p_n_blks {
+                cuda_check(
+                    mz_csa2_stage_persist_comp_kv(
+                        s.comp_kv_host as *const c_void, GPU_COMP_BLOCKS as i32,
+                        s.d_kv_block_table, single_slot, kv_src_idx, s.max_kv_blocks as i32,
+                        stage_blks, *p_n_blks, s.d_cand_blocks as *mut c_void, persist_cap_blocks, stream,
+                    ),
+                    "tbo_stage_persist_grow",
+                );
+                *p_n_blks = stage_blks;
+            }
+            if *p_n_blks > 0 {
+                (s.d_cand_blocks as *const c_void, persist_cap_blocks)
+            } else {
+                (std::ptr::null(), 0)
+            }
+        } else {
+            (std::ptr::null(), 0)
+        };
+        // Persistent comp_kv_bf16 cache in upper d_deq_scratch (+39M u16 = 78..96 MB) for <= 35K ctx.
         let attn_ctx_bucket = if ratio > 0 && single_slot >= 0 && single_c_len > 0 && single_c_len <= 17500 {
             if is_kv_src {
                 *c_kv_src = if k == 1 { kv_src_idx } else { -1 };
@@ -1421,12 +1507,14 @@ unsafe fn emit_yoco_tbo_layers(
                 if ratio > 0 { s.d_topk_kv as *const i32 } else { std::ptr::null() },
                 lw.attn_sink, d_slots, d_pos, freqs,
                 tbo_attn_out as *mut c_void, s.d_deq_scratch as *mut c_void,
+                p_stage_ptr, p_stage_cap,
                 mk, h_local, lid as i32, tc.num_hidden_layers as i32,
                 kv_src_idx, s.max_comp_len as i32, s.max_kv_blocks as i32, ratio, tc.index_topk as i32,
                 tc.sliding_window as i32, attn_ctx_bucket, single_slot, single_c_len, stream,
             ),
             "tbo_flash_attn",
         );
+        if let Some(ref mut p) = prof_opt { p.mark("tbo_attn_fa"); }
         cuda_check(
             mz_kv_win_commit_bf16(s.d_kv_win as *const c_void, d_slots, d_pos, s.win_ring as *mut c_void, mk, lid as i32, tc.num_hidden_layers as i32, stream),
             "tbo_kv_win_commit",
@@ -1447,7 +1535,7 @@ unsafe fn emit_yoco_tbo_layers(
             ),
             "tbo_wo_b",
         );
-        if let Some(ref mut p) = prof_opt { p.mark("tbo_attn_compute"); }
+        if let Some(ref mut p) = prof_opt { p.mark("tbo_attn_wo"); }
     };
 
     let emit_moe_mb = |lid: usize, k: usize, prof_opt: &mut Option<&mut OpProfiler>| {
@@ -1732,7 +1820,7 @@ unsafe fn emit_yoco_tbo_layers(
         }
 
         // ---- Phase 1: Attn(MB0) on `stream` || P2P_FFN(MB1, lid-1) on `p2p_stream` ----
-        emit_attn_mb(lid, 0, h4_cur[0], pre_norm_ready[0], p2p_has_work, &mut need_p2p_wait_ag, &mut cached_kv_src, &mut prof);
+        emit_attn_mb(lid, 0, h4_cur[0], pre_norm_ready[0], p2p_has_work, &mut need_p2p_wait_ag, &mut cached_kv_src, &mut persist_kv_src, &mut persist_n_blks, &mut prof);
         pre_norm_ready[0] = false;
         cuda_check(cudaEventRecord(tbo.ev_in[0], stream), "tbo_rec_attn0_in");
         cuda_check(cudaStreamWaitEvent(tbo.p2p_stream, tbo.ev_in[0], 0), "tbo_wait_attn0_in");
@@ -1775,7 +1863,7 @@ unsafe fn emit_yoco_tbo_layers(
             finish_mb1_prev_ffn(lid - 1, Some(lid), false, &mut h4_cur, &mut h4_free, &mut pre_norm_ready, &mut sqrsum_valid, &mut attn_sink_ready, &mut ffn_sink_ready, &mut mb1_ffn_in_flight);
             pmark!("tbo_mhc_wait_f1");
         }
-        emit_attn_mb(lid, 1, h4_cur[1], pre_norm_ready[1], p2p_has_work, &mut need_p2p_wait_ag, &mut cached_kv_src, &mut prof);
+        emit_attn_mb(lid, 1, h4_cur[1], pre_norm_ready[1], p2p_has_work, &mut need_p2p_wait_ag, &mut cached_kv_src, &mut persist_kv_src, &mut persist_n_blks, &mut prof);
         pre_norm_ready[1] = false;
         cuda_check(cudaEventRecord(tbo.ev_in[1], stream), "tbo_rec_attn1_in");
         cuda_check(cudaStreamWaitEvent(tbo.p2p_stream, tbo.ev_in[1], 0), "tbo_wait_attn1_in");
@@ -2104,6 +2192,7 @@ unsafe fn emit_yoco_tbo_layers(
                     mz_csa2_commit_index_k_bf16(
                         s.d_ik as *const c_void, d_slots, s.d_emit_cpos,
                         s.d_kv_block_table, s.index_k as *mut c_void, s.index_k_host as *mut c_void, GPU_IK_BLOCKS as i32,
+                        s.ik_bbox_gpu as *mut c_void, s.ik_bbox_host as *mut c_void, s.ik_bbox_valid, s.ik_bbox_valid_host,
                         mk, kv_src_idx, s.max_comp_len as i32, s.max_kv_blocks as i32, stream,
                     ),
                     "tbo_l20_commit_ik",
@@ -2547,6 +2636,7 @@ fn emit_40_layers_and_head(
                             mz_csa2_commit_index_k_bf16(
                                 s.d_ik as *const c_void, s.d_slot_ids, s.d_emit_cpos,
                                 s.d_kv_block_table, s.index_k as *mut c_void, s.index_k_host as *mut c_void, GPU_IK_BLOCKS as i32,
+                                s.ik_bbox_gpu as *mut c_void, s.ik_bbox_host as *mut c_void, s.ik_bbox_valid, s.ik_bbox_valid_host,
                                 m, kv_src_idx, s.max_comp_len as i32, s.max_kv_blocks as i32, stream,
                             ),
                             "yoco_l20_commit_ik_mxfp4",
@@ -2868,6 +2958,7 @@ fn emit_40_layers_and_head(
                             mz_csa2_commit_index_k_bf16(
                                 s.d_ik as *const c_void, s.d_slot_ids, s.d_emit_cpos,
                                 s.d_kv_block_table, s.index_k as *mut c_void, s.index_k_host as *mut c_void, GPU_IK_BLOCKS as i32,
+                                s.ik_bbox_gpu as *mut c_void, s.ik_bbox_host as *mut c_void, s.ik_bbox_valid, s.ik_bbox_valid_host,
                                 m, kv_src_idx, s.max_comp_len as i32, s.max_kv_blocks as i32, stream,
                             ),
                             "commit_index_k_mxfp4",
@@ -2916,6 +3007,7 @@ fn emit_40_layers_and_head(
                                         s.d_iq.add(rs * tc.index_n_heads * tc.index_head_dim) as *const c_void,
                                         s.d_iw.add(rs * tc.index_n_heads) as *const c_void,
                                         s.index_k as *const c_void, s.index_k_host as *const c_void, GPU_IK_BLOCKS as i32,
+                                        s.ik_bbox_gpu as *const c_void, s.ik_bbox_host as *const c_void, s.ik_bbox_valid, s.ik_bbox_valid_host,
                                         s.d_kv_block_table,
                                         s.d_slot_ids.add(rs),
                                         s.d_positions.add(rs),
@@ -2977,6 +3069,7 @@ fn emit_40_layers_and_head(
                                 mz_csa2_indexer_topk_bf16(
                                     s.d_iq as *const c_void, s.d_iw as *const c_void,
                                     s.index_k as *const c_void, s.index_k_host as *const c_void, GPU_IK_BLOCKS as i32,
+                                    s.ik_bbox_gpu as *const c_void, s.ik_bbox_host as *const c_void, s.ik_bbox_valid, s.ik_bbox_valid_host,
                                     s.d_kv_block_table,
                                     s.d_slot_ids, s.d_positions, s.d_idx_scores, s.max_idx_score_floats,
                                     s.d_topk_kv, s.d_cand_blocks,
@@ -3043,6 +3136,7 @@ fn emit_40_layers_and_head(
                     s.d_slot_ids, s.d_positions, freqs,
                     s.d_attn_out as *mut c_void,
                     s.d_deq_scratch as *mut c_void,
+                    std::ptr::null(), 0,
                     m, h_local, lid as i32, tc.num_hidden_layers as i32,
                     kv_src_idx, s.max_comp_len as i32, s.max_kv_blocks as i32, ratio, tc.index_topk as i32,
                     tc.sliding_window as i32, ctx_bucket, eff_single_slot, single_c_len, stream,
@@ -5385,6 +5479,10 @@ impl MoNaiZiEngine {
                                                     scratch.index_k as *mut c_void,
                                                     scratch.index_k_host as *mut c_void,
                                                     GPU_IK_BLOCKS as i32,
+                                                    scratch.ik_bbox_gpu as *mut c_void,
+                                                    scratch.ik_bbox_host as *mut c_void,
+                                                    scratch.ik_bbox_valid,
+                                                    scratch.ik_bbox_valid_host,
                                                     scratch.d_slot_ids,
                                                     scratch.d_positions,
                                                     cnt as i32,
@@ -5806,11 +5904,25 @@ impl MoNaiZiEngine {
                                                     ),
                                                     "ddr4 h2d index_k",
                                                 );
+                                                cuda_check(
+                                                    cudaMemsetAsync(
+                                                        scratch.ik_bbox_valid.add(p * 8) as *mut c_void,
+                                                        0,
+                                                        8,
+                                                        stream,
+                                                    ),
+                                                    "ddr4 clear ik_bbox_valid",
+                                                );
                                             } else if rank == 0 {
                                                 std::ptr::copy_nonoverlapping(
                                                     blob.index_k_bytes.as_ptr().add(bi * idx_blk_bytes),
                                                     scratch.index_k_host.add((p - GPU_IK_BLOCKS) * idx_blk_bytes),
                                                     idx_blk_bytes,
+                                                );
+                                                std::ptr::write_bytes(
+                                                    scratch.ik_bbox_valid_host.add((p - GPU_IK_BLOCKS) * 8),
+                                                    0,
+                                                    8,
                                                 );
                                             }
                                             bi += 1;

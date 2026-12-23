@@ -3334,7 +3334,7 @@ int mz_mxfp4_moe_tp4_forward(
         //   - M <  4096 W1W3: v75 BM=32 Shared-X 5-CTA/SM
         //   - W2: v75 BM=32 Direct-Atomic 5-CTA/SM (L2_REUSE=true for M >= 4096)
         if (run_w1w3) {
-            if (M >= 4096 && !pre_prescaled) {
+            if (M >= 1024 && !pre_prescaled) {
                 const int nt = ni_local >> 5;
                 const int max_blks = (S >> 5) + num_experts;
                 // MoNaiZi v23.0: Multi-CTA/SM Zero-Spill W1W3 (NW=8 main + NW=2/3/4/5 high-occupancy tail, 0 spills!):
@@ -3432,7 +3432,7 @@ int mz_mxfp4_moe_tp4_forward(
             const int w2_grid = (M >= 512)
                 ? (((S >> 5) + num_experts) * (kMoEHidden >> 7))
                 : (sms * 5);
-            if (M >= 4096 && !pre_prescaled) {
+            if (M >= 1024 && !pre_prescaled) {
                 mxfp4_v21_w2_bm32_hmul2u_kernel<<<w2_grid, 128, 0, stream>>>(
                     mid_p, w2t, s2t, d_sorted, d_eids, d_nblk,
                     topk_weights, y_accum_f32, S, topk, kMoEHidden, ni_local

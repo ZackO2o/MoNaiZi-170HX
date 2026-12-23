@@ -1368,7 +1368,6 @@ __global__ void fused_qrope_kv_prep_kernel(
     const int lane = tid & 31;
 
     const int pos = positions[m];
-    const float fpos = static_cast<float>(pos);
 
     __shared__ float s_sin[32];
     __shared__ float s_cos[32];

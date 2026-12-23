@@ -5,12 +5,14 @@
 
 // ============================================================================
 // MoNaiZi 1.0.0 4-GPU PCIe Gen4 P2P Collective Library
-//   1. M = 1..192 (<= 983,040 elems): 0-ULP Exact-BF16 2-Hop Pipelined Butterfly
-//      on 11.25 MiB s3_bufs_0 (Flags-in-Data, 100% CUDA Graph safe, 0-ULP rank parity)
-//   2. M > 192 (Prefill):             Unidirectional 4-GPU Fast-Ring (0->3->2->1->0)
-//      Zero-SMEM Vectorized Block-32 INT8 Copy-Engine DMA (0-ULP rank parity)
-//   3. Fused FP32-in -> BF16 across all regimes
-//   4. On-device 4-GPU Butterfly Argmax + Col-Shard Embedding & F32/u16 AllGather
+//   1. M = 1..12:    0-ULP Exact-BF16 Burst-Pipelined 2-Hop Butterfly + Fused mHC
+//      (1 CTA/row, 640 threads, 10 KiB contiguous PCIe bursts, zero 2nd HBM load)
+//   2. M = 13..192:  0-ULP Exact-BF16 6-Hop Unidirectional Fast-Ring (0->3->2->1->0)
+//      (1.5N unidirectional, zero dual-socket NBIO stall, 4 KiB tile bursts,
+//       0-ULP bit-identical TP4 rank parity, 0 B extra VRAM on 11.25 MiB s3_bufs_0)
+//   3. M > 192:      Unidirectional 4-GPU Fast-Ring (0->3->2->1->0) Copy-Engine DMA
+//   4. Fused FP32-in -> BF16 across all regimes
+//   5. On-device 4-GPU Butterfly Argmax + Col-Shard Embedding & F32/u16 AllGather
 // ============================================================================
 
 static constexpr uint32_t kP2pSentinel      = 0xFFFFFFFFu;
@@ -143,16 +145,66 @@ AFD uint4 reduce4_owner(const uint4 (&v)[4], int owner) {
 
 
 // ============================================================================
-// 2e. MoNaiZi 1.0.0 Lossless Exact-BF16 2-Hop Pipelined Butterfly (M = 1..192!)
-//     - Uses 11.25 MiB s3_bufs_0 (exact 3*2*122880*16B = 11,796,480B)
-//     - 0-ULP bit-exact BF16 across ALL 4 GPUs (eliminates INT6 decode quantization & TP4 rank divergence!)
-//     - Covers 100% of CUDA-Graph Decode/DSpark/Verify up to C=32, K=5 (M=192) -> zero cudaMemcpyPeerAsync in Graph!
+// 2e. MoNaiZi 1.0.0 Lossless Exact-BF16 Collectives (M = 1..192, 0 B extra VRAM)
+//     Shared 3-stage 11.25 MiB s3_bufs_0 (3 * 245,760 uint4, 0xFF sentinel):
+//       - Mode 0 (M = 1..12):  Burst-Pipelined 2-Hop Butterfly (+ Fused mHC!)
+//         Slots: hop0=[0..packs), hop1=[kBf2MaxPacks..kBf2MaxPacks+packs)
+//       - Mode 1 (M = 13..192): 6-Hop Unidirectional Ring (0->3->2->1->0)
+//         Slots: hop h in 0..5 = [h*kRingMaxQ .. h*kRingMaxQ + q_packs)
+//         Total 6 * 30,720 = 184,320 uint4 <= 245,760 uint4 stage capacity!
+//     100% CUDA Graph safe, 0-ULP bit-identical across all 4 TP4 ranks.
 // ============================================================================
-static constexpr int kBf2MaxPacks   = 122880; // M <= 192 @ H=5120 -> 983,040 bf16 -> 122,880 uint4 (3*2*122880*16 = 11.25 MiB == s3_bufs_0!)
-static constexpr int kBf2StagePacks = 2 * kBf2MaxPacks;
+static constexpr int kBf2MaxPacks   = 122880; // M <= 192 @ H=5120 -> 983,040 bf16 -> 122,880 uint4
+static constexpr int kBf2StagePacks = 2 * kBf2MaxPacks; // 245,760 uint4 per stage (3 stages = 11.25 MiB)
+static constexpr int kRingMaxQ      = 30720;  // kBf2MaxPacks / 4 (6 * 30,720 = 184,320 <= 245,760)
 
+AFD float p2p_warp_reduce_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+
+AFD void p2p_clean_dirty_stage(
+    uint4* my_base, int dirty_stage, int dirty_packs, int dirty_mode, int tid, int stride
+) {
+    if (dirty_packs <= 0) return;
+    uint4* db = my_base + dirty_stage * kBf2StagePacks;
+    const uint4 sent = make_uint4(kP2pSentinel, kP2pSentinel, kP2pSentinel, kP2pSentinel);
+    if (dirty_mode == 0) {
+        for (int i = tid; i < dirty_packs; i += stride) {
+            db[i] = sent;
+            db[kBf2MaxPacks + i] = sent;
+        }
+    } else {
+        for (int i = tid; i < dirty_packs; i += stride) {
+            db[0 * kRingMaxQ + i] = sent;
+            db[1 * kRingMaxQ + i] = sent;
+            db[2 * kRingMaxQ + i] = sent;
+            db[3 * kRingMaxQ + i] = sent;
+            db[4 * kRingMaxQ + i] = sent;
+            db[5 * kRingMaxQ + i] = sent;
+        }
+    }
+}
+
+AFD uint4 add_bf16_u4_exact(uint4 a_u, uint4 b_u) {
+    P2pPack pa, pb, pr;
+    pa.u = a_u;
+    pb.u = b_u;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        pr.h[e] = __float2bfloat16(__bfloat162float(pa.h[e]) + __bfloat162float(pb.h[e]));
+    }
+    return san_pack(pr.u);
+}
+
+// Mode 0A: Burst-Pipelined 2-Hop Exact-BF16 Butterfly (unfused, M = 1..12)
+//   - Single-load register-resident local_in (no 2nd HBM load!)
+//   - Full-tensor contiguous warp PCIe write burst per hop + __nanosleep(64) L2-friendly poll
 template <bool F32_IN>
-__global__ void p2p_v11_pipe_bf2_u4_kernel(
+__global__ void p2p_bf2_burst_u4_kernel(
     P2pPtrs4 bufs,
     const void* __restrict__ local_in,
     uint4* __restrict__ out,
@@ -160,48 +212,370 @@ __global__ void p2p_v11_pipe_bf2_u4_kernel(
 ) {
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
-    const int stage = ep->w[0];
+    volatile uint32_t* ew = ep->w;
+    const int stage       = static_cast<int>(ew[0]);
     const int dirty_stage = (stage + 2) % 3;
-    const int dirty_packs = ep->w[2 + dirty_stage];
+    const int dirty_packs = static_cast<int>(ew[2 + dirty_stage]);
+    const int dirty_mode  = static_cast<int>(ew[5 + dirty_stage]);
     __syncthreads();
     if (threadIdx.x == 0) atomicAdd(&ep->w[1], 1u);
 
-    const int p_local = rank ^ 3; // Non-contending parallel pairs (0<->3, 1<->2; avoids PHB sharing on 0<->1)
+    const int p_local = rank ^ 3; // Direct cross-socket full-duplex pairs (0<->3, 1<->2)
     const int p_cross = rank ^ 1; // Intra-socket pairs (0<->1 on NUMA0, 2<->3 on NUMA1)
-    uint4* my_s  = reinterpret_cast<uint4*>(bufs.p[rank])    + stage * kBf2StagePacks;
+    uint4* my_base = reinterpret_cast<uint4*>(bufs.p[rank]);
+    uint4* my_s  = my_base + stage * kBf2StagePacks;
     uint4* loc_s = reinterpret_cast<uint4*>(bufs.p[p_local]) + stage * kBf2StagePacks;
     uint4* crs_s = reinterpret_cast<uint4*>(bufs.p[p_cross]) + stage * kBf2StagePacks;
 
-    if (dirty_packs > 0) {
-        uint4* db = reinterpret_cast<uint4*>(bufs.p[rank]) + dirty_stage * kBf2StagePacks;
-        const uint4 sent = make_uint4(kP2pSentinel, kP2pSentinel, kP2pSentinel, kP2pSentinel);
-        for (int i = tid; i < dirty_packs; i += stride) {
-            db[i] = sent;
-            db[kBf2MaxPacks + i] = sent;
-        }
-    }
+    p2p_clean_dirty_stage(my_base, dirty_stage, dirty_packs, dirty_mode, tid, stride);
+
     for (int i = tid; i < packs; i += stride) {
-        uint4 lv = san_pack(load_pack_in<F32_IN>(local_in, i));
+        float lf[8];
+        uint4 lv;
+        if constexpr (F32_IN) {
+            const float4* f4 = reinterpret_cast<const float4*>(local_in);
+            const float4 a = __ldg(f4 + (i << 1));
+            const float4 b = __ldg(f4 + (i << 1) + 1);
+            lf[0] = a.x; lf[1] = a.y; lf[2] = a.z; lf[3] = a.w;
+            lf[4] = b.x; lf[5] = b.y; lf[6] = b.z; lf[7] = b.w;
+            __nv_bfloat162 r[4];
+            r[0] = __floats2bfloat162_rn(a.x, a.y);
+            r[1] = __floats2bfloat162_rn(a.z, a.w);
+            r[2] = __floats2bfloat162_rn(b.x, b.y);
+            r[3] = __floats2bfloat162_rn(b.z, b.w);
+            lv = san_pack(*reinterpret_cast<const uint4*>(r));
+        } else {
+            lv = san_pack(__ldg(reinterpret_cast<const uint4*>(local_in) + i));
+        }
         st_relaxed_sys16(loc_s + i, lv);
+
         uint4 got0 = ld_volatile16(my_s + i);
-        while (dirty_pack(got0)) got0 = ld_volatile16(my_s + i);
-        uint4 s01 = san_pack(add_local_and_rx<F32_IN>(local_in, i, got0));
+        while (dirty_pack(got0)) { __nanosleep(64); got0 = ld_volatile16(my_s + i); }
+
+        uint4 s01;
+        if constexpr (F32_IN) {
+            P2pPack pb, pr; pb.u = got0;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) pr.h[e] = __float2bfloat16(lf[e] + __bfloat162float(pb.h[e]));
+            s01 = san_pack(pr.u);
+        } else {
+            s01 = add_bf16_u4_exact(lv, got0);
+        }
         st_relaxed_sys16(crs_s + kBf2MaxPacks + i, s01);
+
         uint4 got1 = ld_volatile16(my_s + kBf2MaxPacks + i);
-        while (dirty_pack(got1)) got1 = ld_volatile16(my_s + kBf2MaxPacks + i);
+        while (dirty_pack(got1)) { __nanosleep(64); got1 = ld_volatile16(my_s + kBf2MaxPacks + i); }
+
         P2pPack pa, pb, pr; pa.u = s01; pb.u = got1;
         #pragma unroll
-        for (int k = 0; k < 8; ++k) pr.h[k] = __float2bfloat16(__bfloat162float(pa.h[k]) + __bfloat162float(pb.h[k]));
+        for (int e = 0; e < 8; ++e) {
+            pr.h[e] = __float2bfloat16(__bfloat162float(pa.h[e]) + __bfloat162float(pb.h[e]));
+        }
         out[i] = pr.u;
     }
 
     if (tid == 0) {
         volatile uint32_t* arrived = &ep->w[1];
-        while (*arrived < static_cast<uint32_t>(gridDim.x)) {}
-        ep->w[2 + stage] = packs;
-        ep->w[1] = 0;
-        ep->w[0] = (stage + 1) % 3;
+        while (*arrived < static_cast<uint32_t>(gridDim.x)) { __nanosleep(32); }
+        ew[2 + stage] = static_cast<uint32_t>(packs);
+        ew[5 + stage] = 0u;
+        ew[1] = 0u;
+        ew[0] = static_cast<uint32_t>((stage + 1) % 3);
     }
+}
+
+// Mode 0B: Single-Launch Burst-Pipelined 2-Hop Butterfly + Fused mHC Post-Combine + Next Pre-RMSNorm!
+//   - grid = M (M <= 64, 1 CTA/row), blockDim = 640 (exact H/8 = 640 threads @ H=5120)
+//   - Eliminates 77 kernel launches + 77 HBM sub_out roundtrips on C=1..2 decode!
+//   - 0-ULP bit-identical to unfused Exact-BF16 P2P + mhc_post_combine_pre_rmsnorm_kernel!
+template <bool F32_IN>
+__global__ void __launch_bounds__(640, 1)
+p2p_bf2_burst_mhc_fused_kernel(
+    P2pPtrs4 bufs,
+    const void* __restrict__ local_in,
+    P2pEpoch* ep, int rank,
+    const __nv_bfloat16* __restrict__ res_h4,
+    const float* __restrict__ post_mix,
+    const float* __restrict__ comb_mix,
+    const float* __restrict__ next_pre_mix,
+    const __nv_bfloat16* __restrict__ next_norm_w,
+    __nv_bfloat16* __restrict__ out_h4,
+    __nv_bfloat16* __restrict__ out_x_norm,
+    float* __restrict__ out_h4_sqrsum,
+    int M, float eps
+) {
+    constexpr int H = 5120;
+    constexpr int h8 = 640;
+    const int m = blockIdx.x;
+    const int d8 = threadIdx.x; // 0..639
+    const int tid = m * h8 + d8;
+    const int packs = M * h8;
+
+    volatile uint32_t* ew = ep->w;
+    const int stage       = static_cast<int>(ew[0]);
+    const int dirty_stage = (stage + 2) % 3;
+    const int dirty_packs = static_cast<int>(ew[2 + dirty_stage]);
+    const int dirty_mode  = static_cast<int>(ew[5 + dirty_stage]);
+    __syncthreads();
+    if (d8 == 0) atomicAdd(&ep->w[1], 1u);
+
+    const int p_local = rank ^ 3;
+    const int p_cross = rank ^ 1;
+    uint4* my_base = reinterpret_cast<uint4*>(bufs.p[rank]);
+    uint4* my_s  = my_base + stage * kBf2StagePacks;
+    uint4* loc_s = reinterpret_cast<uint4*>(bufs.p[p_local]) + stage * kBf2StagePacks;
+    uint4* crs_s = reinterpret_cast<uint4*>(bufs.p[p_cross]) + stage * kBf2StagePacks;
+
+    p2p_clean_dirty_stage(my_base, dirty_stage, dirty_packs, dirty_mode, tid, packs);
+
+    // 1. Burst-Pipelined 2-Hop Exact-BF16 Butterfly (10 KiB contiguous burst per row!)
+    float lf[8];
+    uint4 lv;
+    if constexpr (F32_IN) {
+        const float4* f4 = reinterpret_cast<const float4*>(local_in);
+        const float4 a = __ldg(f4 + (tid << 1));
+        const float4 b = __ldg(f4 + (tid << 1) + 1);
+        lf[0] = a.x; lf[1] = a.y; lf[2] = a.z; lf[3] = a.w;
+        lf[4] = b.x; lf[5] = b.y; lf[6] = b.z; lf[7] = b.w;
+        __nv_bfloat162 r[4];
+        r[0] = __floats2bfloat162_rn(a.x, a.y);
+        r[1] = __floats2bfloat162_rn(a.z, a.w);
+        r[2] = __floats2bfloat162_rn(b.x, b.y);
+        r[3] = __floats2bfloat162_rn(b.z, b.w);
+        lv = san_pack(*reinterpret_cast<const uint4*>(r));
+    } else {
+        lv = san_pack(__ldg(reinterpret_cast<const uint4*>(local_in) + tid));
+    }
+    st_relaxed_sys16(loc_s + tid, lv);
+
+    uint4 got0 = ld_volatile16(my_s + tid);
+    while (dirty_pack(got0)) { __nanosleep(64); got0 = ld_volatile16(my_s + tid); }
+
+    uint4 s01;
+    if constexpr (F32_IN) {
+        P2pPack pb, pr; pb.u = got0;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) pr.h[e] = __float2bfloat16(lf[e] + __bfloat162float(pb.h[e]));
+        s01 = san_pack(pr.u);
+    } else {
+        s01 = add_bf16_u4_exact(lv, got0);
+    }
+    st_relaxed_sys16(crs_s + kBf2MaxPacks + tid, s01);
+
+    uint4 got1 = ld_volatile16(my_s + kBf2MaxPacks + tid);
+    while (dirty_pack(got1)) { __nanosleep(64); got1 = ld_volatile16(my_s + kBf2MaxPacks + tid); }
+
+    // Exact BF16 sub_out in registers (0-ULP identical to unfused path)
+    float sf[8];
+    {
+        P2pPack pa, pb; pa.u = s01; pb.u = got1;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            __nv_bfloat16 sb = __float2bfloat16(__bfloat162float(pa.h[e]) + __bfloat162float(pb.h[e]));
+            sf[e] = __bfloat162float(sb);
+        }
+    }
+
+    // 2. Register-Resident Exact FP32 mHC Post-Combine + Next Pre-RMSNorm
+    __shared__ float s_wsq[20];
+    __shared__ float s_h4sq[20];
+
+    const float* cm = comb_mix + m * 16;
+    const float* pm = post_mix + m * 4;
+    const float np[4] = {
+        next_pre_mix[m * 4 + 0], next_pre_mix[m * 4 + 1],
+        next_pre_mix[m * 4 + 2], next_pre_mix[m * 4 + 3]
+    };
+
+    const float4 r0v = __ldg(reinterpret_cast<const float4*>(res_h4 + (static_cast<size_t>(m) * 4 + 0) * H) + d8);
+    const float4 r1v = __ldg(reinterpret_cast<const float4*>(res_h4 + (static_cast<size_t>(m) * 4 + 1) * H) + d8);
+    const float4 r2v = __ldg(reinterpret_cast<const float4*>(res_h4 + (static_cast<size_t>(m) * 4 + 2) * H) + d8);
+    const float4 r3v = __ldg(reinterpret_cast<const float4*>(res_h4 + (static_cast<size_t>(m) * 4 + 3) * H) + d8);
+
+    const __nv_bfloat162* r02 = reinterpret_cast<const __nv_bfloat162*>(&r0v);
+    const __nv_bfloat162* r12 = reinterpret_cast<const __nv_bfloat162*>(&r1v);
+    const __nv_bfloat162* r22 = reinterpret_cast<const __nv_bfloat162*>(&r2v);
+    const __nv_bfloat162* r32 = reinterpret_cast<const __nv_bfloat162*>(&r3v);
+
+    float rf0[8], rf1[8], rf2[8], rf3[8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 f0 = __bfloat1622float2(r02[j]); rf0[2*j] = f0.x; rf0[2*j+1] = f0.y;
+        float2 f1 = __bfloat1622float2(r12[j]); rf1[2*j] = f1.x; rf1[2*j+1] = f1.y;
+        float2 f2 = __bfloat1622float2(r22[j]); rf2[2*j] = f2.x; rf2[2*j+1] = f2.y;
+        float2 f3 = __bfloat1622float2(r32[j]); rf3[2*j] = f3.x; rf3[2*j+1] = f3.y;
+    }
+
+    float colx[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float h4_sq = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float p_i = pm[i], npi = np[i];
+        const float c0 = cm[0 * 4 + i], c1 = cm[1 * 4 + i], c2 = cm[2 * 4 + i], c3 = cm[3 * 4 + i];
+        __nv_bfloat162 o2[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float vx = p_i * sf[2*j]   + c0 * rf0[2*j]   + c1 * rf1[2*j]   + c2 * rf2[2*j]   + c3 * rf3[2*j];
+            float vy = p_i * sf[2*j+1] + c0 * rf0[2*j+1] + c1 * rf1[2*j+1] + c2 * rf2[2*j+1] + c3 * rf3[2*j+1];
+            o2[j] = __floats2bfloat162_rn(vx, vy);
+            float2 of = __bfloat1622float2(o2[j]);
+            h4_sq = fmaf(of.x, of.x, fmaf(of.y, of.y, h4_sq));
+            colx[2*j]   = fmaf(npi, of.x, colx[2*j]);
+            colx[2*j+1] = fmaf(npi, of.y, colx[2*j+1]);
+        }
+        reinterpret_cast<float4*>(out_h4 + (static_cast<size_t>(m) * 4 + i) * H)[d8] = *reinterpret_cast<const float4*>(o2);
+    }
+
+    __nv_bfloat162 res[4];
+    float sq = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        __nv_bfloat162 rb = __floats2bfloat162_rn(colx[2*j], colx[2*j+1]);
+        res[j] = rb;
+        float2 rf = __bfloat1622float2(rb);
+        sq = fmaf(rf.x, rf.x, sq);
+        sq = fmaf(rf.y, rf.y, sq);
+    }
+
+    float wsum = p2p_warp_reduce_sum(sq);
+    float wh4  = p2p_warp_reduce_sum(h4_sq);
+    if ((d8 & 31) == 0) {
+        int wid = d8 >> 5;
+        s_wsq[wid] = wsum;
+        s_h4sq[wid] = wh4;
+    }
+    __syncthreads();
+    if (d8 == 0) {
+        float tot = 0.0f, tot_h4 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 20; ++i) {
+            tot += s_wsq[i];
+            tot_h4 += s_h4sq[i];
+        }
+        s_wsq[0] = rsqrtf(tot / static_cast<float>(H) + eps);
+        if (out_h4_sqrsum != nullptr) out_h4_sqrsum[m] = tot_h4;
+    }
+    __syncthreads();
+    const float inv_rms = s_wsq[0];
+
+    const float4 wv = __ldg(reinterpret_cast<const float4*>(next_norm_w) + d8);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    __nv_bfloat162 o2[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 xf = __bfloat1622float2(res[j]);
+        float2 wf = __bfloat1622float2(w2[j]);
+        o2[j] = __floats2bfloat162_rn(xf.x * inv_rms * wf.x, xf.y * inv_rms * wf.y);
+    }
+    reinterpret_cast<float4*>(out_x_norm + static_cast<size_t>(m) * H)[d8] = *reinterpret_cast<const float4*>(o2);
+
+    if (tid == 0) {
+        volatile uint32_t* arrived = &ep->w[1];
+        while (*arrived < static_cast<uint32_t>(gridDim.x)) { __nanosleep(32); }
+        ew[2 + stage] = static_cast<uint32_t>(packs);
+        ew[5 + stage] = 0u;
+        ew[1] = 0u;
+        ew[0] = static_cast<uint32_t>((stage + 1) % 3);
+    }
+}
+
+// Mode 1: 0-ULP Exact-BF16 6-Hop Unidirectional Fast-Ring (0->3->2->1->0, M = 13..192!)
+//   - Strictly 1-to-1 unidirectional traffic (1.5N bytes) -> eliminates dual-socket NBIO stall!
+//   - 4 KiB contiguous tile bursts across up to 64 resident CTAs (<= 70 SMs -> zero deadlock!)
+//   - Owning rank computes final exact FP32->BF16 and broadcasts verbatim across AG hops -> 0-ULP rank parity!
+template <bool F32_IN>
+__global__ void __launch_bounds__(256, 2)
+p2p_unidir_ring_bf16_exact_kernel(
+    P2pPtrs4 bufs,
+    const void* __restrict__ local_in,
+    uint4* __restrict__ out,
+    P2pEpoch* ep, int rank, int q_packs
+) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    volatile uint32_t* ew = ep->w;
+    const int stage       = static_cast<int>(ew[0]);
+    const int dirty_stage = (stage + 2) % 3;
+    const int dirty_packs = static_cast<int>(ew[2 + dirty_stage]);
+    const int dirty_mode  = static_cast<int>(ew[5 + dirty_stage]);
+    __syncthreads();
+    if (threadIdx.x == 0) atomicAdd(&ep->w[1], 1u);
+
+    const int rp  = (4 - rank) & 3; // Ring position: rank 0->0, 3->1, 2->2, 1->3
+    const int nxt = (rank + 3) & 3; // Strictly unidirectional ring: 0->3->2->1->0
+    const int q_s0  = rp;
+    const int q_r0  = (rp - 1) & 3;
+    const int q_r1  = (rp - 2) & 3;
+    const int q_own = (rp + 1) & 3;
+
+    uint4* my_base = reinterpret_cast<uint4*>(bufs.p[rank]);
+    uint4* my_s  = my_base + stage * kBf2StagePacks;
+    uint4* nxt_s = reinterpret_cast<uint4*>(bufs.p[nxt]) + stage * kBf2StagePacks;
+
+    p2p_clean_dirty_stage(my_base, dirty_stage, dirty_packs, dirty_mode, tid, stride);
+
+    const int num_tiles = (q_packs + 255) >> 8;
+    for (int t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const int p = (t << 8) + threadIdx.x;
+        if (p < q_packs) {
+            // RS Hop 0 (slot 0): send local[rp], recv from prev -> q_r0
+            uint4 lv0 = load_pack_in<F32_IN>(local_in, q_s0 * q_packs + p);
+            st_relaxed_sys16(nxt_s + 0 * kRingMaxQ + p, lv0);
+            uint4 rx0 = ld_volatile16(my_s + 0 * kRingMaxQ + p);
+            while (dirty_pack(rx0)) { __nanosleep(64); rx0 = ld_volatile16(my_s + 0 * kRingMaxQ + p); }
+
+            // RS Hop 1 (slot 1): add local[q_r0] + rx0 -> send, recv q_r1
+            uint4 s1 = add_local_and_rx<F32_IN>(local_in, q_r0 * q_packs + p, rx0);
+            st_relaxed_sys16(nxt_s + 1 * kRingMaxQ + p, s1);
+            uint4 rx1 = ld_volatile16(my_s + 1 * kRingMaxQ + p);
+            while (dirty_pack(rx1)) { __nanosleep(64); rx1 = ld_volatile16(my_s + 1 * kRingMaxQ + p); }
+
+            // RS Hop 2 (slot 2): add local[q_r1] + rx1 -> send, recv q_own
+            uint4 s2 = add_local_and_rx<F32_IN>(local_in, q_r1 * q_packs + p, rx1);
+            st_relaxed_sys16(nxt_s + 2 * kRingMaxQ + p, s2);
+            uint4 rx2 = ld_volatile16(my_s + 2 * kRingMaxQ + p);
+            while (dirty_pack(rx2)) { __nanosleep(64); rx2 = ld_volatile16(my_s + 2 * kRingMaxQ + p); }
+
+            // Final exact reduction for owning quarter q_own + AG Hop 0 (slot 3)
+            uint4 final_own = add_local_and_rx<F32_IN>(local_in, q_own * q_packs + p, rx2);
+            out[q_own * q_packs + p] = final_own;
+            st_relaxed_sys16(nxt_s + 3 * kRingMaxQ + p, final_own);
+            uint4 ag0 = ld_volatile16(my_s + 3 * kRingMaxQ + p);
+            while (dirty_pack(ag0)) { __nanosleep(64); ag0 = ld_volatile16(my_s + 3 * kRingMaxQ + p); }
+
+            // AG Hop 1 (slot 4): store q_s0 (= rp) & forward verbatim
+            out[q_s0 * q_packs + p] = ag0;
+            st_relaxed_sys16(nxt_s + 4 * kRingMaxQ + p, ag0);
+            uint4 ag1 = ld_volatile16(my_s + 4 * kRingMaxQ + p);
+            while (dirty_pack(ag1)) { __nanosleep(64); ag1 = ld_volatile16(my_s + 4 * kRingMaxQ + p); }
+
+            // AG Hop 2 (slot 5): store q_r0 & forward verbatim, recv & store q_r1
+            out[q_r0 * q_packs + p] = ag1;
+            st_relaxed_sys16(nxt_s + 5 * kRingMaxQ + p, ag1);
+            uint4 ag2 = ld_volatile16(my_s + 5 * kRingMaxQ + p);
+            while (dirty_pack(ag2)) { __nanosleep(64); ag2 = ld_volatile16(my_s + 5 * kRingMaxQ + p); }
+            out[q_r1 * q_packs + p] = ag2;
+        }
+    }
+
+    if (tid == 0) {
+        volatile uint32_t* arrived = &ep->w[1];
+        while (*arrived < static_cast<uint32_t>(gridDim.x)) { __nanosleep(32); }
+        ew[2 + stage] = static_cast<uint32_t>(q_packs);
+        ew[5 + stage] = 1u;
+        ew[1] = 0u;
+        ew[0] = static_cast<uint32_t>((stage + 1) % 3);
+    }
+}
+
+static int p2p_ring_min_m() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("MONAIZI_P2P_RING_MIN_M");
+        int v = (env && env[0]) ? atoi(env) : 13;
+        cached = (v < 1) ? 1 : v;
+    }
+    return cached;
 }
 
 
@@ -534,17 +908,28 @@ static int p2p_allreduce_v5_dispatch(
     (void)s2_bufs_1; (void)f2_ptrs; (void)f3_ptrs;
     if (num_elems <= 0) return 0;
 
-    // Regime 0 (M = 1..192 @ H=5120, <= 983,040 elems): 0-ULP Exact BF16 2-Hop Butterfly on 11.25 MiB s3_bufs_0!
-    // Covers 100% of Decode (C=1..32), DSpark (B=1..32, blk=5 -> M<=160), Verify (M<=192), and 192-tok YOCO tail
-    // with ZERO quantization, ZERO cudaMemcpyPeerAsync during CUDA Graph capture, and 0-ULP TP4 rank agreement!
+    // Regime 0 (M = 1..192 @ H=5120, <= 983,040 elems): 0-ULP Exact-BF16 on 11.25 MiB s3_bufs_0!
+    //   - M >= ring_min_m (default 13): 6-Hop Unidirectional Fast-Ring (0->3->2->1->0, 1.5N unidir, zero NBIO stall!)
+    //   - M <  ring_min_m (M = 1..12):  Burst-Pipelined 2-Hop Butterfly (zero 2nd HBM load, 512B warp bursts!)
+    // Covers 100% of CUDA-Graph Decode/DSpark/Verify up to C=32, K=5 (M=192) & M=128 YOCO tail!
     if (num_elems <= 983040 && (num_elems % 32 == 0)) {
         const int packs = num_elems >> 3;
-        const int blks = max(4, min(64, (packs + 255) / 256));
+        const int ring_min_elems = p2p_ring_min_m() * 5120;
         P2pPtrs4 p4{{s3_bufs_0[0], s3_bufs_0[1], s3_bufs_0[2], s3_bufs_0[3]}};
         P2pEpoch* ep = reinterpret_cast<P2pEpoch*>(d_seq_counter + 80);
-        p2p_v11_pipe_bf2_u4_kernel<F32_IN><<<blks, 256, 0, stream>>>(
-            p4, local_in, reinterpret_cast<uint4*>(out_bf16), ep, rank, packs
-        );
+        if (num_elems >= ring_min_elems) {
+            const int q_packs = packs >> 2;
+            const int num_tiles = (q_packs + 255) >> 8;
+            const int blks = max(1, min(64, num_tiles));
+            p2p_unidir_ring_bf16_exact_kernel<F32_IN><<<blks, 256, 0, stream>>>(
+                p4, local_in, reinterpret_cast<uint4*>(out_bf16), ep, rank, q_packs
+            );
+        } else {
+            const int blks = max(1, min(64, (packs + 255) / 256));
+            p2p_bf2_burst_u4_kernel<F32_IN><<<blks, 256, 0, stream>>>(
+                p4, local_in, reinterpret_cast<uint4*>(out_bf16), ep, rank, packs
+            );
+        }
         return (int)cudaGetLastError();
     }
 
@@ -736,7 +1121,35 @@ int mz_p2p_allreduce_mhc_post_pre_bf16(
     int M, int H, float eps, int f32_in, cudaStream_t stream
 ) {
     if (M <= 0) return 0;
-    // All M=1..192 dispatch to 0-ULP Exact BF16 2-Hop Butterfly (zero quantization, 0-ULP TP4 rank agreement),
+    // Small-M (M < ring_min_m, default M=1..12 @ H=5120): Single-Launch Burst-Pipelined 2-Hop Butterfly
+    // + Register-Resident Exact FP32 mHC Post-Combine + Next Pre-RMSNorm (eliminates 77 launches + HBM roundtrips!).
+    if (M < p2p_ring_min_m() && M <= 64 && H == 5120) {
+        P2pPtrs4 p4{{s3_bufs_0[0], s3_bufs_0[1], s3_bufs_0[2], s3_bufs_0[3]}};
+        P2pEpoch* ep = reinterpret_cast<P2pEpoch*>(d_seq_counter + 80);
+        if (f32_in) {
+            p2p_bf2_burst_mhc_fused_kernel<true><<<M, 640, 0, stream>>>(
+                p4, local_in_bf16, ep, rank,
+                reinterpret_cast<const __nv_bfloat16*>(residual_h4),
+                post_mix, comb_mix, next_pre_mix,
+                reinterpret_cast<const __nv_bfloat16*>(next_norm_w_bf16),
+                reinterpret_cast<__nv_bfloat16*>(out_h4),
+                reinterpret_cast<__nv_bfloat16*>(out_x_norm),
+                out_h4_sqrsum_opt, M, eps
+            );
+        } else {
+            p2p_bf2_burst_mhc_fused_kernel<false><<<M, 640, 0, stream>>>(
+                p4, local_in_bf16, ep, rank,
+                reinterpret_cast<const __nv_bfloat16*>(residual_h4),
+                post_mix, comb_mix, next_pre_mix,
+                reinterpret_cast<const __nv_bfloat16*>(next_norm_w_bf16),
+                reinterpret_cast<__nv_bfloat16*>(out_h4),
+                reinterpret_cast<__nv_bfloat16*>(out_x_norm),
+                out_h4_sqrsum_opt, M, eps
+            );
+        }
+        return (int)cudaGetLastError();
+    }
+    // M >= ring_min_m (M=13..192 -> 0-ULP Exact-BF16 Unidirectional Fast-Ring; M>192 -> DMA Ring)
     // followed by exact FP32 mHC post-combine + pre-RMSNorm!
     int rc = f32_in
         ? p2p_allreduce_v5_dispatch<true>(

@@ -272,14 +272,14 @@ impl OnlineCostModel {
 
     fn prior_ms(c: usize, k: usize) -> f64 {
         const C_GRID: [f64; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
-        // MoNaiZi v12.2 live-calibrated prior (ms/step) on 4x CMP 170HX
+        // MoNaiZi 1.0.0 live-calibrated 0-ULP Exact-BF16 Unidir-Ring prior (ms/step) on 4x CMP 170HX
         const T_MS: [[f64; 6]; 6] = [
-            [ 6.80,  7.60,  8.00,  8.30,  8.70,  9.00], // c=1
-            [ 7.40,  9.20,  9.80, 10.40, 11.00, 11.50], // c=2
-            [ 8.50, 11.20, 12.20, 13.20, 14.00, 14.80], // c=4
-            [10.50, 13.80, 15.60, 17.20, 18.80, 20.20], // c=8
-            [15.00, 20.50, 23.50, 26.00, 28.20, 30.00], // c=16
-            [19.50, 29.00, 34.50, 38.50, 41.50, 44.00], // c=32
+            [ 9.20, 10.20, 11.00, 11.80, 13.00, 14.30], // c=1
+            [10.20, 12.00, 13.40, 14.80, 16.20, 17.60], // c=2
+            [12.00, 15.00, 17.50, 19.50, 21.50, 23.50], // c=4
+            [15.00, 20.00, 23.50, 27.00, 30.00, 33.50], // c=8
+            [19.00, 25.00, 30.00, 35.00, 39.50, 44.00], // c=16
+            [26.00, 36.00, 45.00, 53.00, 61.00, 70.00], // c=32
         ];
         let cf = c as f64;
         let k_idx = k.min(5);
@@ -300,8 +300,8 @@ impl OnlineCostModel {
 
     fn observe(&mut self, c: usize, k: usize, step_ms: f64) {
         let prior = Self::prior_ms(c, k);
-        // Reject CUDA Graph capture spikes & cold-cache glitches, while allowing genuine K=0/K=5 shifts!
-        if step_ms < 0.35 * prior || step_ms > 2.50 * prior {
+        // Reject CUDA Graph capture spikes & cold-cache glitches, while tracking true live step times!
+        if step_ms < 0.30 * prior || step_ms > 3.50 * prior {
             return;
         }
         let entry = self.ema_ms.entry((c, k)).or_insert(prior);
