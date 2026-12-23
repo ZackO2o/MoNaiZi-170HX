@@ -96,17 +96,38 @@ struct GenParams {
     lora_mode: LoraMode,
     lora_scale_q8: u8, // 0 = off, 1..=255 = val * 0.01x (100 = 1.00x)
     lora_epoch: u8,    // Incremented on /v1/lora/load or /v1/lora/unload to isolate full_40l KV cache!
+    cache_salt_hash: u64, // Optional caller-provided cache_salt hash for exact cold-prefill isolation!
+}
+
+#[inline]
+fn hash_cache_salt(salt: Option<&str>) -> u64 {
+    let Some(s) = salt.filter(|v| !v.is_empty()) else {
+        return 0u64;
+    };
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if h == 0 { 1 } else { h }
 }
 
 impl GenParams {
     #[inline]
-    fn cache_tag(&self) -> u8 {
-        if self.lora_scale_q8 == 0 {
-            return 0u8;
-        }
-        match self.lora_mode {
-            LoraMode::Off => 0u8,
-            LoraMode::Full => (self.lora_epoch.wrapping_mul(31) ^ self.lora_scale_q8 ^ 0x5A) | 1,
+    fn cache_tag(&self) -> u64 {
+        let lora_tag: u64 = if self.lora_scale_q8 == 0 {
+            0u64
+        } else {
+            match self.lora_mode {
+                LoraMode::Off => 0u64,
+                LoraMode::Full => ((self.lora_epoch.wrapping_mul(31) ^ self.lora_scale_q8 ^ 0x5A) | 1) as u64,
+            }
+        };
+        if self.cache_salt_hash == 0 {
+            lora_tag
+        } else {
+            let tag = (self.cache_salt_hash << 8) ^ lora_tag ^ 0x9E37_79B9_7F4A_7C00;
+            if tag == 0 { 0x100 } else { tag }
         }
     }
 }
@@ -156,8 +177,18 @@ struct PendingRequest {
     tx: mpsc::UnboundedSender<TokenEvent>,
 }
 
+struct PromptLogprobsResult {
+    token_logprobs: Vec<Option<f32>>,
+    first_gen_token: i32,
+    first_gen_logprob: f32,
+}
+
 enum SchedulerMsg {
     Infer(PendingRequest),
+    PromptLogprobs {
+        prompt_tokens: Vec<i32>,
+        reply: oneshot::Sender<std::result::Result<PromptLogprobsResult, String>>,
+    },
     SwapLora {
         bundle: Option<Arc<LoraHostBundle>>,
         reply: oneshot::Sender<std::result::Result<Option<LoraSummary>, String>>,
@@ -1033,7 +1064,7 @@ impl ServerMetrics {
 /// MoNaiZi v9.0 Bounded Host DDR4 Paged Radix KV Cache (Tier 3: 12 GiB cap = ~1,000 x 6.4K prefixes!)
 struct Ddr4KvEntry {
     hash: u64,
-    cache_tag: u8,
+    cache_tag: u64,
     blob: Arc<Ddr4KvBlob>,
     last_used: u64,
 }
@@ -1055,7 +1086,7 @@ impl Ddr4KvCache {
         }
     }
 
-    fn contains(&self, tokens: &[i32], full_40l: bool, cache_tag: u8) -> bool {
+    fn contains(&self, tokens: &[i32], full_40l: bool, cache_tag: u64) -> bool {
         let h = fnv1a_tokens(tokens);
         self.entries.iter().any(|e| {
             e.hash == h
@@ -1065,7 +1096,7 @@ impl Ddr4KvCache {
         })
     }
 
-    fn insert(&mut self, blob: Arc<Ddr4KvBlob>, cache_tag: u8, tick: u64, metrics: &ServerMetrics) {
+    fn insert(&mut self, blob: Arc<Ddr4KvBlob>, cache_tag: u64, tick: u64, metrics: &ServerMetrics) {
         let sz = blob.byte_len();
         if sz == 0 || sz > self.max_bytes / 2 {
             return;
@@ -1105,7 +1136,7 @@ impl Ddr4KvCache {
         &mut self,
         prompt_tokens: &[i32],
         tail_start: usize,
-        cache_tag: u8,
+        cache_tag: u64,
         yoco_prefix_shared: bool,
         tick: u64,
     ) -> Option<Arc<Ddr4KvBlob>> {
@@ -1113,15 +1144,24 @@ impl Ddr4KvCache {
         let mut best: Option<(usize, usize)> = None;
         for (i, e) in self.entries.iter().enumerate() {
             let vlen = e.blob.tokens.len();
-            let valid = if e.blob.full_40l {
-                e.cache_tag == cache_tag && vlen >= 256 && vlen < prompt_len
+            let (valid, eff_reuse) = if e.blob.full_40l {
+                if e.cache_tag == cache_tag && vlen >= 256 && vlen < prompt_len && prompt_tokens[..vlen] == e.blob.tokens[..vlen] {
+                    (true, vlen)
+                } else if e.cache_tag == cache_tag && vlen >= prompt_len && prompt_len >= 256 && prompt_tokens[..prompt_len] == e.blob.tokens[..prompt_len] {
+                    (true, tail_start & !1)
+                } else {
+                    (false, 0)
+                }
             } else {
-                // YOCO-21L (L0..20) is invariant ONLY when mounted LoRA stays on L20..39 (or cache_tag matches)!
-                (yoco_prefix_shared || e.cache_tag == cache_tag) && vlen >= 256 && vlen <= tail_start
+                let ok = (yoco_prefix_shared || e.cache_tag == cache_tag)
+                    && vlen >= 256
+                    && vlen <= tail_start
+                    && prompt_tokens[..vlen] == e.blob.tokens[..vlen];
+                (ok, vlen)
             };
-            if valid && prompt_tokens[..vlen] == e.blob.tokens[..vlen] {
-                if best.map(|(_, bl)| vlen > bl).unwrap_or(true) {
-                    best = Some((i, vlen));
+            if valid && eff_reuse >= 256 {
+                if best.map(|(_, bl)| eff_reuse > bl).unwrap_or(true) {
+                    best = Some((i, eff_reuse));
                 }
             }
         }
@@ -1135,7 +1175,7 @@ impl Ddr4KvCache {
 struct IdleSlotKv {
     tokens: Vec<i32>,
     full_40l: bool,
-    cache_tag: u8,
+    cache_tag: u64,
 }
 
 struct PrefixCacheEntry {
@@ -1239,12 +1279,16 @@ fn spawn_scheduler_thread(
             let mut prefilling: Vec<ActiveSlot> = Vec::with_capacity(max_slots);
             let mut decoding: Vec<ActiveSlot> = Vec::with_capacity(max_slots);
             let mut prefills_since_decode: usize = 0;
+            let mut pending_prompt_lps: VecDeque<(
+                Vec<i32>,
+                oneshot::Sender<std::result::Result<PromptLogprobsResult, String>>,
+            )> = VecDeque::new();
 
             let offload_to_ddr4 = |engine: &MoNaiZiEngine,
                                    sl: i32,
                                    tokens: &[i32],
                                    full_40l: bool,
-                                   cache_tag: u8,
+                                   cache_tag: u64,
                                    ddr4_cache: &mut Ddr4KvCache,
                                    lru_tick: &mut u64,
                                    metrics: &ServerMetrics| {
@@ -1397,15 +1441,90 @@ fn spawn_scheduler_thread(
                         }
                     }
                 }
+                // Process exact teacher-forced Prompt Logprobs requests when no active batch is running!
+                if prefilling.is_empty() && decoding.is_empty() && !pending_prompt_lps.is_empty() {
+                    while let Some((ptoks, reply)) = pending_prompt_lps.pop_front() {
+                        if free_slots.is_empty() {
+                            if let Some((lru_i, _)) = prefix_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+                                let evicted = prefix_cache.remove(lru_i);
+                                offload_to_ddr4(&engine, evicted.slot_id, &evicted.tokens, false, 0, &mut ddr4_cache, &mut lru_tick, &metrics);
+                                release_slot(&mut engine, evicted.slot_id, None, &mut free_slots, &mut slot_kv);
+                            }
+                        }
+                        let Some(sl) = free_slots.pop_front() else {
+                            let _ = reply.send(Err("No free KV slot for prompt logprobs".to_string()));
+                            continue;
+                        };
+                        if let Some(info) = slot_kv[sl as usize].take() {
+                            offload_to_ddr4(&engine, sl, &info.tokens, info.full_40l, info.cache_tag, &mut ddr4_cache, &mut lru_tick, &metrics);
+                        }
+                        engine.reset_slot(sl);
+                        let n = ptoks.len();
+                        let need_b = engine.needed_kv_blocks_for_slot(sl, n);
+                        ensure_kv_blocks(&mut engine, need_b, Some(sl), &mut free_slots, &mut slot_kv, &mut prefix_cache, &mut ddr4_cache, &mut lru_tick, &metrics);
+                        let vocab_size = engine.cfg.text_config.vocab_size;
+                        let mut out_lps: Vec<Option<f32>> = vec![None; n];
+                        let mut first_gen_tok: i32 = eos;
+                        let mut first_gen_lp: f32 = 0.0;
+                        let mut start = 0usize;
+                        let chunk_sz = swa.min(128).max(2) & !1;
+                        while start < n {
+                            let end = (start + chunk_sz).min(n);
+                            let m = end - start;
+                            let slot_ids = vec![sl; m];
+                            let positions: Vec<i32> = (start..end).map(|p| p as i32).collect();
+                            let mut ctx4 = Vec::with_capacity(m);
+                            for p in start..end {
+                                ctx4.push(ctx4_at(&ptoks, p, pad));
+                            }
+                            let logits = engine.forward_prompt_chunk_logits_eager(
+                                &slot_ids, &ptoks[start..end], &positions, &ctx4, exact_fp8_act,
+                            );
+                            for j in 0..m {
+                                let row = &logits[j * vocab_size..(j + 1) * vocab_size];
+                                let mut max_v = f64::NEG_INFINITY;
+                                let mut argmax_i = 0usize;
+                                for (vi, &v) in row.iter().enumerate() {
+                                    let vf = v as f64;
+                                    if vf > max_v {
+                                        max_v = vf;
+                                        argmax_i = vi;
+                                    }
+                                }
+                                let mut sum_exp = 0.0f64;
+                                for &v in row {
+                                    sum_exp += ((v as f64) - max_v).exp();
+                                }
+                                let lse = max_v + sum_exp.ln();
+                                let next_pos = start + j + 1;
+                                if next_pos < n {
+                                    let tgt = ptoks[next_pos] as usize;
+                                    if tgt < vocab_size {
+                                        out_lps[next_pos] = Some(((row[tgt] as f64) - lse) as f32);
+                                    }
+                                } else {
+                                    first_gen_tok = argmax_i as i32;
+                                    first_gen_lp = ((row[argmax_i] as f64) - lse) as f32;
+                                }
+                            }
+                            start = end;
+                        }
+                        release_slot(&mut engine, sl, None, &mut free_slots, &mut slot_kv);
+                        let _ = reply.send(Ok(PromptLogprobsResult {
+                            token_logprobs: out_lps,
+                            first_gen_token: first_gen_tok,
+                            first_gen_logprob: first_gen_lp,
+                        }));
+                    }
+                }
                 metrics
                     .active_count
                     .store((prefilling.len() + decoding.len()) as u64, Ordering::Relaxed);
                 metrics.queued_count.store(waiting.len() as u64, Ordering::Relaxed);
 
                 // 1. Drain newly arrived requests
-                if prefilling.is_empty() && decoding.is_empty() && waiting.is_empty() {
-                    // MoNaiZi v25.2: Proactively offload & reclaim GPU-hot idle blocks ONLY when no request is queued!
-                    // Uses coalesced pinned DMA (~2.3 ms) so next 31K-64K cold request hits 0.00 ms eviction on live TTFT!
+                if prefilling.is_empty() && decoding.is_empty() && waiting.is_empty() && pending_prompt_lps.is_empty() {
+                    // Proactively offload & reclaim GPU-hot idle blocks ONLY when no request is queued!
                     while engine.free_gpu_hot_blocks() < 400 && req_rx.is_empty() {
                         if let Some(sl) = free_slots
                             .iter()
@@ -1422,6 +1541,10 @@ fn spawn_scheduler_thread(
                     }
                     match req_rx.blocking_recv() {
                         Some(SchedulerMsg::Infer(req)) => waiting.push_back(req),
+                        Some(SchedulerMsg::PromptLogprobs { prompt_tokens, reply }) => {
+                            pending_prompt_lps.push_back((prompt_tokens, reply));
+                            continue;
+                        }
                         Some(SchedulerMsg::SwapLora { bundle, reply }) => {
                             pending_lora_swaps.push_back((bundle, reply));
                             continue;
@@ -1432,6 +1555,9 @@ fn spawn_scheduler_thread(
                 while let Ok(msg) = req_rx.try_recv() {
                     match msg {
                         SchedulerMsg::Infer(req) => waiting.push_back(req),
+                        SchedulerMsg::PromptLogprobs { prompt_tokens, reply } => {
+                            pending_prompt_lps.push_back((prompt_tokens, reply));
+                        }
                         SchedulerMsg::SwapLora { bundle, reply } => pending_lora_swaps.push_back((bundle, reply)),
                     }
                 }
@@ -1545,14 +1671,22 @@ fn spawn_scheduler_thread(
                         for (fi, &sl) in free_slots.iter().enumerate() {
                             if let Some(ref info) = slot_kv[sl as usize] {
                                 let vlen = info.tokens.len();
-                                if info.full_40l
-                                    && info.cache_tag == req_cache_tag
-                                    && vlen >= 64
-                                    && vlen < prompt_len
-                                    && req.prompt_tokens[..vlen] == info.tokens[..vlen]
-                                {
-                                    if best_idle_idx.map(|(_, bl)| vlen > bl).unwrap_or(true) {
-                                        best_idle_idx = Some((fi, vlen));
+                                if info.full_40l && info.cache_tag == req_cache_tag {
+                                    let reuse_len = if vlen >= 64
+                                        && vlen < prompt_len
+                                        && req.prompt_tokens[..vlen] == info.tokens[..vlen]
+                                    {
+                                        vlen
+                                    } else if vlen >= prompt_len
+                                        && prompt_len >= 256
+                                        && req.prompt_tokens[..prompt_len] == info.tokens[..prompt_len]
+                                    {
+                                        tail_start & !1
+                                    } else {
+                                        0
+                                    };
+                                    if reuse_len >= 64 && best_idle_idx.map(|(_, bl)| reuse_len > bl).unwrap_or(true) {
+                                        best_idle_idx = Some((fi, reuse_len));
                                     }
                                 }
                             }
@@ -1560,8 +1694,9 @@ fn spawn_scheduler_thread(
                     }
 
                     // Tier 2: Persistent Shared-System-Prompt Prefix Cache (~10 us D2D CloneSlotKv!)
-                    let yoco_prefix_shared = req_cache_tag == 0
-                        || engine.lora_info.as_ref().map(|l| l.min_layer >= 20).unwrap_or(true);
+                    let yoco_prefix_shared = req.params.cache_salt_hash == 0
+                        && (req_cache_tag == 0
+                            || engine.lora_info.as_ref().map(|l| l.min_layer >= 20).unwrap_or(true));
                     let mut best_pc_idx: Option<(usize, usize)> = None;
                     if !has_images && yoco_prefix_shared {
                         for (pi, entry) in prefix_cache.iter().enumerate() {
@@ -1628,11 +1763,12 @@ fn spawn_scheduler_thread(
                                 let need_b = engine.needed_kv_blocks_for_slot(sl, blen);
                                 ensure_kv_blocks(&mut engine, need_b, None, &mut free_slots, &mut slot_kv, &mut prefix_cache, &mut ddr4_cache, &mut lru_tick, &metrics);
                                 if engine.restore_slot_kv_from_ddr4(sl, &blob) {
+                                    let ppos = if blen < prompt_len { blen } else { tail_start & !1 };
                                     metrics.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
-                                    metrics.prefix_tokens_saved.fetch_add(blen as u64, Ordering::Relaxed);
+                                    metrics.prefix_tokens_saved.fetch_add(ppos as u64, Ordering::Relaxed);
                                     metrics.ddr4_kv_hits.fetch_add(1, Ordering::Relaxed);
-                                    metrics.ddr4_kv_tokens_saved.fetch_add(blen as u64, Ordering::Relaxed);
-                                    (sl, blen, req.prompt_tokens[..blen].to_vec(), None)
+                                    metrics.ddr4_kv_tokens_saved.fetch_add(ppos as u64, Ordering::Relaxed);
+                                    (sl, ppos, req.prompt_tokens[..ppos].to_vec(), None)
                                 } else {
                                     engine.reset_slot(sl);
                                     (sl, 0, Vec::with_capacity(prompt_len), None)
@@ -3389,6 +3525,8 @@ struct ChatCompletionReq {
     lora: Option<Value>,
     #[serde(default)]
     lora_scale: Option<f32>,
+    #[serde(default)]
+    cache_salt: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3412,6 +3550,28 @@ struct RawCompletionReq {
     ignore_eos: Option<bool>,
     #[serde(default)]
     return_token_ids: Option<bool>,
+    #[serde(default)]
+    add_special_tokens: Option<bool>,
+    #[serde(default)]
+    cache_salt: Option<String>,
+    #[serde(default)]
+    echo: Option<bool>,
+    #[serde(default)]
+    logprobs: Option<Value>,
+    #[serde(default)]
+    prompt_logprobs: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenizeReq {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    add_special_tokens: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4397,6 +4557,7 @@ async fn chat_completions_handler(
         lora_mode,
         lora_scale_q8,
         lora_epoch,
+        cache_salt_hash: hash_cache_salt(req.cache_salt.as_deref()),
     };
 
     let grammar_matcher = if let Some(ref rf) = req.response_format {
@@ -4777,6 +4938,60 @@ async fn chat_completions_handler(
     Json(resp_obj).into_response()
 }
 
+async fn tokenize_handler(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<TokenizeReq>,
+) -> Response {
+    if let Some(ref m) = req.model {
+        if let Err(msg) = resolve_model_name(Some(m.as_str()), &st.cfg.model_name) {
+            return openai_error(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "model_not_found",
+                msg,
+            );
+        }
+    }
+    let text = req.prompt.or(req.text).unwrap_or_default();
+    let add_sp = req.add_special_tokens.unwrap_or(true);
+    let enc_ids = match tokio::task::spawn_blocking({
+        let tok = Arc::clone(&st.tokenizer);
+        move || encode_text_parallel(&tok, &text)
+    })
+    .await
+    {
+        Ok(Ok(ids)) => ids,
+        Ok(Err(e)) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "tokenization_error",
+                e.to_string(),
+            );
+        }
+        Err(e) => {
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "tokenization_join_error",
+                e.to_string(),
+            );
+        }
+    };
+    let mut tokens = Vec::with_capacity(enc_ids.len() + usize::from(add_sp));
+    if add_sp {
+        tokens.push(st.bos_id);
+    }
+    tokens.extend_from_slice(&enc_ids);
+    let count = tokens.len();
+    Json(json!({
+        "tokens": tokens,
+        "count": count,
+        "max_model_len": st.max_model_len
+    }))
+    .into_response()
+}
+
 async fn completions_handler(
     State(st): State<Arc<AppState>>,
     Json(req): Json<RawCompletionReq>,
@@ -4793,41 +5008,87 @@ async fn completions_handler(
         );
     }
 
-    let prompt_str = match &req.prompt {
-        Value::String(s) => s.clone(),
-        Value::Array(arr) => arr.first().and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        _ => String::new(),
-    };
-    let enc_ids = match tokio::task::spawn_blocking({
-        let tok = Arc::clone(&st.tokenizer);
-        let p = prompt_str.clone();
-        move || encode_text_parallel(&tok, &p)
-    })
-    .await
-    {
-        Ok(Ok(ids)) => ids,
-        Ok(Err(e)) => {
+    let model = match resolve_model_name(req.model.as_deref(), &st.cfg.model_name) {
+        Ok(m) => m,
+        Err(msg) => {
             st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
             return openai_error(
-                StatusCode::BAD_REQUEST,
+                StatusCode::NOT_FOUND,
                 "invalid_request_error",
-                "tokenization_error",
-                e.to_string(),
-            );
-        }
-        Err(e) => {
-            st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
-            return openai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "tokenization_join_error",
-                e.to_string(),
+                "model_not_found",
+                msg,
             );
         }
     };
-    let mut prompt_tokens = Vec::with_capacity(enc_ids.len() + 1);
-    prompt_tokens.push(st.bos_id);
-    prompt_tokens.extend_from_slice(&enc_ids);
+
+    let (prompt_tokens, prompt_str_opt) = match &req.prompt {
+        Value::Array(arr) if !arr.is_empty() && arr.iter().all(|v| v.as_i64().is_some()) => {
+            let add_sp = req.add_special_tokens.unwrap_or(false);
+            let mut toks = Vec::with_capacity(arr.len() + usize::from(add_sp));
+            if add_sp {
+                toks.push(st.bos_id);
+            }
+            for v in arr {
+                toks.push(v.as_i64().unwrap() as i32);
+            }
+            (toks, None)
+        }
+        Value::String(s) => {
+            let add_sp = req.add_special_tokens.unwrap_or(false);
+            let p = s.clone();
+            let enc_ids = match tokio::task::spawn_blocking({
+                let tok = Arc::clone(&st.tokenizer);
+                let p_c = p.clone();
+                move || encode_text_parallel(&tok, &p_c)
+            })
+            .await
+            {
+                Ok(Ok(ids)) => ids,
+                Ok(Err(e)) => {
+                    st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+                    return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "tokenization_error", e.to_string());
+                }
+                Err(e) => {
+                    st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+                    return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "tokenization_join_error", e.to_string());
+                }
+            };
+            let mut toks = Vec::with_capacity(enc_ids.len() + usize::from(add_sp));
+            if add_sp {
+                toks.push(st.bos_id);
+            }
+            toks.extend_from_slice(&enc_ids);
+            (toks, Some(p))
+        }
+        Value::Array(arr) => {
+            let p = arr.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let add_sp = req.add_special_tokens.unwrap_or(true);
+            let enc_ids = match tokio::task::spawn_blocking({
+                let tok = Arc::clone(&st.tokenizer);
+                let p_c = p.clone();
+                move || encode_text_parallel(&tok, &p_c)
+            })
+            .await
+            {
+                Ok(Ok(ids)) => ids,
+                Ok(Err(e)) => {
+                    st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+                    return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "tokenization_error", e.to_string());
+                }
+                Err(e) => {
+                    st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+                    return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "tokenization_join_error", e.to_string());
+                }
+            };
+            let mut toks = Vec::with_capacity(enc_ids.len() + usize::from(add_sp));
+            if add_sp {
+                toks.push(st.bos_id);
+            }
+            toks.extend_from_slice(&enc_ids);
+            (toks, Some(p))
+        }
+        _ => (vec![st.bos_id], Some(String::new())),
+    };
 
     if prompt_tokens.len() + 2 >= st.max_model_len {
         st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
@@ -4841,6 +5102,55 @@ async fn completions_handler(
                 st.max_model_len
             ),
         );
+    }
+
+    let want_echo_lps = (req.echo.unwrap_or(false) && req.logprobs.is_some()) || req.prompt_logprobs.is_some();
+    if want_echo_lps && !req.stream.unwrap_or(false) {
+        let p_len = prompt_tokens.len();
+        let req_id = format!("cmpl-mz-{}", st.req_counter.fetch_add(1, Ordering::Relaxed));
+        let created = now_unix();
+        let (tx, rx) = oneshot::channel();
+        if st.req_tx.send(SchedulerMsg::PromptLogprobs { prompt_tokens, reply: tx }).is_err() {
+            st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+            return openai_error(StatusCode::SERVICE_UNAVAILABLE, "server_error", "engine_unavailable", "Engine unavailable".to_string());
+        }
+        match rx.await {
+            Ok(Ok(res)) => {
+                let gen_txt = st.tokenizer.decode(&[res.first_gen_token as u32], false).unwrap_or_default();
+                let out_text = if req.echo.unwrap_or(false) {
+                    format!("{}{}", prompt_str_opt.unwrap_or_default(), gen_txt)
+                } else {
+                    gen_txt
+                };
+                let mut all_lps = res.token_logprobs;
+                all_lps.push(Some(res.first_gen_logprob));
+                return Json(json!({
+                    "id": req_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model,
+                    "choices": [{
+                        "text": out_text,
+                        "index": 0,
+                        "logprobs": { "token_logprobs": all_lps },
+                        "finish_reason": "length"
+                    }],
+                    "usage": {
+                        "prompt_tokens": p_len,
+                        "completion_tokens": 1,
+                        "total_tokens": p_len + 1,
+                        "prompt_tokens_details": { "cached_tokens": 0 }
+                    }
+                }))
+                .into_response();
+            }
+            Ok(Err(e)) => {
+                return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "prompt_logprobs_error", e);
+            }
+            Err(_) => {
+                return openai_error(StatusCode::SERVICE_UNAVAILABLE, "server_error", "engine_unavailable", "Scheduler closed".to_string());
+            }
+        }
     }
 
     let avail_gen = st.max_model_len.saturating_sub(prompt_tokens.len() + 1).max(1);
@@ -4860,19 +5170,7 @@ async fn completions_handler(
         lora_mode: LoraMode::Off,
         lora_scale_q8: 0,
         lora_epoch: 0,
-    };
-
-    let model = match resolve_model_name(req.model.as_deref(), &st.cfg.model_name) {
-        Ok(m) => m,
-        Err(msg) => {
-            st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
-            return openai_error(
-                StatusCode::NOT_FOUND,
-                "invalid_request_error",
-                "model_not_found",
-                msg,
-            );
-        }
+        cache_salt_hash: hash_cache_salt(req.cache_salt.as_deref()),
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -5133,6 +5431,7 @@ async fn anthropic_messages_handler(
         lora_mode,
         lora_scale_q8,
         lora_epoch,
+        cache_salt_hash: 0,
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -5598,6 +5897,7 @@ async fn state_snapshot_handler(
         lora_mode: LoraMode::Off,
         lora_scale_q8: 0,
         lora_epoch: 0,
+        cache_salt_hash: 0,
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     if st.req_tx.send(SchedulerMsg::Infer(PendingRequest {
@@ -5832,6 +6132,8 @@ pub async fn run_http_server(engine: MoNaiZiEngine, cfg: ServerConfig) -> Result
         .route("/chat/completions", post(chat_completions_handler))
         .route("/v1/completions", post(completions_handler))
         .route("/completions", post(completions_handler))
+        .route("/tokenize", post(tokenize_handler))
+        .route("/v1/tokenize", post(tokenize_handler))
         .route("/v1/messages", post(anthropic_messages_handler))
         .route("/messages", post(anthropic_messages_handler))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens_handler))

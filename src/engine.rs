@@ -6735,6 +6735,36 @@ impl MoNaiZiEngine {
         self.forward_verify_logits_with_snap(slot_ids, token_ids, positions, ctx4_batch, Vec::new(), exact_fp8_act)
     }
 
+    /// Eager (non-CUDA-Graph) full-40L forward pass returning exact FP32 logits [m, vocab_size]
+    /// for up to MAX_HEAD_ROWS sequential prompt tokens (used by exact teacher-forced Prompt NLL).
+    pub fn forward_prompt_chunk_logits_eager(
+        &mut self,
+        slot_ids: &[i32],
+        token_ids: &[i32],
+        positions: &[i32],
+        ctx4_batch: &[[i32; 4]],
+        exact_fp8_act: bool,
+    ) -> Vec<f32> {
+        let m = token_ids.len();
+        let (mut inp, _) = self.prepare_step_input(
+            slot_ids, token_ids, positions, ctx4_batch, &[], exact_fp8_act, false, 0,
+            HeadMode::AllRowsLogits, Vec::new(), Vec::new(),
+        );
+        Arc::get_mut(&mut inp).unwrap().use_cuda_graph = false;
+        self.dispatch(WorkerCommand::Step(inp));
+        let vocab_size = self.cfg.text_config.vocab_size;
+        let mut full_logits = vec![0.0f32; m * vocab_size];
+        for r in 0..WORLD_SIZE {
+            let (v_start, v_local) = self.cfg.tp4_vocab_range(r);
+            let guard = self.logits_shards[r].lock().unwrap();
+            for row in 0..m {
+                full_logits[row * vocab_size + v_start..row * vocab_size + v_start + v_local]
+                    .copy_from_slice(&guard[row * v_local..(row + 1) * v_local]);
+            }
+        }
+        full_logits
+    }
+
     /// Fused [Pre-Verify SWA Snapshot + 40L CUDA Graph + Full Logits] for Exact T>0 DSpark Rejection Sampling!
     pub fn forward_verify_logits_with_snap(
         &mut self,
