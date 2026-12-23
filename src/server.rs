@@ -1800,11 +1800,8 @@ fn spawn_scheduler_thread(
                             } else {
                                 // Delta continuation: prepend snapshot tokens + new turn suffix (strip duplicate BOS, clamp to max_model_len!)
                                 let bos = engine.cfg.bos_token_id;
-                                let suffix = if req.prompt_tokens.first() == Some(&bos) {
-                                    &req.prompt_tokens[1..]
-                                } else {
-                                    &req.prompt_tokens[..]
-                                };
+                                let stripped_bos = if req.prompt_tokens.first() == Some(&bos) { 1usize } else { 0usize };
+                                let suffix = &req.prompt_tokens[stripped_bos..];
                                 let max_suf = max_model_len.saturating_sub(blen + 2);
                                 let clamped_suf = &suffix[..suffix.len().min(max_suf)];
                                 let mut merged = Vec::with_capacity(blen + clamped_suf.len());
@@ -1812,6 +1809,11 @@ fn spawn_scheduler_thread(
                                 merged.extend_from_slice(clamped_suf);
                                 req.prompt_tokens = merged;
                                 prompt_len = req.prompt_tokens.len();
+                                // Keep multimodal image token offsets aligned with prepended snapshot tokens!
+                                for pimg in &mut req.pending_images {
+                                    pimg.start_pos = blen + pimg.start_pos.saturating_sub(stripped_bos);
+                                }
+                                req.pending_images.retain(|pimg| pimg.start_pos + pimg.n_llm_tokens <= prompt_len);
                                 blen
                             };
                             metrics.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -2103,43 +2105,62 @@ fn spawn_scheduler_thread(
                             s_mut.kv_tokens.extend_from_slice(&s_mut.all_tokens[start..end]);
                             s_mut.prefill_pos = end;
                             s_mut.apos = (end - 1) as i32;
-                            // First-Token-First SSE Flush: sample & stream first token BEFORE DSpark seed / snapshot / SpecMem!
+                            // When `save_state` is requested (e.g. /v1/state/snapshot with max_tokens=1), seed DSpark
+                            // and emit TokenEvent::StateSaved BEFORE emit_token (which may immediately send Done)!
+                            // For normal requests (!save_state), keep First-Token-First SSE flush before DSpark seeding.
                             let first_tok = s_mut.sample_from_logits(&lg);
-                            let res = s_mut.emit_token(first_tok, eos, max_model_len, &tokenizer, &fast_detok);
-                            if res.force_think_end {
-                                metrics.thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
-                            }
-                            if res.loop_broken {
-                                metrics.loop_breaks.fetch_add(1, Ordering::Relaxed);
-                            }
-                            // Seed DSpark BEFORE save_state / defer_ddr4_offload so saved 40L snapshots include live dspark_win_kv!
-                            if use_dspark && (!res.done || s_mut.save_state) {
-                                let tail_start = end - swa;
-                                let seed_pos: Vec<i32> = (tail_start..end).map(|p| p as i32).collect();
-                                engine.seed_dspark_batch(vec![(s_mut.slot_id, 0, seed_pos)]);
-                                s_mut.dspark_seeded = true;
-                            }
-                            if s_mut.save_state && !s_mut.has_images {
-                                if let Some(blob) = engine.offload_slot_kv_snapshot(s_mut.slot_id, &s_mut.kv_tokens, true) {
-                                    let ctag = s_mut.params.cache_tag();
-                                    if blob.tokens.len() >= 256 && !ddr4_cache.contains(&blob.tokens, blob.full_40l, ctag) {
-                                        lru_tick += 1;
-                                        ddr4_cache.insert(Arc::clone(&blob), ctag, lru_tick, &metrics);
+                            let res = if s_mut.save_state {
+                                if use_dspark {
+                                    let tail_start = end.saturating_sub(swa);
+                                    let seed_pos: Vec<i32> = (tail_start..end).map(|p| p as i32).collect();
+                                    engine.seed_dspark_batch(vec![(s_mut.slot_id, 0, seed_pos)]);
+                                    s_mut.dspark_seeded = true;
+                                }
+                                if !s_mut.has_images {
+                                    if let Some(blob) = engine.offload_slot_kv_snapshot(s_mut.slot_id, &s_mut.kv_tokens, true) {
+                                        let ctag = s_mut.params.cache_tag();
+                                        if blob.tokens.len() >= 256 && !ddr4_cache.contains(&blob.tokens, blob.full_40l, ctag) {
+                                            lru_tick += 1;
+                                            ddr4_cache.insert(Arc::clone(&blob), ctag, lru_tick, &metrics);
+                                        }
+                                        let meta = state_store.insert_memory(
+                                            blob,
+                                            model_name.clone(),
+                                            s_mut.state_parent_id.clone(),
+                                            None,
+                                        );
+                                        let _ = s_mut.tx.send(TokenEvent::StateSaved {
+                                            state_id: meta.state_id,
+                                            num_tokens: meta.num_tokens,
+                                            bytes: meta.bytes,
+                                        });
                                     }
-                                    let meta = state_store.insert_memory(
-                                        blob,
-                                        model_name.clone(),
-                                        s_mut.state_parent_id.clone(),
-                                        None,
-                                    );
-                                    let _ = s_mut.tx.send(TokenEvent::StateSaved {
-                                        state_id: meta.state_id,
-                                        num_tokens: meta.num_tokens,
-                                        bytes: meta.bytes,
-                                    });
                                 }
                                 s_mut.save_state = false;
-                            }
+                                let res = s_mut.emit_token(first_tok, eos, max_model_len, &tokenizer, &fast_detok);
+                                if res.force_think_end {
+                                    metrics.thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if res.loop_broken {
+                                    metrics.loop_breaks.fetch_add(1, Ordering::Relaxed);
+                                }
+                                res
+                            } else {
+                                let res = s_mut.emit_token(first_tok, eos, max_model_len, &tokenizer, &fast_detok);
+                                if res.force_think_end {
+                                    metrics.thinking_forced_closes.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if res.loop_broken {
+                                    metrics.loop_breaks.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if use_dspark && !res.done {
+                                    let tail_start = end.saturating_sub(swa);
+                                    let seed_pos: Vec<i32> = (tail_start..end).map(|p| p as i32).collect();
+                                    engine.seed_dspark_batch(vec![(s_mut.slot_id, 0, seed_pos)]);
+                                    s_mut.dspark_seeded = true;
+                                }
+                                res
+                            };
                             if !s_mut.has_images {
                                 spec_mem.record_slice(&s_mut.all_tokens);
                             }
@@ -4598,7 +4619,7 @@ fn build_model_card(st: &AppState, model_id: &str, is_uncensored: bool) -> Value
             "lora_hotswap": true
         },
         "supported_thinking_params": {
-            "reasoning_effort": ["off", "none", "nothink", "fast", "low", "medium", "high", "max"],
+            "reasoning_effort": ["off", "none", "nothink", "fast", "low", "medium", "high", "xhigh", "max"],
             "enable_thinking": "boolean",
             "thinking_budget": "integer (0 disables thinking; >0 caps thinking tokens)",
             "thinking": "boolean | string | {type: 'enabled'|'disabled'|'adaptive', budget_tokens?: int, effort?: string}",
@@ -6834,5 +6855,14 @@ mod tests {
         let newest: Vec<i32> = (24_000..24_400).collect();
         let hit4 = cache.find_best(&newest, 350, 350, 1, false, 30).unwrap();
         assert_eq!(hit4.tokens.len(), 300);
+    }
+
+    #[test]
+    fn test_reasoning_effort_xhigh_and_empty_guard() {
+        let mk = |v: Value| serde_json::from_value::<ChatCompletionReq>(v).unwrap();
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": ""})), 4096), (false, 0));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "xhigh"})), 8192), (true, 6144));
+        assert_eq!(resolve_effort_score(Some("xhigh"), None, None), 75);
+        assert_eq!(resolve_effort_score(Some("max"), None, None), 100);
     }
 }
