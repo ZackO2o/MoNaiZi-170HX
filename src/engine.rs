@@ -556,6 +556,15 @@ struct SeedDsparkInput {
     start_row: usize,
 }
 
+#[derive(Clone, Copy)]
+pub struct DsparkDraftItem {
+    pub slot_id: i32,
+    pub last_tok: i32,
+    pub anchor_pos: i32,
+    pub seed: u64,
+    pub temp: f32,
+}
+
 #[derive(Clone)]
 struct DraftDsparkInput {
     slot_ids: Vec<i32>,        // [B]
@@ -563,6 +572,9 @@ struct DraftDsparkInput {
     win_count: Vec<i32>,       // [B]
     draft_positions: Vec<i32>, // [B * blk]
     prev_toks: Vec<i32>,       // [B]
+    seeds: Vec<u64>,           // [B]
+    base_pos: Vec<i32>,        // [B] (anchor_pos + 1, coupled bit-for-bit with specmem.rs!)
+    temps: Vec<f32>,           // [B] (<= 0.0 -> exact greedy; > 0.0 -> coupled Gumbel-Max!)
     embed_bf16: Vec<u16>,      // [B * blk * 5120]
     blk: i32,
     k: i32,
@@ -759,6 +771,9 @@ struct GpuScratch {
     d_dspark_win_start: *mut i32, // [MAX_HEAD_ROWS]
     d_dspark_win_count: *mut i32, // [MAX_HEAD_ROWS]
     d_dspark_prev_toks: *mut i32, // [MAX_HEAD_ROWS]
+    d_dspark_seeds: *mut u64,     // [MAX_HEAD_ROWS] (CUDA Graph safe coupled Gumbel-Max seeds)
+    d_dspark_base_pos: *mut i32,  // [MAX_HEAD_ROWS]
+    d_dspark_temps: *mut f32,     // [MAX_HEAD_ROWS]
     d_dspark_draft_out: *mut i32, // [MAX_HEAD_ROWS * 8]
     d_noise_embed: *mut u16,      // [H] GPU-resident DSpark noise_tok embedding (5x less H2D!)
     d_rb_meta: *mut i32,          // [256] GPU staging for single-launch batched rollback/snapshot
@@ -844,8 +859,20 @@ impl GpuScratch {
         // MoNaiZi v16.0 3-Slot Ring d_h4 Pool (3 * half_max instead of 2 * max_m -> saves 205 MiB/GPU @ 10496!):
         //   - d_h4_a = S0 [0..half_max), S1 [half_max..2*half_max) -> contiguous [0..max_m) for L20 fast-exit!
         //   - d_h4_b = S2 [2*half_max..3*half_max) -> disjoint 3rd ring slot for TBO & non-TBO (m <= 5248)!
-        let h4_pool_m = if max_m > 6400 { 3 * mb_buf_m } else { 2 * max_m };
-        let h4_b_off_m = if max_m > 6400 { 2 * mb_buf_m } else { max_m };
+        let h4_pool_m = if tbo_sp4_enabled() {
+            2 * max_m.min(2560)
+        } else if max_m > 6400 {
+            3 * mb_buf_m
+        } else {
+            2 * max_m
+        };
+        let h4_b_off_m = if tbo_sp4_enabled() {
+            max_m.min(2560)
+        } else if max_m > 6400 {
+            2 * mb_buf_m
+        } else {
+            max_m
+        };
         let d_h4_pool = arena.alloc::<u16>(h4_pool_m * tc.hc_mult * h);
         let d_h4_a_ptr = d_h4_pool;
         let d_h4_b_ptr = unsafe { d_h4_pool.add(h4_b_off_m * tc.hc_mult * h) };
@@ -956,6 +983,9 @@ impl GpuScratch {
             d_dspark_win_start: arena.alloc::<i32>(MAX_HEAD_ROWS),
             d_dspark_win_count: arena.alloc::<i32>(MAX_HEAD_ROWS),
             d_dspark_prev_toks: arena.alloc::<i32>(MAX_HEAD_ROWS),
+            d_dspark_seeds: arena.alloc_zeroed::<u64>(MAX_HEAD_ROWS),
+            d_dspark_base_pos: arena.alloc_zeroed::<i32>(MAX_HEAD_ROWS),
+            d_dspark_temps: arena.alloc_zeroed::<f32>(MAX_HEAD_ROWS),
             d_dspark_draft_out: arena.alloc::<i32>(MAX_HEAD_ROWS * 8),
             d_noise_embed: arena.alloc::<u16>(h),
             d_rb_meta: arena.alloc::<i32>((max_slots * 4).max(256)),
@@ -1024,10 +1054,21 @@ enum TboExit {
     FusedTail { h4_cur: *mut u16, tail_mu: usize },
 }
 
+#[inline]
+pub fn tbo_sp4_enabled() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var("MONAIZI_TBO_SP4")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
 /// MoNaiZi v9.0 Zero-Extra-VRAM TBO (Two-Batch Overlap) for YOCO Encoder Layers L0..L19 + Overlapped L20!
 /// Splits M (1024..=10496) into MB0 + MB1 and overlaps 100% of PCIe Gen4 P2P AllReduce
 /// DMA on high-priority `tbo.p2p_stream` behind SM Tensor Core compute on `stream` using 100%-disjoint
 /// sub-slices of existing Union A & Union B -> 0.0 MiB extra VRAM on GPU1!
+#[allow(unused_assignments)]
 unsafe fn emit_yoco_tbo_layers(
     w: &GpuModelWeights,
     s: &GpuScratch,
@@ -1090,8 +1131,16 @@ unsafe fn emit_yoco_tbo_layers(
     let tbo_wo_mid = s.engram_idx_union.add(4 * half_bf16) as *mut u16;
     let tbo_qr = s.engram_idx_union.add(4 * half_bf16 + half_wo_mid) as *mut u16;
     let idx_off = 4 * half_bf16 + half_wo_mid + half_qr;
+    // Reserve top (half_max + 4) * index_topk * 4 bytes (10.26 MiB) of engram_idx_union for MB1's d_topk_kv!
+    // Keeps MB0 (s.d_topk_kv) and MB1 (tbo_topk_kv[1]) 100% isolated across L2..L19 (L3..7, L9..13, L15..19
+    // non-indexer layers no longer read MB1's future top-512 indices!) with 0.00 MiB extra VRAM!
+    let mb1_topk_bytes = (((half_max + 4) * tc.index_topk * 4) + 255) & !255usize;
     let tbo_idx_scores = s.engram_idx_union.add(idx_off) as *mut f32;
-    let tbo_idx_floats = (s.engram_idx_bytes - idx_off) / 4;
+    let tbo_idx_floats = (s.engram_idx_bytes - idx_off - mb1_topk_bytes) / 4;
+    let tbo_topk_kv: [*mut i32; 2] = [
+        s.d_topk_kv,
+        s.engram_idx_union.add(s.engram_idx_bytes - mb1_topk_bytes) as *mut i32,
+    ];
 
     // Exact 0-extra-VRAM disjoint Union B sub-slices (200.0 MiB @ max_m=6400):
     //   [0..62.5M): MB1 moe_accum | [62.5..125M): MB0 moe_accum | [125..147.3M): moe_mid
@@ -1106,10 +1155,82 @@ unsafe fn emit_yoco_tbo_layers(
     let tbo_q = s.attn_moe_union.add(half_moe_accum) as *mut u16;
     let tbo_attn_out = s.attn_moe_union.add(half_moe_accum + half_q_bytes) as *mut u16;
 
-    // 3-Slot Ring d_h4 Pool: S0 [0..half_max), S1 [half_max..2*half_max), S2 = d_h4_b [2*half_max..3*half_max)!
-    let h4_s0 = s.d_h4_a;
-    let h4_s1 = s.d_h4_a.add(half_max * hc_h);
-    let h4_s2 = s.d_h4_b;
+    let sp4 = tbo_sp4_enabled() && m0 >= 256 && m1 >= 256;
+    let my_q = ((5 - rank) & 3) as usize;
+    let q_rows: [usize; 2] = [(m0 + 3) / 4, (m1 + 3) / 4];
+    let q_start: [usize; 2] = [
+        (my_q * q_rows[0]).min(m0),
+        (my_q * q_rows[1]).min(m1),
+    ];
+    let q_valid: [usize; 2] = [
+        ((my_q + 1) * q_rows[0]).min(m0) - q_start[0],
+        ((my_q + 1) * q_rows[1]).min(m1) - q_start[1],
+    ];
+    let q_max = (half_max + 3) / 4;
+
+    // 3-Slot Ring d_h4 Pool:
+    //   - SP4 (default): 3 quadrant slots [0..q_max), [q_max..2*q_max), [2*q_max..3*q_max) inside 209.7 MiB d_h4_pool!
+    //   - Legacy (!SP4): S0 [0..half_max), S1 [half_max..2*half_max), S2 = d_h4_b [2*half_max..3*half_max)!
+    let (h4_s0, h4_s1, h4_s2) = if sp4 {
+        (s.d_h4_a, s.d_h4_a.add(q_max * hc_h), s.d_h4_a.add(2 * q_max * hc_h))
+    } else {
+        (s.d_h4_a, s.d_h4_a.add(half_max * hc_h), s.d_h4_b)
+    };
+    let rs_out_q: [*mut c_void; 2] = [
+        (tbo_sub_out[0] as *mut u8).add(8 * 1024 * 1024) as *mut c_void,
+        (tbo_sub_out[1] as *mut u8).add(8 * 1024 * 1024) as *mut c_void,
+    ];
+    let init_sp4_l0_mb = |k: usize, h4_ptr: *mut u16| {
+        let off = mb_off[k];
+        let mk = mb_len[k] as i32;
+        let qv = q_valid[k] as i32;
+        let lw0 = &w.layers[0];
+        cuda_check(
+            mz_expand_embed_mhc4_bf16(
+                s.d_x_norm.add((off + q_start[k]) * h_u) as *const c_void,
+                h4_ptr as *mut c_void,
+                s.d_pre_mix.add(off * tc.hc_mult),
+                s.d_h4_sqrsum.add(off),
+                qv,
+                h,
+                stream,
+            ),
+            "tbo_sp4_expand_embed",
+        );
+        cuda_check(
+            mz_rmsnorm_bf16(
+                s.d_x_norm.add(off * h_u) as *const c_void,
+                lw0.attn_norm as *const c_void,
+                s.d_x_norm.add(off * h_u) as *mut c_void,
+                mk,
+                h,
+                tc.rms_norm_eps,
+                stream,
+            ),
+            "tbo_sp4_l0_rmsnorm",
+        );
+        cuda_check(
+            mz_mhc_sinkhorn20_bf16(
+                cublas,
+                h4_ptr as *const c_void,
+                lw0.hc_attn_fn as *const c_void,
+                lw0.hc_attn_scale,
+                lw0.hc_attn_base,
+                s.d_h4_sqrsum.add(off) as *const f32,
+                s.d_mhc_mix_25,
+                s.d_attn_pre.add(off * tc.hc_mult),
+                s.d_post_mix.add(off * tc.hc_mult),
+                s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
+                qv,
+                h,
+                tc.rms_norm_eps,
+                tc.hc_eps,
+                tc.hc_sinkhorn_iters as i32,
+                stream,
+            ),
+            "tbo_sp4_l0_sinkhorn",
+        );
+    };
     if pipe_gpu_embed {
         // MoNaiZi v17.3 Split-MB0/MB1 Pipelined GPU Embed ColShard P2P Ring:
         //   1. Gather+Ring MB0 [0..m0) on `stream` (50% fewer bytes -> starts L0 Attn(MB0) 2x sooner!)
@@ -1142,10 +1263,17 @@ unsafe fn emit_yoco_tbo_layers(
             "tbo_gpu_embed_mb1",
         );
         cuda_check(cudaEventRecord(tbo.ev_out[1], tbo.p2p_stream), "tbo_rec_emb1_done");
-        cuda_check(
-            mz_expand_embed_mhc4_bf16(s.d_x_norm as *const c_void, h4_s0 as *mut c_void, s.d_pre_mix, s.d_h4_sqrsum, m0 as i32, h, stream),
-            "tbo_expand_embed_mb0",
-        );
+        if sp4 {
+            init_sp4_l0_mb(0, h4_s0);
+        } else {
+            cuda_check(
+                mz_expand_embed_mhc4_bf16(s.d_x_norm as *const c_void, h4_s0 as *mut c_void, s.d_pre_mix, s.d_h4_sqrsum, m0 as i32, h, stream),
+                "tbo_expand_embed_mb0",
+            );
+        }
+    } else if sp4 {
+        init_sp4_l0_mb(0, h4_s0);
+        init_sp4_l0_mb(1, h4_s1);
     } else {
         cuda_check(
             mz_expand_embed_mhc4_bf16(s.d_x_norm as *const c_void, h4_s0 as *mut c_void, s.d_pre_mix, s.d_h4_sqrsum, m0 as i32, h, stream),
@@ -1166,10 +1294,11 @@ unsafe fn emit_yoco_tbo_layers(
     }
     let mut h4_cur: [*mut u16; 2] = [h4_s0, h4_s1];
     let mut h4_free: *mut u16 = h4_s2;
-    let mut pre_norm_ready = [false, false];
+    let mut pre_norm_ready = [sp4, sp4 && !pipe_gpu_embed];
     let mut sqrsum_valid = [true, true];
-    let mut attn_sink_ready = [false, false];
+    let mut attn_sink_ready = [sp4, sp4 && !pipe_gpu_embed];
     let mut ffn_sink_ready = [false, false];
+    let mut mb0_ffn_in_flight = false;
     let mut mb1_ffn_in_flight = false;
     let mut p2p_has_work = false;
     let mut need_p2p_wait_ag = false;
@@ -1212,18 +1341,73 @@ unsafe fn emit_yoco_tbo_layers(
                 "tbo_mhc_attn_pre",
             );
         }
-        cuda_check(
-            mz_fp8_fused_qkv_qnorm_bf16(
-                cublas, d_x as *const c_void,
-                lw.wq_a.w, lw.wq_a.s, lw.wq_a.n,
-                lw.wkv.w, lw.wkv.s, lw.wkv.n,
-                lw.q_norm as *const c_void, tc.rms_norm_eps,
-                tbo_qr as *mut c_void, s.d_kv_win as *mut c_void,
-                s.d_deq_scratch as *mut c_void, s.d_fp8_sent,
-                mk, lw.wq_a.k, stream,
-            ),
-            "tbo_fused_qkv_qnorm",
-        );
+        let d_lora = s.d_lora_rows.add(off) as *const u8;
+        let layer_lora = if enable_lora && !s.d_lora_part.is_null() { lw.lora.as_ref() } else { None };
+        let has_qkv_lora = layer_lora.map(|l| l.has_qkv_or_split()).unwrap_or(false);
+        if has_qkv_lora {
+            cuda_check(
+                mz_fp8_fused_qkv_bf16(
+                    cublas, d_x as *const c_void,
+                    lw.wq_a.w, lw.wq_a.s, lw.wq_a.n,
+                    lw.wkv.w, lw.wkv.s, lw.wkv.n,
+                    tbo_qr as *mut c_void, s.d_kv_win as *mut c_void,
+                    s.d_deq_scratch as *mut c_void, s.d_fp8_sent,
+                    mk, lw.wq_a.k, stream,
+                ),
+                "tbo_fused_qkv",
+            );
+            let ll = layer_lora.unwrap();
+            if let Some(qkv) = ll.qkv {
+                cuda_check(
+                    mz_lora_add_qkv_bf16(
+                        cublas, d_x as *const c_void, qkv.a_qkv_t as *const c_void,
+                        qkv.b_q as *const c_void, qkv.b_kv as *const c_void,
+                        d_lora, s.d_lora_part, s.d_deq_scratch as *mut c_void,
+                        tbo_qr as *mut c_void, s.d_kv_win as *mut c_void,
+                        mk, qkv.k, qkv.rq, qkv.rkv, qkv.nq, qkv.nkv, stream,
+                    ),
+                    "tbo_lora_qkv",
+                );
+            } else {
+                if let Some(qa) = ll.wq_a {
+                    cuda_check(
+                        mz_lora_add_bf16(
+                            cublas, d_x as *const c_void, qa.a_t as *const c_void, qa.b as *const c_void,
+                            d_lora, s.d_lora_part, s.d_deq_scratch as *mut c_void,
+                            tbo_qr as *mut c_void, mk, qa.k, qa.r, qa.n, 0, stream,
+                        ),
+                        "tbo_lora_wq_a",
+                    );
+                }
+                if let Some(kv) = ll.wkv {
+                    cuda_check(
+                        mz_lora_add_bf16(
+                            cublas, d_x as *const c_void, kv.a_t as *const c_void, kv.b as *const c_void,
+                            d_lora, s.d_lora_part, s.d_deq_scratch as *mut c_void,
+                            s.d_kv_win as *mut c_void, mk, kv.k, kv.r, kv.n, 0, stream,
+                        ),
+                        "tbo_lora_wkv",
+                    );
+                }
+            }
+            cuda_check(
+                mz_rmsnorm_bf16(tbo_qr as *const c_void, lw.q_norm as *const c_void, tbo_qr as *mut c_void, mk, tc.q_lora_rank as i32, tc.rms_norm_eps, stream),
+                "tbo_q_norm",
+            );
+        } else {
+            cuda_check(
+                mz_fp8_fused_qkv_qnorm_bf16(
+                    cublas, d_x as *const c_void,
+                    lw.wq_a.w, lw.wq_a.s, lw.wq_a.n,
+                    lw.wkv.w, lw.wkv.s, lw.wkv.n,
+                    lw.q_norm as *const c_void, tc.rms_norm_eps,
+                    tbo_qr as *mut c_void, s.d_kv_win as *mut c_void,
+                    s.d_deq_scratch as *mut c_void, s.d_fp8_sent,
+                    mk, lw.wq_a.k, stream,
+                ),
+                "tbo_fused_qkv_qnorm",
+            );
+        }
         let fused_wqb_idx = ratio > 0 && is_idx_src;
         if fused_wqb_idx {
             let idx_w = lw.indexer.as_ref().unwrap();
@@ -1247,6 +1431,18 @@ unsafe fn emit_yoco_tbo_layers(
                 ),
                 "tbo_wq_b",
             );
+        }
+        if let Some(ll) = layer_lora {
+            if let Some(qb) = ll.wq_b {
+                cuda_check(
+                    mz_lora_add_bf16(
+                        cublas, tbo_qr as *const c_void, qb.a_t as *const c_void, qb.b as *const c_void,
+                        d_lora, s.d_lora_part, s.d_deq_scratch as *mut c_void,
+                        tbo_q as *mut c_void, mk, qb.k, qb.r, qb.n, 0, stream,
+                    ),
+                    "tbo_lora_wq_b",
+                );
+            }
         }
         cuda_check(
             mz_fused_qrope_kv_prep_bf16(
@@ -1355,7 +1551,7 @@ unsafe fn emit_yoco_tbo_layers(
                                 s.ik_bbox_gpu as *const c_void, s.ik_bbox_host as *const c_void, s.ik_bbox_valid, s.ik_bbox_valid_host,
                                 s.d_kv_block_table,
                                 d_slots.add(rs), d_pos.add(rs), tbo_idx_scores, tbo_idx_floats,
-                                s.d_topk_kv.add(rs * tc.index_topk), cb_ptr,
+                                tbo_topk_kv[k].add(rs * tc.index_topk), cb_ptr,
                                 r_cnt, kv_src_idx, s.max_comp_len as i32, s.max_kv_blocks as i32,
                                 c_len_max, ratio, tc.index_topk as i32,
                                 is_cand_src, use_cand_mask, tc.candidate_topk_blocks as i32, tc.candidate_block_size as i32, stream,
@@ -1368,13 +1564,13 @@ unsafe fn emit_yoco_tbo_layers(
                         mz_p2p_allgather_u16_idx(
                             rank, p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(),
                             p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
-                            s.d_topk_kv as *mut u32, q_rows * (tc.index_topk as i32), stream,
+                            tbo_topk_kv[k] as *mut u32, q_rows * (tc.index_topk as i32), stream,
                         )
                     } else {
                         mz_p2p_allgather_u32(
                             rank, p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(),
                             p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
-                            s.d_topk_kv as *mut u32, q_rows * (tc.index_topk as i32), stream,
+                            tbo_topk_kv[k] as *mut u32, q_rows * (tc.index_topk as i32), stream,
                         )
                     };
                     cuda_check(ag_rc, "tbo_p2p_ag_idx");
@@ -1401,7 +1597,7 @@ unsafe fn emit_yoco_tbo_layers(
                             s.d_iq as *const c_void, s.d_iw as *const c_void,
                             s.index_k as *const c_void, s.index_k_host as *const c_void, GPU_IK_BLOCKS as i32,
                             s.ik_bbox_gpu as *const c_void, s.ik_bbox_host as *const c_void, s.ik_bbox_valid, s.ik_bbox_valid_host,
-                            s.d_kv_block_table, d_slots, d_pos, tbo_idx_scores, tbo_idx_floats, s.d_topk_kv, cb_ptr,
+                            s.d_kv_block_table, d_slots, d_pos, tbo_idx_scores, tbo_idx_floats, tbo_topk_kv[k], cb_ptr,
                             mk, kv_src_idx, s.max_comp_len as i32, s.max_kv_blocks as i32,
                             c_len_max, ratio, tc.index_topk as i32,
                             is_cand_src, use_cand_mask, tc.candidate_topk_blocks as i32, tc.candidate_block_size as i32, stream,
@@ -1520,13 +1716,13 @@ unsafe fn emit_yoco_tbo_layers(
                 if ratio > 0 && has_host_kv { s.comp_kv_host as *const c_void } else { std::ptr::null() },
                 GPU_COMP_BLOCKS as i32,
                 if ratio > 0 { s.d_kv_block_table } else { std::ptr::null() },
-                if ratio > 0 { s.d_topk_kv as *const i32 } else { std::ptr::null() },
+                if ratio > 0 { tbo_topk_kv[k] as *const i32 } else { std::ptr::null() },
                 lw.attn_sink, d_slots, d_pos, freqs,
                 tbo_attn_out as *mut c_void, s.d_deq_scratch as *mut c_void,
                 p_stage_ptr, p_stage_cap,
                 mk, h_local, lid as i32, tc.num_hidden_layers as i32,
                 kv_src_idx, s.max_comp_len as i32, s.max_kv_blocks as i32, ratio, tc.index_topk as i32,
-                tc.sliding_window as i32, attn_ctx_bucket, single_slot, single_c_len, stream,
+                tc.sliding_window as i32, 0, attn_ctx_bucket, single_slot, single_c_len, stream,
             ),
             "tbo_flash_attn",
         );
@@ -1543,6 +1739,10 @@ unsafe fn emit_yoco_tbo_layers(
             ),
             "tbo_wo_a",
         );
+        // Phase 2: Discard dead tbo_q & tbo_attn_out lines from GA100 L2 (saves HBM2e write-back BW!)
+        let q_dead_b = mk_u * (h_local as usize) * head_dim_u * 2;
+        cuda_check(mz_l2_discard_range(tbo_q as *mut c_void, q_dead_b, stream), "tbo_l2_discard_q");
+        cuda_check(mz_l2_discard_range(tbo_attn_out as *mut c_void, q_dead_b, stream), "tbo_l2_discard_attn");
         cuda_check(
             mz_fp8_linear_bf16(
                 cublas, tbo_wo_mid as *const c_void, lw.wo_b.w, lw.wo_b.s,
@@ -1551,6 +1751,18 @@ unsafe fn emit_yoco_tbo_layers(
             ),
             "tbo_wo_b",
         );
+        if let Some(ll) = layer_lora {
+            if let Some(ob) = ll.wo_b {
+                cuda_check(
+                    mz_lora_add_bf16(
+                        cublas, tbo_wo_mid as *const c_void, ob.a_t as *const c_void, ob.b as *const c_void,
+                        d_lora, s.d_lora_part, s.d_deq_scratch as *mut c_void,
+                        tbo_attn_partial[k] as *mut c_void, mk, ob.k, ob.r, ob.n, 0, stream,
+                    ),
+                    "tbo_lora_wo_b",
+                );
+            }
+        }
         if let Some(ref mut p) = prof_opt { p.mark("tbo_attn_wo"); }
     };
 
@@ -1581,6 +1793,20 @@ unsafe fn emit_yoco_tbo_layers(
             ),
             "tbo_shared_w2",
         );
+        if enable_lora && !s.d_lora_part.is_null() {
+            if let Some(ref ll) = lw.lora {
+                if let Some(sw2) = ll.shared_w2 {
+                    cuda_check(
+                        mz_lora_add_bf16(
+                            cublas, s.d_shared_act as *const c_void, sw2.a_t as *const c_void, sw2.b as *const c_void,
+                            s.d_lora_rows.add(off) as *const u8, s.d_lora_part, s.d_deq_scratch as *mut c_void,
+                            tbo_moe_accum[k] as *mut c_void, mk, sw2.k, sw2.r, sw2.n, 1, stream,
+                        ),
+                        "tbo_lora_shared_w2",
+                    );
+                }
+            }
+        }
         cuda_check(
             mz_moe_router_sqrtsoftplus_topk6(
                 cublas, d_x as *const c_void, lw.gate_w as *const c_void, lw.gate_bias,
@@ -1603,6 +1829,8 @@ unsafe fn emit_yoco_tbo_layers(
             ),
             "tbo_mxfp4_moe",
         );
+        let mid_dead_b = (mk as usize) * tc.num_experts_per_tok * (lw.ni_local as usize) * 2;
+        cuda_check(mz_l2_discard_range(tbo_moe_mid as *mut c_void, mid_dead_b, stream), "tbo_l2_discard_mid");
         if let Some(ref mut p) = prof_opt { p.mark("tbo_moe_compute"); }
     };
 
@@ -1786,6 +2014,101 @@ unsafe fn emit_yoco_tbo_layers(
                         ),
                         "tbo_engram_wkv",
                     );
+                    if sp4 {
+                        let qv = q_valid[ek] as i32;
+                        let qr = q_rows[ek] as i32;
+                        let qs = q_start[ek];
+                        cuda_check(
+                            mz_engram_sp4_extract_k_bf16(
+                                s.d_engram_kv as *const c_void,
+                                tbo_sub_out[0] as *mut c_void,
+                                emk as i32,
+                                h,
+                                stream,
+                            ),
+                            "tbo_sp4_engram_extract_k",
+                        );
+                        cuda_check(
+                            mz_p2p_alltoall_4rank_bf16(
+                                rank,
+                                tbo_sub_out[0] as *const c_void,
+                                p2p.s1_bufs_0.as_ptr(),
+                                p2p.s1_bufs_1.as_ptr(),
+                                p2p.f1_ptrs.as_ptr(),
+                                s.d_seq_counter,
+                                tbo_sub_out[1] as *mut c_void,
+                                qr * h,
+                                stream,
+                            ),
+                            "tbo_sp4_engram_a2a_k",
+                        );
+                        let img_mask_q = if has_img_tokens { s.d_img_mask.add(eoff + qs) as *const u8 } else { std::ptr::null() };
+                        cuda_check(
+                            mz_engram_sp4_apply_bf16(
+                                h4_ptr as *mut c_void,
+                                tbo_sub_out[1] as *const c_void,
+                                s.d_engram_kv.add(qs * 2 * h_u) as *const c_void,
+                                eng_w.q_weight as *const c_void,
+                                eng_w.k_weight as *const c_void,
+                                img_mask_q,
+                                s.d_h4_sqrsum.add(eoff),
+                                qv,
+                                qr,
+                                h,
+                                tc.rms_norm_eps,
+                                stream,
+                            ),
+                            "tbo_sp4_engram_apply",
+                        );
+                        cuda_check(
+                            mz_mhc_pre_collapse_rmsnorm_bf16(
+                                h4_ptr as *const c_void,
+                                s.d_pre_mix.add(eoff * tc.hc_mult),
+                                lw.attn_norm as *const c_void,
+                                s.d_x_norm.add((eoff + qs) * h_u) as *mut c_void,
+                                qv,
+                                h,
+                                tc.rms_norm_eps,
+                                stream,
+                            ),
+                            "tbo_sp4_engram_pre_norm",
+                        );
+                        cuda_check(
+                            mz_p2p_allgather_v5_bf16(
+                                rank,
+                                p2p.s1_bufs_0.as_ptr(),
+                                p2p.s1_bufs_1.as_ptr(),
+                                p2p.f1_ptrs.as_ptr(),
+                                s.d_seq_counter,
+                                s.d_x_norm.add(eoff * h_u) as *mut c_void,
+                                qr * h,
+                                stream,
+                            ),
+                            "tbo_sp4_engram_ag_xnorm",
+                        );
+                        cuda_check(
+                            mz_mhc_sinkhorn20_bf16(
+                                cublas,
+                                h4_ptr as *const c_void,
+                                lw.hc_attn_fn as *const c_void,
+                                lw.hc_attn_scale,
+                                lw.hc_attn_base,
+                                s.d_h4_sqrsum.add(eoff) as *const f32,
+                                s.d_mhc_mix_25,
+                                s.d_attn_pre.add(eoff * tc.hc_mult),
+                                s.d_post_mix.add(eoff * tc.hc_mult),
+                                s.d_comb_mix.add(eoff * tc.hc_mult * tc.hc_mult),
+                                qv,
+                                h,
+                                tc.rms_norm_eps,
+                                tc.hc_eps,
+                                tc.hc_sinkhorn_iters as i32,
+                                stream,
+                            ),
+                            "tbo_sp4_engram_sinkhorn",
+                        );
+                        return;
+                    }
                     let img_mask_ptr = if has_img_tokens { s.d_img_mask.add(eoff) as *const u8 } else { std::ptr::null() };
                     cuda_check(
                         mz_engram_tp4_key_gate_bf16(
@@ -1810,29 +2133,338 @@ unsafe fn emit_yoco_tbo_layers(
                         "tbo_engram_tp4_val_add_sq",
                     );
                 };
-                let can_overlap_eng0 = mb1_ffn_in_flight
-                    && mb_len[0] * (eng_w.wkv.n as usize) * 2 <= 3 * half_bf16
-                    && mb_len[0] * 6144 * 2 <= half_moe_accum;
-                if can_overlap_eng0 {
+                if sp4 {
                     cached_kv_src = -1;
-                    run_engram_mb(0, tbo_moe_accum[0] as *mut u16, h4_cur[0]);
-                    finish_mb1_prev_ffn(lid - 1, None, false, &mut h4_cur, &mut h4_free, &mut pre_norm_ready, &mut sqrsum_valid, &mut attn_sink_ready, &mut ffn_sink_ready, &mut mb1_ffn_in_flight);
+                    if mb0_ffn_in_flight {
+                        cuda_check(cudaStreamWaitEvent(stream, tbo.ev_out[0], 0), "tbo_sp4_eng_wait_f0");
+                        mb0_ffn_in_flight = false;
+                    }
+                    if mb1_ffn_in_flight {
+                        cuda_check(cudaStreamWaitEvent(stream, tbo.ev_out[1], 0), "tbo_sp4_eng_wait_f1");
+                        mb1_ffn_in_flight = false;
+                    }
                     p2p_has_work = false;
-                    pmark!("tbo_mhc_wait_f1");
-                    run_engram_mb(1, s.d_engram_in, h4_cur[1]);
-                } else {
-                    cached_kv_src = -1;
-                    finish_mb1_prev_ffn(lid - 1, None, false, &mut h4_cur, &mut h4_free, &mut pre_norm_ready, &mut sqrsum_valid, &mut attn_sink_ready, &mut ffn_sink_ready, &mut mb1_ffn_in_flight);
-                    p2p_has_work = false;
-                    pmark!("tbo_mhc_wait_f1");
                     run_engram_mb(0, s.d_engram_in, h4_cur[0]);
                     run_engram_mb(1, s.d_engram_in, h4_cur[1]);
+                    pre_norm_ready = [true, true];
+                    sqrsum_valid = [true, true];
+                    attn_sink_ready = [true, true];
+                    pmark!("tbo_engram");
+                } else {
+                    let can_overlap_eng0 = mb1_ffn_in_flight
+                        && mb_len[0] * (eng_w.wkv.n as usize) * 2 <= 3 * half_bf16
+                        && mb_len[0] * 6144 * 2 <= half_moe_accum;
+                    if can_overlap_eng0 {
+                        cached_kv_src = -1;
+                        run_engram_mb(0, tbo_moe_accum[0] as *mut u16, h4_cur[0]);
+                        finish_mb1_prev_ffn(lid - 1, None, false, &mut h4_cur, &mut h4_free, &mut pre_norm_ready, &mut sqrsum_valid, &mut attn_sink_ready, &mut ffn_sink_ready, &mut mb1_ffn_in_flight);
+                        p2p_has_work = false;
+                        pmark!("tbo_mhc_wait_f1");
+                        run_engram_mb(1, s.d_engram_in, h4_cur[1]);
+                    } else {
+                        cached_kv_src = -1;
+                        finish_mb1_prev_ffn(lid - 1, None, false, &mut h4_cur, &mut h4_free, &mut pre_norm_ready, &mut sqrsum_valid, &mut attn_sink_ready, &mut ffn_sink_ready, &mut mb1_ffn_in_flight);
+                        p2p_has_work = false;
+                        pmark!("tbo_mhc_wait_f1");
+                        run_engram_mb(0, s.d_engram_in, h4_cur[0]);
+                        run_engram_mb(1, s.d_engram_in, h4_cur[1]);
+                    }
+                    pre_norm_ready = [false, false];
+                    sqrsum_valid = [true, true];
+                    attn_sink_ready = [false, false];
+                    pmark!("tbo_engram");
                 }
-                pre_norm_ready = [false, false];
-                sqrsum_valid = [true, true];
-                attn_sink_ready = [false, false];
-                pmark!("tbo_engram");
             }
+        }
+
+        if sp4 {
+            // =========================================================================
+            // MoNaiZi Phase 2 SP4 TBO: RS -> M/4 mHC/Norm on p2p_stream -> Exact-BF16 AG
+            //   - 0 exposed mHC kernels on `stream` across all 20 layers!
+            //   - 0-ULP Exact-BF16 x_norm AllGather + 4x smaller h4 pool (+435 MiB GPU1)!
+            // =========================================================================
+            // Phase 1: Attn(MB0) on `stream` || FFN(MB1, lid-1) RS+mHC+AG on `p2p_stream`
+            if mb0_ffn_in_flight {
+                cuda_check(cudaStreamWaitEvent(stream, tbo.ev_out[0], 0), "tbo_sp4_wait_f0");
+                mb0_ffn_in_flight = false;
+            }
+            emit_attn_mb(lid, 0, h4_cur[0], true, p2p_has_work, &mut need_p2p_wait_ag, &mut cached_kv_src, &mut persist_kv_src, &mut persist_n_blks, &mut prof);
+            cuda_check(cudaEventRecord(tbo.ev_in[0], stream), "tbo_sp4_rec_a0_in");
+            cuda_check(cudaStreamWaitEvent(tbo.p2p_stream, tbo.ev_in[0], 0), "tbo_sp4_wait_a0_in");
+            {
+                let off = mb_off[0];
+                let qr = q_rows[0] as i32;
+                let qv = q_valid[0] as i32;
+                let qs = q_start[0];
+                cuda_check(
+                    mz_p2p_reducescatter_v5_bf16(
+                        rank, tbo_attn_partial[0] as *const c_void,
+                        p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(), p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
+                        tbo_sub_out[0] as *mut c_void, rs_out_q[0], qr * h, tbo.p2p_stream,
+                    ),
+                    "tbo_sp4_rs_a0",
+                );
+                cuda_check(
+                    mz_mhc_post_combine_pre_rmsnorm_sinkhorn_bf16(
+                        cublas,
+                        h4_cur[0] as *const c_void, rs_out_q[0] as *const c_void,
+                        s.d_post_mix.add(off * tc.hc_mult), s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
+                        s.d_attn_pre.add(off * tc.hc_mult), lw.ffn_norm as *const c_void,
+                        lw.hc_ffn_fn as *const c_void, lw.hc_ffn_scale, lw.hc_ffn_base,
+                        h4_free as *mut c_void, s.d_x_norm.add((off + qs) * h_u) as *mut c_void, s.d_h4_sqrsum.add(off),
+                        s.d_mhc_mix_25,
+                        s.d_pre_mix.add(off * tc.hc_mult),
+                        s.d_post_mix.add(off * tc.hc_mult),
+                        s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
+                        qv, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, tbo.p2p_stream,
+                    ),
+                    "tbo_sp4_mhc_a0",
+                );
+                cuda_check(
+                    mz_p2p_allgather_v5_bf16(
+                        rank, p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(), p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
+                        s.d_x_norm.add(off * h_u) as *mut c_void, qr * h, tbo.p2p_stream,
+                    ),
+                    "tbo_sp4_ag_a0",
+                );
+                std::mem::swap(&mut h4_cur[0], &mut h4_free);
+            }
+            cuda_check(cudaEventRecord(tbo.ev_out[0], tbo.p2p_stream), "tbo_sp4_rec_a0_out");
+            cuda_check(cudaEventRecord(tbo.ev_p2p_last, tbo.p2p_stream), "tbo_sp4_rec_last_a0");
+            p2p_has_work = true;
+
+            // Phase 2: Attn(MB1) on `stream` || Attn(MB0) RS+mHC+AG on `p2p_stream`
+            if lid == 0 && pipe_gpu_embed {
+                cuda_check(cudaStreamWaitEvent(stream, tbo.ev_out[1], 0), "tbo_sp4_wait_emb1");
+                init_sp4_l0_mb(1, h4_cur[1]);
+            }
+            if mb1_ffn_in_flight {
+                cuda_check(cudaStreamWaitEvent(stream, tbo.ev_out[1], 0), "tbo_sp4_wait_f1");
+                mb1_ffn_in_flight = false;
+            }
+            emit_attn_mb(lid, 1, h4_cur[1], true, p2p_has_work, &mut need_p2p_wait_ag, &mut cached_kv_src, &mut persist_kv_src, &mut persist_n_blks, &mut prof);
+            cuda_check(cudaEventRecord(tbo.ev_in[1], stream), "tbo_sp4_rec_a1_in");
+            cuda_check(cudaStreamWaitEvent(tbo.p2p_stream, tbo.ev_in[1], 0), "tbo_sp4_wait_a1_in");
+            {
+                let off = mb_off[1];
+                let qr = q_rows[1] as i32;
+                let qv = q_valid[1] as i32;
+                let qs = q_start[1];
+                cuda_check(
+                    mz_p2p_reducescatter_v5_bf16(
+                        rank, tbo_attn_partial[1] as *const c_void,
+                        p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(), p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
+                        tbo_sub_out[1] as *mut c_void, rs_out_q[1], qr * h, tbo.p2p_stream,
+                    ),
+                    "tbo_sp4_rs_a1",
+                );
+                cuda_check(
+                    mz_mhc_post_combine_pre_rmsnorm_sinkhorn_bf16(
+                        cublas,
+                        h4_cur[1] as *const c_void, rs_out_q[1] as *const c_void,
+                        s.d_post_mix.add(off * tc.hc_mult), s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
+                        s.d_attn_pre.add(off * tc.hc_mult), lw.ffn_norm as *const c_void,
+                        lw.hc_ffn_fn as *const c_void, lw.hc_ffn_scale, lw.hc_ffn_base,
+                        h4_free as *mut c_void, s.d_x_norm.add((off + qs) * h_u) as *mut c_void, s.d_h4_sqrsum.add(off),
+                        s.d_mhc_mix_25,
+                        s.d_pre_mix.add(off * tc.hc_mult),
+                        s.d_post_mix.add(off * tc.hc_mult),
+                        s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
+                        qv, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, tbo.p2p_stream,
+                    ),
+                    "tbo_sp4_mhc_a1",
+                );
+                cuda_check(
+                    mz_p2p_allgather_v5_bf16(
+                        rank, p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(), p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
+                        s.d_x_norm.add(off * h_u) as *mut c_void, qr * h, tbo.p2p_stream,
+                    ),
+                    "tbo_sp4_ag_a1",
+                );
+                std::mem::swap(&mut h4_cur[1], &mut h4_free);
+            }
+            cuda_check(cudaEventRecord(tbo.ev_out[1], tbo.p2p_stream), "tbo_sp4_rec_a1_out");
+            cuda_check(cudaEventRecord(tbo.ev_p2p_last, tbo.p2p_stream), "tbo_sp4_rec_last_a1");
+
+            // Phase 3: MoE(MB0) on `stream` || Attn(MB1) RS+mHC+AG on `p2p_stream`
+            cuda_check(cudaStreamWaitEvent(stream, tbo.ev_out[0], 0), "tbo_sp4_wait_a0_out");
+            emit_moe_mb(lid, 0, &mut prof);
+            cuda_check(cudaEventRecord(tbo.ev_in[0], stream), "tbo_sp4_rec_f0_in");
+            cuda_check(cudaStreamWaitEvent(tbo.p2p_stream, tbo.ev_in[0], 0), "tbo_sp4_wait_f0_in");
+            {
+                let off = mb_off[0];
+                let qr = q_rows[0] as i32;
+                let qv = q_valid[0] as i32;
+                let qs = q_start[0];
+                let next_lid = lid + 1;
+                let can_fuse = next_lid < 20 && !(use_engram && cfg.engram_idx(next_lid).is_some());
+                cuda_check(
+                    mz_p2p_reducescatter_v5_f32in_bf16(
+                        rank, tbo_moe_accum[0],
+                        p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(), p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
+                        tbo_sub_out[0] as *mut c_void, rs_out_q[0], qr * h, tbo.p2p_stream,
+                    ),
+                    "tbo_sp4_rs_f0",
+                );
+                if can_fuse {
+                    let nlw = &w.layers[next_lid];
+                    cuda_check(
+                        mz_mhc_post_combine_pre_rmsnorm_sinkhorn_bf16(
+                            cublas,
+                            h4_cur[0] as *const c_void, rs_out_q[0] as *const c_void,
+                            s.d_post_mix.add(off * tc.hc_mult), s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
+                            s.d_pre_mix.add(off * tc.hc_mult), nlw.attn_norm as *const c_void,
+                            nlw.hc_attn_fn as *const c_void, nlw.hc_attn_scale, nlw.hc_attn_base,
+                            h4_free as *mut c_void, s.d_x_norm.add((off + qs) * h_u) as *mut c_void, s.d_h4_sqrsum.add(off),
+                            s.d_mhc_mix_25,
+                            s.d_attn_pre.add(off * tc.hc_mult),
+                            s.d_post_mix.add(off * tc.hc_mult),
+                            s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
+                            qv, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, tbo.p2p_stream,
+                        ),
+                        "tbo_sp4_mhc_f0_fuse",
+                    );
+                    cuda_check(
+                        mz_p2p_allgather_v5_bf16(
+                            rank, p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(), p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
+                            s.d_x_norm.add(off * h_u) as *mut c_void, qr * h, tbo.p2p_stream,
+                        ),
+                        "tbo_sp4_ag_f0",
+                    );
+                } else if next_lid == 20 {
+                    let nlw = &w.layers[20];
+                    cuda_check(
+                        mz_mhc_post_combine_pre_rmsnorm_bf16(
+                            h4_cur[0] as *const c_void, rs_out_q[0] as *const c_void,
+                            s.d_post_mix.add(off * tc.hc_mult), s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
+                            s.d_pre_mix.add(off * tc.hc_mult), nlw.attn_norm as *const c_void,
+                            h4_free as *mut c_void, s.d_x_norm.add((off + qs) * h_u) as *mut c_void, s.d_h4_sqrsum.add(off),
+                            qv, h, tc.rms_norm_eps, tbo.p2p_stream,
+                        ),
+                        "tbo_sp4_mhc_f0_l20",
+                    );
+                    cuda_check(
+                        mz_p2p_allgather_v5_bf16(
+                            rank, p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(), p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
+                            s.d_x_norm.add(off * h_u) as *mut c_void, qr * h, tbo.p2p_stream,
+                        ),
+                        "tbo_sp4_ag_f0_l20",
+                    );
+                } else {
+                    cuda_check(
+                        mz_mhc_post_combine_bf16(
+                            h4_cur[0] as *const c_void, rs_out_q[0] as *const c_void,
+                            s.d_post_mix.add(off * tc.hc_mult), s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
+                            h4_free as *mut c_void, s.d_h4_sqrsum.add(off), qv, h, tbo.p2p_stream,
+                        ),
+                        "tbo_sp4_mhc_f0_eng",
+                    );
+                }
+                std::mem::swap(&mut h4_cur[0], &mut h4_free);
+            }
+            cuda_check(cudaEventRecord(tbo.ev_out[0], tbo.p2p_stream), "tbo_sp4_rec_f0_out");
+            cuda_check(cudaEventRecord(tbo.ev_p2p_last, tbo.p2p_stream), "tbo_sp4_rec_last_f0");
+            mb0_ffn_in_flight = true;
+
+            if lid == 0 && use_engram && !l1_h2d_issued {
+                if let Some(ectx) = async_eng {
+                    if let Some(l1_ready) = ectx.l1_ready {
+                        let _ = cudaStreamQuery(stream);
+                        wait_ready(l1_ready);
+                        cuda_check(
+                            cudaMemcpyAsync(s.d_engram_raw_w[0] as *mut c_void, ectx.staging.h_eng_w[0] as *const c_void, mu * 6144, CUDA_MEMCPY_HOST_TO_DEVICE, ectx.copy_stream),
+                            "tbo_h2d engram L1 early w",
+                        );
+                        cuda_check(
+                            cudaMemcpyAsync(s.d_engram_raw_s[0] as *mut c_void, ectx.staging.h_eng_s[0] as *const c_void, mu * 192, CUDA_MEMCPY_HOST_TO_DEVICE, ectx.copy_stream),
+                            "tbo_h2d engram L1 early s",
+                        );
+                        cuda_check(cudaEventRecord(ectx.eng_l1_ev, ectx.copy_stream), "tbo_rec eng_l1_early_ev");
+                        l1_h2d_issued = true;
+                    }
+                }
+            }
+
+            // Phase 4: MoE(MB1) on `stream` || FFN(MB0) RS+mHC+AG on `p2p_stream`
+            cuda_check(cudaStreamWaitEvent(stream, tbo.ev_out[1], 0), "tbo_sp4_wait_a1_out");
+            emit_moe_mb(lid, 1, &mut prof);
+            cuda_check(cudaEventRecord(tbo.ev_in[1], stream), "tbo_sp4_rec_f1_in");
+            cuda_check(cudaStreamWaitEvent(tbo.p2p_stream, tbo.ev_in[1], 0), "tbo_sp4_wait_f1_in");
+            {
+                let off = mb_off[1];
+                let qr = q_rows[1] as i32;
+                let qv = q_valid[1] as i32;
+                let qs = q_start[1];
+                let next_lid = lid + 1;
+                let can_fuse = next_lid < 20 && !(use_engram && cfg.engram_idx(next_lid).is_some());
+                cuda_check(
+                    mz_p2p_reducescatter_v5_f32in_bf16(
+                        rank, tbo_moe_accum[1],
+                        p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(), p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
+                        tbo_sub_out[1] as *mut c_void, rs_out_q[1], qr * h, tbo.p2p_stream,
+                    ),
+                    "tbo_sp4_rs_f1",
+                );
+                if can_fuse {
+                    let nlw = &w.layers[next_lid];
+                    cuda_check(
+                        mz_mhc_post_combine_pre_rmsnorm_sinkhorn_bf16(
+                            cublas,
+                            h4_cur[1] as *const c_void, rs_out_q[1] as *const c_void,
+                            s.d_post_mix.add(off * tc.hc_mult), s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
+                            s.d_pre_mix.add(off * tc.hc_mult), nlw.attn_norm as *const c_void,
+                            nlw.hc_attn_fn as *const c_void, nlw.hc_attn_scale, nlw.hc_attn_base,
+                            h4_free as *mut c_void, s.d_x_norm.add((off + qs) * h_u) as *mut c_void, s.d_h4_sqrsum.add(off),
+                            s.d_mhc_mix_25,
+                            s.d_attn_pre.add(off * tc.hc_mult),
+                            s.d_post_mix.add(off * tc.hc_mult),
+                            s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
+                            qv, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, tbo.p2p_stream,
+                        ),
+                        "tbo_sp4_mhc_f1_fuse",
+                    );
+                    cuda_check(
+                        mz_p2p_allgather_v5_bf16(
+                            rank, p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(), p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
+                            s.d_x_norm.add(off * h_u) as *mut c_void, qr * h, tbo.p2p_stream,
+                        ),
+                        "tbo_sp4_ag_f1",
+                    );
+                } else if next_lid == 20 {
+                    let nlw = &w.layers[20];
+                    cuda_check(
+                        mz_mhc_post_combine_pre_rmsnorm_bf16(
+                            h4_cur[1] as *const c_void, rs_out_q[1] as *const c_void,
+                            s.d_post_mix.add(off * tc.hc_mult), s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
+                            s.d_pre_mix.add(off * tc.hc_mult), nlw.attn_norm as *const c_void,
+                            h4_free as *mut c_void, s.d_x_norm.add((off + qs) * h_u) as *mut c_void, s.d_h4_sqrsum.add(off),
+                            qv, h, tc.rms_norm_eps, tbo.p2p_stream,
+                        ),
+                        "tbo_sp4_mhc_f1_l20",
+                    );
+                    cuda_check(
+                        mz_p2p_allgather_v5_bf16(
+                            rank, p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(), p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
+                            s.d_x_norm.add(off * h_u) as *mut c_void, qr * h, tbo.p2p_stream,
+                        ),
+                        "tbo_sp4_ag_f1_l20",
+                    );
+                } else {
+                    cuda_check(
+                        mz_mhc_post_combine_bf16(
+                            h4_cur[1] as *const c_void, rs_out_q[1] as *const c_void,
+                            s.d_post_mix.add(off * tc.hc_mult), s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
+                            h4_free as *mut c_void, s.d_h4_sqrsum.add(off), qv, h, tbo.p2p_stream,
+                        ),
+                        "tbo_sp4_mhc_f1_eng",
+                    );
+                }
+                std::mem::swap(&mut h4_cur[1], &mut h4_free);
+            }
+            cuda_check(cudaEventRecord(tbo.ev_out[1], tbo.p2p_stream), "tbo_sp4_rec_f1_out");
+            cuda_check(cudaEventRecord(tbo.ev_p2p_last, tbo.p2p_stream), "tbo_sp4_rec_last_f1");
+            mb1_ffn_in_flight = true;
+            continue;
         }
 
         // ---- Phase 1: Attn(MB0) on `stream` || P2P_FFN(MB1, lid-1) on `p2p_stream` ----
@@ -2138,6 +2770,20 @@ unsafe fn emit_yoco_tbo_layers(
             ),
             "tbo_l20_wkv",
         );
+        if enable_lora && !s.d_lora_part.is_null() {
+            if let Some(ref ll) = lw.lora {
+                if let Some(kv) = ll.wkv_view() {
+                    cuda_check(
+                        mz_lora_add_bf16(
+                            cublas, d_x as *const c_void, kv.a_t as *const c_void, kv.b as *const c_void,
+                            s.d_lora_rows.add(off) as *const u8, s.d_lora_part, s.d_deq_scratch as *mut c_void,
+                            d_kv as *mut c_void, mk, kv.k, kv.r, kv.n, 0, stream,
+                        ),
+                        "tbo_l20_lora_wkv",
+                    );
+                }
+            }
+        }
         cuda_check(
             mz_fused_qrope_kv_prep_bf16(
                 std::ptr::null_mut(), d_kv as *mut c_void, lw.kv_norm as *const c_void,
@@ -2230,12 +2876,25 @@ unsafe fn emit_yoco_tbo_layers(
     };
 
     // Overlapped L20(MB0) behind P2P_FFN(MB1, L19)!
-    emit_l20_prefix(0, m0, m0);
+    let off_global = if yoco_encoder_only { mu } else { mu - yoco_tail_slice };
+    let mb0_win_commit = if yoco_encoder_only { m0 } else { off_global.min(m0) };
+    if sp4 && mb0_ffn_in_flight {
+        cuda_check(cudaStreamWaitEvent(stream, tbo.ev_out[0], 0), "tbo_sp4_wait_l19_f0");
+        mb0_ffn_in_flight = false;
+    }
+    emit_l20_prefix(0, m0, mb0_win_commit);
     pmark!("tbo_l20_mb0");
     // Drain P2P_FFN(MB1, L19) fused with L20.attn_norm!
-    finish_mb1_prev_ffn(19, None, true, &mut h4_cur, &mut h4_free, &mut pre_norm_ready, &mut sqrsum_valid, &mut attn_sink_ready, &mut ffn_sink_ready, &mut mb1_ffn_in_flight);
+    if sp4 {
+        if mb1_ffn_in_flight {
+            cuda_check(cudaStreamWaitEvent(stream, tbo.ev_out[1], 0), "tbo_sp4_wait_l19_f1");
+            mb1_ffn_in_flight = false;
+        }
+    } else {
+        finish_mb1_prev_ffn(19, None, true, &mut h4_cur, &mut h4_free, &mut pre_norm_ready, &mut sqrsum_valid, &mut attn_sink_ready, &mut ffn_sink_ready, &mut mb1_ffn_in_flight);
+    }
     pmark!("tbo_drain_l19");
-    let mb1_win_commit = if yoco_encoder_only { m1 } else { m1 - yoco_tail_slice };
+    let mb1_win_commit = if yoco_encoder_only { m1 } else { off_global.saturating_sub(m0) };
     emit_l20_prefix(m0, m1, mb1_win_commit);
     pmark!("tbo_l20_mb1");
 
@@ -2243,56 +2902,185 @@ unsafe fn emit_yoco_tbo_layers(
         return TboExit::DoneEncoder;
     }
 
-    // Fused tail slice: copy ONLY final tail_mu (<=128) rows (5 MiB vs 645 MiB!) directly from h4_cur[1]!
+    // Fused tail slice: copy ONLY final tail_mu (<= 2,414 for Conical Early Drop) rows into replicated h4_dst!
     let tail_mu = yoco_tail_slice;
-    let off_global = mu - tail_mu;
-    let off_in_mb1 = m1 - tail_mu;
-    let h4_dst = if h4_cur[1] == s.d_h4_a { s.d_h4_b } else { s.d_h4_a };
-    cuda_check(
-        cudaMemcpyAsync(
-            h4_dst as *mut c_void,
-            h4_cur[1].add(off_in_mb1 * hc_h) as *const c_void,
-            tail_mu * hc_h * 2,
-            CUDA_MEMCPY_DEVICE_TO_DEVICE,
-            stream,
-        ),
-        "tbo_slice_h4",
-    );
-    cuda_check(
-        cudaMemcpyAsync(s.d_x_norm as *mut c_void, s.d_x_norm.add(off_global * h_u) as *const c_void, tail_mu * h_u * 2, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-        "tbo_slice_xnorm",
-    );
-    cuda_check(
-        cudaMemcpyAsync(s.d_pre_mix as *mut c_void, s.d_pre_mix.add(off_global * tc.hc_mult) as *const c_void, tail_mu * tc.hc_mult * 4, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-        "tbo_slice_premix",
-    );
-    cuda_check(
-        cudaMemcpyAsync(s.d_h4_sqrsum as *mut c_void, s.d_h4_sqrsum.add(off_global) as *const c_void, tail_mu * 4, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-        "tbo_slice_sqrsum",
-    );
-    cuda_check(
-        cudaMemcpyAsync(s.d_slot_ids as *mut c_void, s.d_slot_ids.add(off_global) as *const c_void, tail_mu * 4, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-        "tbo_slice_slots",
-    );
-    cuda_check(
-        cudaMemcpyAsync(s.d_positions as *mut c_void, s.d_positions.add(off_global) as *const c_void, tail_mu * 4, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-        "tbo_slice_pos",
-    );
-    cuda_check(
-        cudaMemcpyAsync(s.d_kv_win as *mut c_void, s.d_kv_win.add(off_global * head_dim_u) as *const c_void, tail_mu * head_dim_u * 2, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-        "tbo_slice_kvwin",
-    );
+    let h4_dst = if sp4 {
+        let tmp_full = s.engram_idx_union as *mut u16;
+        if tail_mu <= m1 {
+            let off_in_mb1 = m1 - tail_mu;
+            if q_valid[1] > 0 {
+                cuda_check(
+                    cudaMemcpyAsync(
+                        tmp_full.add(q_start[1] * hc_h) as *mut c_void,
+                        h4_cur[1] as *const c_void,
+                        q_valid[1] * hc_h * 2,
+                        CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                        stream,
+                    ),
+                    "tbo_sp4_h4_pack_mb1",
+                );
+            }
+            cuda_check(
+                mz_p2p_allgather_v5_bf16(
+                    rank, p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(), p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
+                    tmp_full as *mut c_void, (q_rows[1] * hc_h) as i32, stream,
+                ),
+                "tbo_sp4_h4_ag_mb1",
+            );
+            cuda_check(
+                cudaMemcpyAsync(
+                    s.d_h4_a as *mut c_void,
+                    tmp_full.add(off_in_mb1 * hc_h) as *const c_void,
+                    tail_mu * hc_h * 2,
+                    CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                    stream,
+                ),
+                "tbo_sp4_h4_slice_mb1",
+            );
+        } else {
+            // tail_mu > m1: gather BOTH MB0 (into engram_idx_union) and MB1 (into attn_moe_union)
+            // BEFORE writing s.d_h4_a so we NEVER overwrite h4_cur[1] while it still lives in d_h4_pool!
+            let from_mb0 = tail_mu - m1;
+            let off_in_mb0 = m0 - from_mb0;
+            let tmp_mb1 = s.attn_moe_union as *mut u16;
+            if q_valid[0] > 0 {
+                cuda_check(
+                    cudaMemcpyAsync(
+                        tmp_full.add(q_start[0] * hc_h) as *mut c_void,
+                        h4_cur[0] as *const c_void,
+                        q_valid[0] * hc_h * 2,
+                        CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                        stream,
+                    ),
+                    "tbo_sp4_h4_pack_mb0",
+                );
+            }
+            cuda_check(
+                mz_p2p_allgather_v5_bf16(
+                    rank, p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(), p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
+                    tmp_full as *mut c_void, (q_rows[0] * hc_h) as i32, stream,
+                ),
+                "tbo_sp4_h4_ag_mb0",
+            );
+            if m1 > 0 {
+                if q_valid[1] > 0 {
+                    cuda_check(
+                        cudaMemcpyAsync(
+                            tmp_mb1.add(q_start[1] * hc_h) as *mut c_void,
+                            h4_cur[1] as *const c_void,
+                            q_valid[1] * hc_h * 2,
+                            CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                            stream,
+                        ),
+                        "tbo_sp4_h4_pack_mb1b",
+                    );
+                }
+                cuda_check(
+                    mz_p2p_allgather_v5_bf16(
+                        rank, p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(), p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
+                        tmp_mb1 as *mut c_void, (q_rows[1] * hc_h) as i32, stream,
+                    ),
+                    "tbo_sp4_h4_ag_mb1b",
+                );
+            }
+            cuda_check(
+                cudaMemcpyAsync(
+                    s.d_h4_a as *mut c_void,
+                    tmp_full.add(off_in_mb0 * hc_h) as *const c_void,
+                    from_mb0 * hc_h * 2,
+                    CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                    stream,
+                ),
+                "tbo_sp4_h4_slice_mb0",
+            );
+            if m1 > 0 {
+                cuda_check(
+                    cudaMemcpyAsync(
+                        s.d_h4_a.add(from_mb0 * hc_h) as *mut c_void,
+                        tmp_mb1 as *const c_void,
+                        m1 * hc_h * 2,
+                        CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                        stream,
+                    ),
+                    "tbo_sp4_h4_slice_mb1b",
+                );
+            }
+        }
+        s.d_h4_a
+    } else {
+        let h4_dst_legacy = h4_free;
+        if tail_mu <= m1 {
+            let off_in_mb1 = m1 - tail_mu;
+            cuda_check(
+                cudaMemcpyAsync(
+                    h4_dst_legacy as *mut c_void,
+                    h4_cur[1].add(off_in_mb1 * hc_h) as *const c_void,
+                    tail_mu * hc_h * 2,
+                    CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                    stream,
+                ),
+                "tbo_slice_h4",
+            );
+        } else {
+            let from_mb0 = tail_mu - m1;
+            let off_in_mb0 = m0 - from_mb0;
+            cuda_check(
+                cudaMemcpyAsync(
+                    h4_dst_legacy as *mut c_void,
+                    h4_cur[0].add(off_in_mb0 * hc_h) as *const c_void,
+                    from_mb0 * hc_h * 2,
+                    CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                    stream,
+                ),
+                "tbo_slice_h4_mb0",
+            );
+            if m1 > 0 {
+                cuda_check(
+                    cudaMemcpyAsync(
+                        h4_dst_legacy.add(from_mb0 * hc_h) as *mut c_void,
+                        h4_cur[1] as *const c_void,
+                        m1 * hc_h * 2,
+                        CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                        stream,
+                    ),
+                    "tbo_slice_h4_mb1",
+                );
+            }
+        }
+        h4_dst_legacy
+    };
+    let slice_in_place = |base_ptr: *mut u8, src_off_b: usize, nbytes: usize, tag: &str| {
+        if src_off_b == 0 || nbytes == 0 {
+            return;
+        }
+        if src_off_b >= nbytes {
+            cuda_check(
+                cudaMemcpyAsync(base_ptr as *mut c_void, base_ptr.add(src_off_b) as *const c_void, nbytes, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
+                tag,
+            );
+        } else {
+            // Non-overlapping 2-step bounce via idle 96 MiB d_deq_scratch (max buffer <= 25 MiB!)
+            cuda_check(
+                cudaMemcpyAsync(s.d_deq_scratch as *mut c_void, base_ptr.add(src_off_b) as *const c_void, nbytes, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
+                tag,
+            );
+            cuda_check(
+                cudaMemcpyAsync(base_ptr as *mut c_void, s.d_deq_scratch as *const c_void, nbytes, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
+                tag,
+            );
+        }
+    };
+    slice_in_place(s.d_x_norm as *mut u8, off_global * h_u * 2, tail_mu * h_u * 2, "tbo_slice_xnorm");
+    slice_in_place(s.d_pre_mix as *mut u8, off_global * tc.hc_mult * 4, tail_mu * tc.hc_mult * 4, "tbo_slice_premix");
+    slice_in_place(s.d_h4_sqrsum as *mut u8, off_global * 4, tail_mu * 4, "tbo_slice_sqrsum");
+    slice_in_place(s.d_slot_ids as *mut u8, off_global * 4, tail_mu * 4, "tbo_slice_slots");
+    slice_in_place(s.d_positions as *mut u8, off_global * 4, tail_mu * 4, "tbo_slice_pos");
+    slice_in_place(s.d_kv_win as *mut u8, off_global * head_dim_u * 2, tail_mu * head_dim_u * 2, "tbo_slice_kvwin");
     if enable_lora {
-        cuda_check(
-            cudaMemcpyAsync(s.d_lora_rows as *mut c_void, s.d_lora_rows.add(off_global) as *const c_void, tail_mu, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-            "tbo_slice_lora_rows",
-        );
+        slice_in_place(s.d_lora_rows as *mut u8, off_global, tail_mu, "tbo_slice_lora_rows");
     }
     if cand_k > 0 {
-        cuda_check(
-            cudaMemcpyAsync(s.d_cand_blocks as *mut c_void, s.d_cand_blocks.add(off_global * cand_k) as *const c_void, tail_mu * cand_k * 4, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-            "tbo_slice_cand_blocks",
-        );
+        slice_in_place(s.d_cand_blocks as *mut u8, off_global * cand_k * 4, tail_mu * cand_k * 4, "tbo_slice_cand_blocks");
     }
     pmark!("tbo_l20_slice");
     TboExit::FusedTail { h4_cur: h4_dst, tail_mu }
@@ -2321,6 +3109,7 @@ fn emit_40_layers_and_head(
     exact: bool,
     yoco_encoder_only: bool,
     yoco_tail_slice: usize,
+    ced_start_pos: i32,
     head_mode: HeadMode,
     n_selected_rows: i32,
     has_host_kv: bool,
@@ -2353,14 +3142,19 @@ fn emit_40_layers_and_head(
         let mut start_lid = 0usize;
         let mut tbo_l20_sliced = false;
         let mut cached_kv_src: i32 = -1;
-        let has_early_lora = enable_lora && w.layers[..20.min(w.layers.len())].iter().any(|l| l.lora.is_some());
+        let mb_buf_m_cap = if tbo_sp4_enabled() {
+            s.max_m.min(2560)
+        } else if s.max_m > 6400 {
+            s.max_m / 2
+        } else {
+            s.max_m
+        };
         if !no_tbo
             && !in_graph
             && !exact
-            && !has_early_lora
             && mu >= 1024
             && mu <= s.max_m
-            && (yoco_encoder_only || (yoco_tail_slice > 0 && yoco_tail_slice < mu / 2))
+            && (yoco_encoder_only || (yoco_tail_slice > 0 && yoco_tail_slice <= mu && yoco_tail_slice <= mb_buf_m_cap))
         {
             if let Some(tbo) = tbo_opt {
                 let half_max = s.max_m / 2;
@@ -2368,13 +3162,14 @@ fn emit_40_layers_and_head(
                 let half_wo_mid = (half_max * (tc.o_groups / WORLD_SIZE) * tc.o_lora_rank * 2 + 255) & !255usize;
                 let half_qr = (half_max * tc.q_lora_rank * 2 + 255) & !255usize;
                 let idx_off = 4 * half_bf16 + half_wo_mid + half_qr;
+                let mb1_topk_bytes = (((half_max + 4) * tc.index_topk * 4) + 255) & !255usize;
                 let half_moe_accum = (half_max * tc.hidden_size * 4 + 255) & !255usize;
                 let half_moe_mid = half_max * tc.num_experts_per_tok * (w.ni_local as usize) * 2;
                 let half_q_bytes = (half_max * (h_local as usize) * tc.head_dim * 2 + 255) & !255usize;
                 let c_len_est = ((batch_max_pos as usize + 1) / 2).min(s.max_comp_len / 2) + 64;
-                let tbo_idx_floats = s.engram_idx_bytes.saturating_sub(idx_off) / 4;
+                let tbo_idx_floats = s.engram_idx_bytes.saturating_sub(idx_off + mb1_topk_bytes) / 4;
                 // Sub-batching in mz_csa2_indexer_topk_bf16 only needs >= 1 query row of score buffer!
-                let union_ok = s.engram_idx_bytes > idx_off
+                let union_ok = s.engram_idx_bytes > idx_off + mb1_topk_bytes
                     && c_len_est <= tbo_idx_floats
                     && 2 * half_moe_accum + half_moe_mid <= s.attn_moe_bytes
                     && half_moe_accum + 2 * half_q_bytes <= s.attn_moe_bytes;
@@ -2401,14 +3196,14 @@ fn emit_40_layers_and_head(
                             start_lid = 20;
                             tbo_l20_sliced = true;
                             pre_norm_ready = false;
-                            sqrsum_valid = true;
+                            sqrsum_valid = !tbo_sp4_enabled();
                         }
                     }
                 }
             }
         }
         if start_lid == 0 {
-            let mb_buf_m = if s.max_m > 6400 { s.max_m / 2 } else { s.max_m };
+            let mb_buf_m = mb_buf_m_cap;
             assert!(
                 mu <= mb_buf_m,
                 "non-TBO step mu={} exceeds mb_buf_m={} (disable MONAIZI_NO_TBO or reduce chunk size)",
@@ -2440,6 +3235,10 @@ fn emit_40_layers_and_head(
             pmark!("expand_embed");
         }
 
+        let ced_active = !in_graph && !yoco_encoder_only && yoco_tail_slice > 0 && head_mode == HeadMode::LastLogits;
+        let mut ced_meta_off: usize = 0;
+        let mut ced_topk_off: usize = 0;
+
         for lid in start_lid..num_run_layers {
             let lw = &w.layers[lid];
             let ratio = tc.compress_ratios[lid] as i32;
@@ -2447,6 +3246,10 @@ fn emit_40_layers_and_head(
             let is_kv_src = cfg.is_kv_src(lid);
             let is_idx_src = cfg.is_index_src(lid);
             let freqs = if ratio > 0 { w.inv_freqs_comp } else { w.inv_freqs_swa };
+            let d_slots_cur = s.d_slot_ids.add(ced_meta_off);
+            let d_pos_cur = s.d_positions.add(ced_meta_off);
+            let d_lora_cur = s.d_lora_rows.add(ced_meta_off);
+            let d_cand_cur = s.d_cand_blocks.add(ced_meta_off * tc.candidate_topk_blocks);
 
             // ---- 0. Engram conditional memory (layers 1 and 14) + v7.4 Async L1/L14 Overlap ----
             if use_engram {
@@ -2580,6 +3383,20 @@ fn emit_40_layers_and_head(
                     ),
                     "yoco_l20_wkv",
                 );
+                if enable_lora && !s.d_lora_part.is_null() {
+                    if let Some(ref ll) = lw.lora {
+                        if let Some(kv) = ll.wkv_view() {
+                            cuda_check(
+                                mz_lora_add_bf16(
+                                    cublas, x_l20, kv.a_t as *const c_void, kv.b as *const c_void,
+                                    d_lora_cur as *const u8, s.d_lora_part, s.d_deq_scratch as *mut c_void,
+                                    s.d_kv_win as *mut c_void, m, kv.k, kv.r, kv.n, 0, stream,
+                                ),
+                                "yoco_l20_lora_wkv",
+                            );
+                        }
+                    }
+                }
                 cuda_check(
                     mz_fused_qrope_kv_prep_bf16(
                         std::ptr::null_mut(), s.d_kv_win as *mut c_void, lw.kv_norm as *const c_void,
@@ -2675,54 +3492,49 @@ fn emit_40_layers_and_head(
                     pmark!("yoco_l20_fast_exit");
                     break;
                 }
-                // 3. Fused GPU Tail Slice [off..mu) -> [0..tail_mu) (requires off >= tail_mu -> non-overlapping!)
+                // 3. Fused GPU Tail Slice [off..mu) -> [0..tail_mu) (safe even when off < tail_mu via d_deq_scratch bounce!)
                 let tail_mu = yoco_tail_slice;
                 let off = mu - tail_mu;
-                assert!(off >= tail_mu, "yoco_tail_slice requires M >= 2 * tail");
                 let hc_h = tc.hc_mult * tc.hidden_size;
                 cuda_check(
                     cudaMemcpyAsync(h4_nxt as *mut c_void, h4_cur.add(off * hc_h) as *const c_void, tail_mu * hc_h * 2, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
                     "yoco_slice_h4",
                 );
                 std::mem::swap(&mut h4_cur, &mut h4_nxt);
-                cuda_check(
-                    cudaMemcpyAsync(s.d_x_norm as *mut c_void, s.d_x_norm.add(off * tc.hidden_size) as *const c_void, tail_mu * tc.hidden_size * 2, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-                    "yoco_slice_xnorm",
-                );
-                cuda_check(
-                    cudaMemcpyAsync(s.d_pre_mix as *mut c_void, s.d_pre_mix.add(off * tc.hc_mult) as *const c_void, tail_mu * tc.hc_mult * 4, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-                    "yoco_slice_premix",
-                );
+                let slice_in_place = |base_ptr: *mut u8, src_off_b: usize, nbytes: usize, tag: &str| {
+                    if src_off_b == 0 || nbytes == 0 {
+                        return;
+                    }
+                    if src_off_b >= nbytes {
+                        cuda_check(
+                            cudaMemcpyAsync(base_ptr as *mut c_void, base_ptr.add(src_off_b) as *const c_void, nbytes, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
+                            tag,
+                        );
+                    } else {
+                        cuda_check(
+                            cudaMemcpyAsync(s.d_deq_scratch as *mut c_void, base_ptr.add(src_off_b) as *const c_void, nbytes, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
+                            tag,
+                        );
+                        cuda_check(
+                            cudaMemcpyAsync(base_ptr as *mut c_void, s.d_deq_scratch as *const c_void, nbytes, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
+                            tag,
+                        );
+                    }
+                };
+                slice_in_place(s.d_x_norm as *mut u8, off * tc.hidden_size * 2, tail_mu * tc.hidden_size * 2, "yoco_slice_xnorm");
+                slice_in_place(s.d_pre_mix as *mut u8, off * tc.hc_mult * 4, tail_mu * tc.hc_mult * 4, "yoco_slice_premix");
                 if sqrsum_valid {
-                    cuda_check(
-                        cudaMemcpyAsync(s.d_h4_sqrsum as *mut c_void, s.d_h4_sqrsum.add(off) as *const c_void, tail_mu * 4, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-                        "yoco_slice_sqrsum",
-                    );
+                    slice_in_place(s.d_h4_sqrsum as *mut u8, off * 4, tail_mu * 4, "yoco_slice_sqrsum");
                 }
-                cuda_check(
-                    cudaMemcpyAsync(s.d_slot_ids as *mut c_void, s.d_slot_ids.add(off) as *const c_void, tail_mu * 4, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-                    "yoco_slice_slots",
-                );
-                cuda_check(
-                    cudaMemcpyAsync(s.d_positions as *mut c_void, s.d_positions.add(off) as *const c_void, tail_mu * 4, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-                    "yoco_slice_pos",
-                );
-                cuda_check(
-                    cudaMemcpyAsync(s.d_kv_win as *mut c_void, s.d_kv_win.add(off * tc.head_dim) as *const c_void, tail_mu * tc.head_dim * 2, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-                    "yoco_slice_kvwin",
-                );
+                slice_in_place(s.d_slot_ids as *mut u8, off * 4, tail_mu * 4, "yoco_slice_slots");
+                slice_in_place(s.d_positions as *mut u8, off * 4, tail_mu * 4, "yoco_slice_pos");
+                slice_in_place(s.d_kv_win as *mut u8, off * tc.head_dim * 2, tail_mu * tc.head_dim * 2, "yoco_slice_kvwin");
                 if enable_lora {
-                    cuda_check(
-                        cudaMemcpyAsync(s.d_lora_rows as *mut c_void, s.d_lora_rows.add(off) as *const c_void, tail_mu, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-                        "yoco_slice_lora_rows",
-                    );
+                    slice_in_place(s.d_lora_rows as *mut u8, off, tail_mu, "yoco_slice_lora_rows");
                 }
                 let cand_k = tc.candidate_topk_blocks;
                 if cand_k > 0 {
-                    cuda_check(
-                        cudaMemcpyAsync(s.d_cand_blocks as *mut c_void, s.d_cand_blocks.add(off * cand_k) as *const c_void, tail_mu * cand_k * 4, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
-                        "yoco_slice_cand_blocks",
-                    );
+                    slice_in_place(s.d_cand_blocks as *mut u8, off * cand_k * 4, tail_mu * cand_k * 4, "yoco_slice_cand_blocks");
                 }
                 m = tail_mu as i32;
                 mu = tail_mu;
@@ -2732,12 +3544,18 @@ fn emit_40_layers_and_head(
 
             // ---- 0b. Capture DSpark 4-stream mHC mean taps before layers 37, 38, 39 ----
             if has_dspark && lid >= 37 && lid <= 39 {
-                assert!(mu <= s.max_m.min(1024), "40L batch {} exceeds d_batch_taps capacity", mu);
+                let tap_cap = s.max_m.min(1024);
+                let tap_mu = if ced_active && mu > tc.sliding_window {
+                    tc.sliding_window
+                } else {
+                    mu.min(tap_cap)
+                };
+                let tap_row_off = mu - tap_mu;
                 cuda_check(
                     mz_capture_mhc_mean_tap_bf16(
-                        h4_cur as *const c_void,
+                        h4_cur.add(tap_row_off * tc.hc_mult * tc.hidden_size) as *const c_void,
                         s.d_batch_taps as *mut c_void,
-                        m, (lid - 37) as i32, h, stream,
+                        tap_mu as i32, (lid - 37) as i32, h, stream,
                     ),
                     "capture_mhc_tap",
                 );
@@ -2796,9 +3614,9 @@ fn emit_40_layers_and_head(
                         if let Some(qkv) = ll.qkv {
                             cuda_check(
                                 mz_lora_add_qkv_bf16(
-                                    x_for_fp8, qkv.a_qkv_t as *const c_void,
+                                    cublas, x_for_fp8, qkv.a_qkv_t as *const c_void,
                                     qkv.b_q as *const c_void, qkv.b_kv as *const c_void,
-                                    s.d_lora_rows as *const u8, s.d_lora_part,
+                                    d_lora_cur as *const u8, s.d_lora_part, s.d_deq_scratch as *mut c_void,
                                     s.d_qr as *mut c_void, s.d_kv_win as *mut c_void,
                                     m, qkv.k, qkv.rq, qkv.rkv, qkv.nq, qkv.nkv, stream,
                                 ),
@@ -2808,8 +3626,8 @@ fn emit_40_layers_and_head(
                             if let Some(qa) = ll.wq_a {
                                 cuda_check(
                                     mz_lora_add_bf16(
-                                        x_for_fp8, qa.a_t as *const c_void, qa.b as *const c_void,
-                                        s.d_lora_rows as *const u8, s.d_lora_part,
+                                        cublas, x_for_fp8, qa.a_t as *const c_void, qa.b as *const c_void,
+                                        d_lora_cur as *const u8, s.d_lora_part, s.d_deq_scratch as *mut c_void,
                                         s.d_qr as *mut c_void, m, qa.k, qa.r, qa.n, 0, stream,
                                     ),
                                     "lora_wq_a",
@@ -2818,19 +3636,19 @@ fn emit_40_layers_and_head(
                             if let Some(kv) = ll.wkv {
                                 cuda_check(
                                     mz_lora_add_bf16(
-                                        x_for_fp8, kv.a_t as *const c_void, kv.b as *const c_void,
-                                        s.d_lora_rows as *const u8, s.d_lora_part,
+                                        cublas, x_for_fp8, kv.a_t as *const c_void, kv.b as *const c_void,
+                                        d_lora_cur as *const u8, s.d_lora_part, s.d_deq_scratch as *mut c_void,
                                         s.d_kv_win as *mut c_void, m, kv.k, kv.r, kv.n, 0, stream,
                                     ),
                                     "lora_wkv",
                                 );
                             }
                         }
-                    } else if let Some(qa) = ll.wq_a {
+                    } else if let Some(qa) = ll.wq_a_view() {
                         cuda_check(
                             mz_lora_add_bf16(
-                                x_for_fp8, qa.a_t as *const c_void, qa.b as *const c_void,
-                                s.d_lora_rows as *const u8, s.d_lora_part,
+                                cublas, x_for_fp8, qa.a_t as *const c_void, qa.b as *const c_void,
+                                d_lora_cur as *const u8, s.d_lora_part, s.d_deq_scratch as *mut c_void,
                                 s.d_qr as *mut c_void, m, qa.k, qa.r, qa.n, 0, stream,
                             ),
                             "lora_l20_wq_a",
@@ -2881,8 +3699,8 @@ fn emit_40_layers_and_head(
                     if let Some(qb) = ll.wq_b {
                         cuda_check(
                             mz_lora_add_bf16(
-                                s.d_qr as *const c_void, qb.a_t as *const c_void, qb.b as *const c_void,
-                                s.d_lora_rows as *const u8, s.d_lora_part,
+                                cublas, s.d_qr as *const c_void, qb.a_t as *const c_void, qb.b as *const c_void,
+                                d_lora_cur as *const u8, s.d_lora_part, s.d_deq_scratch as *mut c_void,
                                 s.d_q as *mut c_void, m, qb.k, qb.r, qb.n, 0, stream,
                             ),
                             "lora_wq_b",
@@ -2896,7 +3714,7 @@ fn emit_40_layers_and_head(
             if l20_fused_tail {
                 // d_kv_win ALREADY norm'd + RoPE'd + QDQ'd -> apply RoPE to Q ONLY!
                 cuda_check(
-                    mz_apply_rope_yarn_bf16(s.d_q as *mut c_void, s.d_positions, freqs, m, h_local, head_dim, rope_dim, 0, stream),
+                    mz_apply_rope_yarn_bf16(s.d_q as *mut c_void, d_pos_cur, freqs, m, h_local, head_dim, rope_dim, 0, stream),
                     "l20_tail_rope_q",
                 );
             } else {
@@ -2905,8 +3723,8 @@ fn emit_40_layers_and_head(
                         s.d_q as *mut c_void,
                         s.d_kv_win as *mut c_void,
                         lw.kv_norm as *const c_void,
-                        s.d_slot_ids,
-                        s.d_positions,
+                        d_slots_cur,
+                        d_pos_cur,
                         freqs,
                         s.win_ring as *mut c_void,
                         m, h_local, lid as i32, tc.num_hidden_layers as i32,
@@ -2981,6 +3799,7 @@ fn emit_40_layers_and_head(
                         );
                     }
                     if !skip_idx {
+                        ced_topk_off = 0;
                         if !fused_wqb_idx {
                             cuda_check(
                                 mz_fp8_linear_bf16(
@@ -2992,7 +3811,7 @@ fn emit_40_layers_and_head(
                             );
                         }
                         cuda_check(
-                            mz_apply_rope_yarn_bf16(s.d_iq as *mut c_void, s.d_positions, w.inv_freqs_comp, m, tc.index_n_heads as i32, tc.index_head_dim as i32, rope_dim, 0, stream),
+                            mz_apply_rope_yarn_bf16(s.d_iq as *mut c_void, d_pos_cur, w.inv_freqs_comp, m, tc.index_n_heads as i32, tc.index_head_dim as i32, rope_dim, 0, stream),
                             "idx.rope_q",
                         );
                         cuda_check(mz_act_quant_dequant_fp4_bf16(s.d_iq as *mut c_void, m, (tc.index_n_heads * tc.index_head_dim) as i32, 32, 0, stream), "idx.q fp4");
@@ -3013,7 +3832,7 @@ fn emit_40_layers_and_head(
                             let r_cnt = ((rank + 1) * q_rows).min(m) - r_start;
                             let rs = r_start as usize;
                             let cb_ptr = if is_cand_src != 0 || use_cand_mask != 0 {
-                                s.d_cand_blocks.add(rs * cand_k)
+                                d_cand_cur.add(rs * cand_k)
                             } else {
                                 std::ptr::null_mut()
                             };
@@ -3025,8 +3844,8 @@ fn emit_40_layers_and_head(
                                         s.index_k as *const c_void, s.index_k_host as *const c_void, GPU_IK_BLOCKS as i32,
                                         s.ik_bbox_gpu as *const c_void, s.ik_bbox_host as *const c_void, s.ik_bbox_valid, s.ik_bbox_valid_host,
                                         s.d_kv_block_table,
-                                        s.d_slot_ids.add(rs),
-                                        s.d_positions.add(rs),
+                                        d_slots_cur.add(rs),
+                                        d_pos_cur.add(rs),
                                         s.d_idx_scores, s.max_idx_score_floats,
                                         s.d_topk_kv.add(rs * tc.index_topk),
                                         cb_ptr,
@@ -3063,7 +3882,7 @@ fn emit_40_layers_and_head(
                                         rank,
                                         p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(),
                                         p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
-                                        s.d_cand_blocks as *mut u32,
+                                        d_cand_cur as *mut u32,
                                         q_rows * (cand_k as i32),
                                         stream,
                                     )
@@ -3072,7 +3891,7 @@ fn emit_40_layers_and_head(
                                         rank,
                                         p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(),
                                         p2p.f1_ptrs.as_ptr(), s.d_seq_counter,
-                                        s.d_cand_blocks as *mut u32,
+                                        d_cand_cur as *mut u32,
                                         q_rows * (cand_k as i32),
                                         stream,
                                     )
@@ -3087,8 +3906,8 @@ fn emit_40_layers_and_head(
                                     s.index_k as *const c_void, s.index_k_host as *const c_void, GPU_IK_BLOCKS as i32,
                                     s.ik_bbox_gpu as *const c_void, s.ik_bbox_host as *const c_void, s.ik_bbox_valid, s.ik_bbox_valid_host,
                                     s.d_kv_block_table,
-                                    s.d_slot_ids, s.d_positions, s.d_idx_scores, s.max_idx_score_floats,
-                                    s.d_topk_kv, s.d_cand_blocks,
+                                    d_slots_cur, d_pos_cur, s.d_idx_scores, s.max_idx_score_floats,
+                                    s.d_topk_kv, d_cand_cur,
                                     m, kv_src_idx, s.max_comp_len as i32, s.max_kv_blocks as i32,
                                     c_len_bound, ratio, tc.index_topk as i32,
                                     is_cand_src, use_cand_mask, tc.candidate_topk_blocks as i32, tc.candidate_block_size as i32, stream,
@@ -3138,6 +3957,11 @@ fn emit_40_layers_and_head(
             } else {
                 base_ctx_bucket
             };
+            let swa_min_pos = if ced_active && lid >= 21 {
+                ced_start_pos + ced_meta_off as i32
+            } else {
+                0
+            };
             cuda_check(
                 mz_csa2_flash_attn_bf16(
                     s.d_q as *const c_void,
@@ -3147,15 +3971,15 @@ fn emit_40_layers_and_head(
                     if ratio > 0 && (in_graph || has_host_kv) { s.comp_kv_host as *const c_void } else { std::ptr::null() },
                     GPU_COMP_BLOCKS as i32,
                     if ratio > 0 { s.d_kv_block_table } else { std::ptr::null() },
-                    if ratio > 0 && !skip_idx { s.d_topk_kv as *const i32 } else { std::ptr::null() },
+                    if ratio > 0 && !skip_idx { s.d_topk_kv.add(ced_topk_off * tc.index_topk) as *const i32 } else { std::ptr::null() },
                     lw.attn_sink,
-                    s.d_slot_ids, s.d_positions, freqs,
+                    d_slots_cur, d_pos_cur, freqs,
                     s.d_attn_out as *mut c_void,
                     s.d_deq_scratch as *mut c_void,
                     std::ptr::null(), 0,
                     m, h_local, lid as i32, tc.num_hidden_layers as i32,
                     kv_src_idx, s.max_comp_len as i32, s.max_kv_blocks as i32, ratio, tc.index_topk as i32,
-                    tc.sliding_window as i32, ctx_bucket, eff_single_slot, single_c_len, stream,
+                    tc.sliding_window as i32, swa_min_pos, ctx_bucket, eff_single_slot, single_c_len, stream,
                 ),
                 "csa2_flash_attn",
             );
@@ -3163,7 +3987,7 @@ fn emit_40_layers_and_head(
 
             if fused_commit == 0 {
                 cuda_check(
-                    mz_kv_win_commit_bf16(s.d_kv_win as *const c_void, s.d_slot_ids, s.d_positions, s.win_ring as *mut c_void, m, lid as i32, tc.num_hidden_layers as i32, stream),
+                    mz_kv_win_commit_bf16(s.d_kv_win as *const c_void, d_slots_cur, d_pos_cur, s.win_ring as *mut c_void, m, lid as i32, tc.num_hidden_layers as i32, stream),
                     "kv_win_commit",
                 );
             }
@@ -3215,8 +4039,8 @@ fn emit_40_layers_and_head(
                     if let Some(ob) = ll.wo_b {
                         cuda_check(
                             mz_lora_add_bf16(
-                                s.d_wo_mid as *const c_void, ob.a_t as *const c_void, ob.b as *const c_void,
-                                s.d_lora_rows as *const u8, s.d_lora_part,
+                                cublas, s.d_wo_mid as *const c_void, ob.a_t as *const c_void, ob.b as *const c_void,
+                                d_lora_cur as *const u8, s.d_lora_part, s.d_deq_scratch as *mut c_void,
                                 s.d_attn_partial as *mut c_void, m, ob.k, ob.r, ob.n, 0, stream,
                             ),
                             "lora_wo_b",
@@ -3302,6 +4126,15 @@ fn emit_40_layers_and_head(
             let can_fuse_next_attn = next_lid < num_run_layers
                 && !(use_engram && cfg.engram_idx(next_lid).is_some())
                 && !(next_lid == 20 && (yoco_encoder_only || (yoco_tail_slice > 0 && yoco_tail_slice < mu)));
+            // Conical Early Drop (CED): for L21..L38, drop tokens outside the exact SWA-128 receptive cone
+            // of the final 128 tokens (`keep(L) = 128 + (39 - L) * 127`) with ZERO memory copies!
+            let ced_drop = if ced_active && lid >= 21 && next_lid < num_run_layers {
+                let next_keep = tc.sliding_window + (tc.num_hidden_layers - 1 - next_lid) * (tc.sliding_window - 1);
+                mu.saturating_sub(next_keep)
+            } else {
+                0
+            };
+            let next_m = (mu - ced_drop) as i32;
 
             if !exact && m <= 192 {
                 let side_deq = s.d_deq_scratch.add(20_000_000) as *mut c_void;
@@ -3334,8 +4167,8 @@ fn emit_40_layers_and_head(
                         if let Some(sw2) = ll.shared_w2 {
                             cuda_check(
                                 mz_lora_add_bf16(
-                                    s.d_shared_act as *const c_void, sw2.a_t as *const c_void, sw2.b as *const c_void,
-                                    s.d_lora_rows as *const u8, s.d_lora_part,
+                                    side_cublas, s.d_shared_act as *const c_void, sw2.a_t as *const c_void, sw2.b as *const c_void,
+                                    d_lora_cur as *const u8, s.d_lora_part, side_deq,
                                     s.d_moe_accum_f32 as *mut c_void, m, sw2.k, sw2.r, sw2.n, 1, side_stream,
                                 ),
                                 "lora_shared_w2_side",
@@ -3374,7 +4207,7 @@ fn emit_40_layers_and_head(
                 pmark!("mxfp4_w1w3_plus_shared");
 
                 // Fork mHC FFN Sinkhorn-20 onto side_stream behind MXFP4 W2 when using Fused P2P-mHC!
-                let fuse_ffn_p2p_mhc = fuse_p2p_mhc && can_fuse_next_attn;
+                let fuse_ffn_p2p_mhc = fuse_p2p_mhc && can_fuse_next_attn && ced_drop == 0;
                 if fuse_ffn_p2p_mhc {
                     cuda_check(cudaEventRecord(ev_fork, stream), "ev_fork ffn_mhc");
                     cuda_check(cudaStreamWaitEvent(side_stream, ev_fork, 0), "wait_fork ffn_mhc");
@@ -3456,11 +4289,14 @@ fn emit_40_layers_and_head(
                     if can_fuse_next_attn {
                         cuda_check(
                             mz_mhc_post_combine_pre_rmsnorm_bf16(
-                                h4_cur as *const c_void, s.d_sub_out as *const c_void,
-                                s.d_post_mix, s.d_comb_mix,
-                                s.d_pre_mix, w.layers[next_lid].attn_norm as *const c_void,
+                                h4_cur.add(ced_drop * tc.hc_mult * tc.hidden_size) as *const c_void,
+                                s.d_sub_out.add(ced_drop * tc.hidden_size) as *const c_void,
+                                s.d_post_mix.add(ced_drop * tc.hc_mult),
+                                s.d_comb_mix.add(ced_drop * tc.hc_mult * tc.hc_mult),
+                                s.d_pre_mix.add(ced_drop * tc.hc_mult),
+                                w.layers[next_lid].attn_norm as *const c_void,
                                 h4_nxt as *mut c_void, s.d_x_norm as *mut c_void, s.d_h4_sqrsum,
-                                m, h, tc.rms_norm_eps, stream,
+                                next_m, h, tc.rms_norm_eps, stream,
                             ),
                             "mhc_ffn_post_next_pre",
                         );
@@ -3469,8 +4305,11 @@ fn emit_40_layers_and_head(
                     } else {
                         cuda_check(
                             mz_mhc_post_combine_bf16(
-                                h4_cur as *const c_void, s.d_sub_out as *const c_void,
-                                s.d_post_mix, s.d_comb_mix, h4_nxt as *mut c_void, s.d_h4_sqrsum, m, h, stream,
+                                h4_cur.add(ced_drop * tc.hc_mult * tc.hidden_size) as *const c_void,
+                                s.d_sub_out.add(ced_drop * tc.hidden_size) as *const c_void,
+                                s.d_post_mix.add(ced_drop * tc.hc_mult),
+                                s.d_comb_mix.add(ced_drop * tc.hc_mult * tc.hc_mult),
+                                h4_nxt as *mut c_void, s.d_h4_sqrsum, next_m, h, stream,
                             ),
                             "mhc_ffn_post",
                         );
@@ -3548,8 +4387,8 @@ fn emit_40_layers_and_head(
                         if let Some(sw2) = ll.shared_w2 {
                             cuda_check(
                                 mz_lora_add_bf16(
-                                    s.d_shared_act as *const c_void, sw2.a_t as *const c_void, sw2.b as *const c_void,
-                                    s.d_lora_rows as *const u8, s.d_lora_part,
+                                    cublas, s.d_shared_act as *const c_void, sw2.a_t as *const c_void, sw2.b as *const c_void,
+                                    d_lora_cur as *const u8, s.d_lora_part, s.d_deq_scratch as *mut c_void,
                                     s.d_moe_accum_f32 as *mut c_void, m, sw2.k, sw2.r, sw2.n, 1, stream,
                                 ),
                                 "lora_shared_w2",
@@ -3609,11 +4448,14 @@ fn emit_40_layers_and_head(
                 if can_fuse_next_attn {
                     cuda_check(
                         mz_mhc_post_combine_pre_rmsnorm_bf16(
-                            h4_cur as *const c_void, s.d_sub_out as *const c_void,
-                            s.d_post_mix, s.d_comb_mix,
-                            s.d_pre_mix, w.layers[next_lid].attn_norm as *const c_void,
+                            h4_cur.add(ced_drop * tc.hc_mult * tc.hidden_size) as *const c_void,
+                            s.d_sub_out.add(ced_drop * tc.hidden_size) as *const c_void,
+                            s.d_post_mix.add(ced_drop * tc.hc_mult),
+                            s.d_comb_mix.add(ced_drop * tc.hc_mult * tc.hc_mult),
+                            s.d_pre_mix.add(ced_drop * tc.hc_mult),
+                            w.layers[next_lid].attn_norm as *const c_void,
                             h4_nxt as *mut c_void, s.d_x_norm as *mut c_void, s.d_h4_sqrsum,
-                            m, h, tc.rms_norm_eps, stream,
+                            next_m, h, tc.rms_norm_eps, stream,
                         ),
                         "mhc_ffn_post_next_pre",
                     );
@@ -3622,8 +4464,11 @@ fn emit_40_layers_and_head(
                 } else {
                     cuda_check(
                         mz_mhc_post_combine_bf16(
-                            h4_cur as *const c_void, s.d_sub_out as *const c_void,
-                            s.d_post_mix, s.d_comb_mix, h4_nxt as *mut c_void, s.d_h4_sqrsum, m, h, stream,
+                            h4_cur.add(ced_drop * tc.hc_mult * tc.hidden_size) as *const c_void,
+                            s.d_sub_out.add(ced_drop * tc.hidden_size) as *const c_void,
+                            s.d_post_mix.add(ced_drop * tc.hc_mult),
+                            s.d_comb_mix.add(ced_drop * tc.hc_mult * tc.hc_mult),
+                            h4_nxt as *mut c_void, s.d_h4_sqrsum, next_m, h, stream,
                         ),
                         "mhc_ffn_post",
                     );
@@ -3633,6 +4478,12 @@ fn emit_40_layers_and_head(
             }
             sqrsum_valid = true;
             std::mem::swap(&mut h4_cur, &mut h4_nxt);
+            if ced_drop > 0 {
+                ced_meta_off += ced_drop;
+                ced_topk_off += ced_drop;
+                mu -= ced_drop;
+                m = mu as i32;
+            }
         }
 
         if head_mode == HeadMode::None {
@@ -4230,7 +5081,7 @@ fn emit_dspark_3layers_and_markov(
             "dspark_lm_head",
         );
 
-        // ---- 4. K-Step Sequential Markov-256 + 4-GPU Butterfly P2P Argmax (0 host syncs!) ----
+        // ---- 4. K-Step Sequential Markov-256 + Coupled Gumbel-Max + 4-GPU P2P Argmax (0 host syncs!) ----
         for step_j in 0..k {
             cuda_check(
                 mz_dspark_markov_step_p2p_argmax(
@@ -4240,6 +5091,9 @@ fn emit_dspark_3layers_and_markov(
                     s.d_dspark_prev_toks,
                     dsp.markov_embed as *const c_void,
                     dsp.markov_head as *const c_void,
+                    s.d_dspark_seeds as *const u64,
+                    s.d_dspark_base_pos as *const i32,
+                    s.d_dspark_temps as *const f32,
                     s.d_deq_scratch as *mut c_void,
                     s.d_argmax_part as *mut c_void,
                     s.d_argmax_local as *mut c_void,
@@ -4507,7 +5361,7 @@ fn run_gpu_forward_step(
                     1 => 300,
                     _ => s.max_comp_len as i32,
                 };
-                emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, None, None, m, cap_max_pos, -1, true, inp.use_engram, inp.exact_fp8_act, false, 0, inp.head_mode, 0, true, false, inp.has_lora_rows, false, None);
+                emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, None, None, m, cap_max_pos, -1, true, inp.use_engram, inp.exact_fp8_act, false, 0, 0, inp.head_mode, 0, true, false, inp.has_lora_rows, false, None);
                 let mut graph: CudaGraph = std::ptr::null_mut();
                 cuda_check(cudaStreamEndCapture(stream, &mut graph), "endCapture");
                 let mut ge: CudaGraphExec = std::ptr::null_mut();
@@ -4524,7 +5378,7 @@ fn run_gpu_forward_step(
             if let Some(exec) = exec_opt {
                 cuda_check(cudaGraphLaunch(exec, stream), "cudaGraphLaunch");
             } else {
-                emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, Some(tbo), None, m, inp.batch_max_pos, inp.single_slot, false, inp.use_engram, inp.exact_fp8_act, false, 0, inp.head_mode, 0, inp.has_host_kv, inp.has_img_tokens, inp.has_lora_rows, pipe_gpu_embed, None);
+                emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, Some(tbo), None, m, inp.batch_max_pos, inp.single_slot, false, inp.use_engram, inp.exact_fp8_act, false, 0, 0, inp.head_mode, 0, inp.has_host_kv, inp.has_img_tokens, inp.has_lora_rows, pipe_gpu_embed, None);
             }
         } else {
             let ectx = AsyncEngramCtx {
@@ -4538,7 +5392,12 @@ fn run_gpu_forward_step(
                 async_l14_only,
             };
             let ectx_opt = if async_gather || async_l14_only { Some(&ectx) } else { None };
-            emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, Some(tbo), ectx_opt, m, inp.batch_max_pos, inp.single_slot, false, inp.use_engram, inp.exact_fp8_act, inp.yoco_encoder_only, inp.yoco_tail_slice, inp.head_mode, inp.head_rows.len() as i32, inp.has_host_kv, inp.has_img_tokens, inp.has_lora_rows, pipe_gpu_embed, prof_opt.as_mut());
+            let ced_start_pos = if inp.yoco_tail_slice > 0 {
+                (inp.batch_max_pos + 1 - inp.yoco_tail_slice as i32).max(0)
+            } else {
+                0
+            };
+            emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, Some(tbo), ectx_opt, m, inp.batch_max_pos, inp.single_slot, false, inp.use_engram, inp.exact_fp8_act, inp.yoco_encoder_only, inp.yoco_tail_slice, ced_start_pos, inp.head_mode, inp.head_rows.len() as i32, inp.has_host_kv, inp.has_img_tokens, inp.has_lora_rows, pipe_gpu_embed, prof_opt.as_mut());
         }
         if let Some(p) = prof_opt {
             p.finish_and_print(w.rank, m, inp.yoco_encoder_only);
@@ -4827,11 +5686,17 @@ fn run_gpu_dspark_draft(
         let h_dsp_wstart = s.h_slot_ids.add(576);
         let h_dsp_wcnt = s.h_slot_ids.add(640);
         let h_dsp_prev = s.h_slot_ids.add(704);
+        let h_dsp_base_pos = s.h_slot_ids.add(768);
+        let h_dsp_temps = s.h_slot_ids.add(832) as *mut f32;
+        let h_dsp_seeds = s.h_slot_ids.add(896) as *mut u64; // 896 * 4 = 3584 (8-byte aligned!)
         let h_dsp_pos = s.h_positions.add(512);
         std::ptr::copy_nonoverlapping(inp.slot_ids.as_ptr(), h_dsp_slot, bu);
         std::ptr::copy_nonoverlapping(inp.win_start.as_ptr(), h_dsp_wstart, bu);
         std::ptr::copy_nonoverlapping(inp.win_count.as_ptr(), h_dsp_wcnt, bu);
         std::ptr::copy_nonoverlapping(inp.prev_toks.as_ptr(), h_dsp_prev, bu);
+        std::ptr::copy_nonoverlapping(inp.base_pos.as_ptr(), h_dsp_base_pos, bu);
+        std::ptr::copy_nonoverlapping(inp.temps.as_ptr(), h_dsp_temps, bu);
+        std::ptr::copy_nonoverlapping(inp.seeds.as_ptr(), h_dsp_seeds, bu);
         std::ptr::copy_nonoverlapping(inp.draft_positions.as_ptr(), h_dsp_pos, m_d);
         // MoNaiZi v11.0 5x-Less-H2D: copy ONLY [B, H] root token embeddings + GPU-side noise scatter!
         std::ptr::copy_nonoverlapping(inp.embed_bf16.as_ptr(), s.h_embed, bu * tc.hidden_size);
@@ -4850,6 +5715,18 @@ fn run_gpu_dspark_draft(
         cuda_check(
             cudaMemcpyAsync(s.d_dspark_prev_toks as *mut c_void, h_dsp_prev as *const c_void, bu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
             "h2d dsp prev",
+        );
+        cuda_check(
+            cudaMemcpyAsync(s.d_dspark_base_pos as *mut c_void, h_dsp_base_pos as *const c_void, bu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
+            "h2d dsp base_pos",
+        );
+        cuda_check(
+            cudaMemcpyAsync(s.d_dspark_temps as *mut c_void, h_dsp_temps as *const c_void, bu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
+            "h2d dsp temps",
+        );
+        cuda_check(
+            cudaMemcpyAsync(s.d_dspark_seeds as *mut c_void, h_dsp_seeds as *const c_void, bu * 8, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
+            "h2d dsp seeds",
         );
         cuda_check(
             cudaMemcpyAsync(s.d_positions as *mut c_void, h_dsp_pos as *const c_void, m_d * 4, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
@@ -5096,6 +5973,7 @@ impl MoNaiZiEngine {
         let noise_embed_host = Arc::new(embed_host[noise_t * h_emb..(noise_t + 1) * h_emb].to_vec());
 
         eprintln!("[MoNaiZi] Spawning 4 parallel Asymmetric TP4 GPU loaders (NI=[608,480,608,608], Vocab=[35328,23808,35072,35072], 1M Hybrid KV={}blks [GPU:{}/{} + 22.75GiB UVA = 26.84M tok!], 2MiB Big-Page Slabs, DSpark={})...", kv_pool.total_blocks, GPU_COMP_BLOCKS, GPU_IK_BLOCKS, has_dspark);
+        let load_barrier = Arc::new(Barrier::new(WORLD_SIZE));
         let mut workers = Vec::with_capacity(WORLD_SIZE);
         for rank in 0..WORLD_SIZE {
             let store_c = Arc::clone(&store);
@@ -5105,6 +5983,7 @@ impl MoNaiZiEngine {
             let host_kv_c = Arc::clone(&host_kv_pool);
             let coord_c = Arc::clone(&coord);
             let init_b = Arc::clone(&init_barrier);
+            let load_b = Arc::clone(&load_barrier);
             let done_b = Arc::clone(&step_done);
             let lshards = Arc::clone(&logits_shards);
             let aglobal = Arc::clone(&argmax_global_out);
@@ -5116,7 +5995,8 @@ impl MoNaiZiEngine {
                 .name(format!("monaizi-gpu{}", rank))
                 .spawn(move || {
                     pin_thread_to_gpu_numa(rank);
-                    let mut weights = load_gpu_weights(store_c, lora_c.as_deref(), &cfg_c, rank, WORLD_SIZE, has_dspark)
+                    let worker_b = Arc::clone(&load_b);
+                    let mut weights = load_gpu_weights(store_c, lora_c.as_deref(), &cfg_c, rank, WORLD_SIZE, has_dspark, load_b)
                         .expect("Failed loading GPU weights");
                     let scratch = GpuScratch::alloc(&cfg_c, max_m, max_slots, max_comp_len, weights.vocab_local, weights.ni_local, has_lora, &host_kv_c);
                     cuda_check(
@@ -5894,6 +6774,10 @@ impl MoNaiZiEngine {
                             WorkerCommand::RestoreSlotKvFromDdr4 {
                                 slot_id, dst_blocks, blob, staging,
                             } => {
+                                // Phase 4B: Coalesced Pinned H2D DMA Restore (mirrors OffloadSlotKvToDdr4):
+                                // rank 0 packs contiguous GPU runs + win_ring + carry + dspark into portable pinned
+                                // staging.h_embed (once) and copies Host-UVA blocks -> worker_b.wait() -> all 4 GPUs
+                                // issue coalesced pinned H2D DMA + coalesced ik_bbox_valid clears in parallel!
                                 let sl = slot_id as usize;
                                 let tc = &cfg_c.text_config;
                                 let comp_blk_bytes = KV_BLOCK_SIZE * 288;
@@ -5901,6 +6785,50 @@ impl MoNaiZiEngine {
                                 let carry_one = tc.head_dim * 2;
                                 let even_one = 4 * tc.head_dim * 2;
                                 let carry_stride = 2 * carry_one + 2 * even_one;
+                                let win_elems = tc.num_hidden_layers * tc.sliding_window * tc.head_dim;
+                                let win_bytes_len = blob.win_ring_bytes.len();
+                                let carry_total_len = blob.carry_bytes.len();
+                                let has_dspark_blob = blob.full_40l && !blob.dspark_bytes.is_empty();
+                                let d_elems = tc.sliding_window * tc.head_dim;
+                                let d_bytes_one = d_elems * 2;
+                                let dspark_total_len = if has_dspark_blob { blob.dspark_bytes.len() } else { 0 };
+
+                                let total_blks: usize = dst_blocks.iter().map(|v| v.len()).sum();
+                                let mut flat_phys: Vec<usize> = Vec::with_capacity(total_blks);
+                                for kv_s in 0..4usize {
+                                    for &phys in &dst_blocks[kv_s] {
+                                        flat_phys.push(phys as usize);
+                                    }
+                                }
+                                let build_gpu_runs = |limit: usize| -> Vec<(usize, usize, usize)> {
+                                    let mut runs = Vec::new();
+                                    let mut i = 0usize;
+                                    while i < flat_phys.len() {
+                                        let p0 = flat_phys[i];
+                                        if p0 < limit {
+                                            let mut len = 1usize;
+                                            while i + len < flat_phys.len()
+                                                && flat_phys[i + len] == p0 + len
+                                                && p0 + len < limit
+                                            {
+                                                len += 1;
+                                            }
+                                            runs.push((i, p0, len));
+                                            i += len;
+                                        } else {
+                                            i += 1;
+                                        }
+                                    }
+                                    runs
+                                };
+                                let comp_runs = build_gpu_runs(GPU_COMP_BLOCKS);
+                                let idx_runs = build_gpu_runs(GPU_IK_BLOCKS);
+                                let gpu_comp_bytes: usize = comp_runs.iter().map(|r| r.2 * comp_blk_bytes).sum();
+                                let gpu_idx_bytes: usize = idx_runs.iter().map(|r| r.2 * idx_blk_bytes).sum();
+                                let pin_cap = scratch.max_m * tc.hidden_size * 2;
+                                let total_pin_need =
+                                    gpu_comp_bytes + gpu_idx_bytes + win_bytes_len + carry_total_len + dspark_total_len;
+
                                 unsafe {
                                     cuda_check(
                                         cudaMemcpyAsync(
@@ -5912,49 +6840,17 @@ impl MoNaiZiEngine {
                                         ),
                                         "ddr4 restore kv_block_table",
                                     );
-                                    let mut bi = 0usize;
-                                    for kv_s in 0..4usize {
-                                        for &phys in &dst_blocks[kv_s] {
-                                            let p = phys as usize;
-                                            if p < GPU_COMP_BLOCKS {
-                                                cuda_check(
-                                                    cudaMemcpyAsync(
-                                                        scratch.comp_kv.add(p * comp_blk_bytes) as *mut c_void,
-                                                        blob.comp_kv_bytes.as_ptr().add(bi * comp_blk_bytes) as *const c_void,
-                                                        comp_blk_bytes,
-                                                        CUDA_MEMCPY_HOST_TO_DEVICE,
-                                                        stream,
-                                                    ),
-                                                    "ddr4 h2d comp_kv",
-                                                );
-                                            } else if rank == 0 {
+                                    // Copy Host-UVA blocks once on rank 0
+                                    if rank == 0 {
+                                        for (bi, &p) in flat_phys.iter().enumerate() {
+                                            if p >= GPU_COMP_BLOCKS {
                                                 std::ptr::copy_nonoverlapping(
                                                     blob.comp_kv_bytes.as_ptr().add(bi * comp_blk_bytes),
                                                     scratch.comp_kv_host.add((p - GPU_COMP_BLOCKS) * comp_blk_bytes),
                                                     comp_blk_bytes,
                                                 );
                                             }
-                                            if p < GPU_IK_BLOCKS {
-                                                cuda_check(
-                                                    cudaMemcpyAsync(
-                                                        scratch.index_k.add(p * idx_blk_bytes) as *mut c_void,
-                                                        blob.index_k_bytes.as_ptr().add(bi * idx_blk_bytes) as *const c_void,
-                                                        idx_blk_bytes,
-                                                        CUDA_MEMCPY_HOST_TO_DEVICE,
-                                                        stream,
-                                                    ),
-                                                    "ddr4 h2d index_k",
-                                                );
-                                                cuda_check(
-                                                    cudaMemsetAsync(
-                                                        scratch.ik_bbox_valid.add(p * 8) as *mut c_void,
-                                                        0,
-                                                        8,
-                                                        stream,
-                                                    ),
-                                                    "ddr4 clear ik_bbox_valid",
-                                                );
-                                            } else if rank == 0 {
+                                            if p >= GPU_IK_BLOCKS {
                                                 std::ptr::copy_nonoverlapping(
                                                     blob.index_k_bytes.as_ptr().add(bi * idx_blk_bytes),
                                                     scratch.index_k_host.add((p - GPU_IK_BLOCKS) * idx_blk_bytes),
@@ -5966,46 +6862,210 @@ impl MoNaiZiEngine {
                                                     8,
                                                 );
                                             }
-                                            bi += 1;
                                         }
                                     }
-                                    let win_elems = tc.num_hidden_layers * tc.sliding_window * tc.head_dim;
-                                    cuda_check(
-                                        cudaMemcpyAsync(
-                                            scratch.win_ring.add(sl * win_elems) as *mut c_void,
-                                            blob.win_ring_bytes.as_ptr() as *const c_void,
-                                            blob.win_ring_bytes.len(),
-                                            CUDA_MEMCPY_HOST_TO_DEVICE,
-                                            stream,
-                                        ),
-                                        "ddr4 h2d win_ring",
-                                    );
-                                    for kv_s in 0..4usize {
-                                        let src_base = blob.carry_bytes.as_ptr().add(kv_s * carry_stride);
-                                        let c_off = (kv_s * scratch.max_slots + sl) * tc.head_dim;
-                                        let e_off = (kv_s * scratch.max_slots + sl) * 4 * tc.head_dim;
-                                        cuda_check(cudaMemcpyAsync(scratch.carry_ckv.add(c_off) as *mut c_void, src_base as *const c_void, carry_one, CUDA_MEMCPY_HOST_TO_DEVICE, stream), "ddr4 h2d c_ckv");
-                                        cuda_check(cudaMemcpyAsync(scratch.carry_cgate.add(c_off) as *mut c_void, src_base.add(carry_one) as *const c_void, carry_one, CUDA_MEMCPY_HOST_TO_DEVICE, stream), "ddr4 h2d c_cgate");
-                                        cuda_check(cudaMemcpyAsync(scratch.even_ring_ckv.add(e_off) as *mut c_void, src_base.add(2 * carry_one) as *const c_void, even_one, CUDA_MEMCPY_HOST_TO_DEVICE, stream), "ddr4 h2d e_ckv");
-                                        cuda_check(cudaMemcpyAsync(scratch.even_ring_cgate.add(e_off) as *mut c_void, src_base.add(2 * carry_one + even_one) as *const c_void, even_one, CUDA_MEMCPY_HOST_TO_DEVICE, stream), "ddr4 h2d e_cgate");
-                                    }
-                                    if blob.full_40l && !blob.dspark_bytes.is_empty() {
-                                        let d_elems = tc.sliding_window * tc.head_dim;
-                                        let d_bytes_one = d_elems * 2;
-                                        for ml in 0..3 {
+
+                                    if total_pin_need <= pin_cap {
+                                        let pin_ptr = staging.h_embed as *mut u8;
+                                        let comp_po_base = 0usize;
+                                        let idx_po_base = comp_po_base + gpu_comp_bytes;
+                                        let win_po = idx_po_base + gpu_idx_bytes;
+                                        let carry_po = win_po + win_bytes_len;
+                                        let dspark_po = carry_po + carry_total_len;
+
+                                        if rank == 0 {
+                                            let mut po = comp_po_base;
+                                            for &(bi0, _, rlen) in &comp_runs {
+                                                let nbytes = rlen * comp_blk_bytes;
+                                                std::ptr::copy_nonoverlapping(
+                                                    blob.comp_kv_bytes.as_ptr().add(bi0 * comp_blk_bytes),
+                                                    pin_ptr.add(po),
+                                                    nbytes,
+                                                );
+                                                po += nbytes;
+                                            }
+                                            po = idx_po_base;
+                                            for &(bi0, _, rlen) in &idx_runs {
+                                                let nbytes = rlen * idx_blk_bytes;
+                                                std::ptr::copy_nonoverlapping(
+                                                    blob.index_k_bytes.as_ptr().add(bi0 * idx_blk_bytes),
+                                                    pin_ptr.add(po),
+                                                    nbytes,
+                                                );
+                                                po += nbytes;
+                                            }
+                                            if win_bytes_len > 0 {
+                                                std::ptr::copy_nonoverlapping(
+                                                    blob.win_ring_bytes.as_ptr(),
+                                                    pin_ptr.add(win_po),
+                                                    win_bytes_len,
+                                                );
+                                            }
+                                            if carry_total_len > 0 {
+                                                std::ptr::copy_nonoverlapping(
+                                                    blob.carry_bytes.as_ptr(),
+                                                    pin_ptr.add(carry_po),
+                                                    carry_total_len,
+                                                );
+                                            }
+                                            if dspark_total_len > 0 {
+                                                std::ptr::copy_nonoverlapping(
+                                                    blob.dspark_bytes.as_ptr(),
+                                                    pin_ptr.add(dspark_po),
+                                                    dspark_total_len,
+                                                );
+                                            }
+                                        }
+                                        // All 4 ranks wait until rank 0 finishes packing portable pinned staging buffer
+                                        worker_b.wait();
+
+                                        let mut po = comp_po_base;
+                                        for &(_, p0, rlen) in &comp_runs {
+                                            let nbytes = rlen * comp_blk_bytes;
                                             cuda_check(
                                                 cudaMemcpyAsync(
-                                                    scratch.dspark_win_kv[ml].add(sl * d_elems) as *mut c_void,
-                                                    blob.dspark_bytes.as_ptr().add(ml * d_bytes_one) as *const c_void,
-                                                    d_bytes_one,
+                                                    scratch.comp_kv.add(p0 * comp_blk_bytes) as *mut c_void,
+                                                    pin_ptr.add(po) as *const c_void,
+                                                    nbytes,
                                                     CUDA_MEMCPY_HOST_TO_DEVICE,
                                                     stream,
                                                 ),
-                                                "ddr4 h2d dspark_win",
+                                                "ddr4 pin h2d comp_kv",
+                                            );
+                                            po += nbytes;
+                                        }
+                                        po = idx_po_base;
+                                        for &(_, p0, rlen) in &idx_runs {
+                                            let nbytes = rlen * idx_blk_bytes;
+                                            cuda_check(
+                                                cudaMemcpyAsync(
+                                                    scratch.index_k.add(p0 * idx_blk_bytes) as *mut c_void,
+                                                    pin_ptr.add(po) as *const c_void,
+                                                    nbytes,
+                                                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                                                    stream,
+                                                ),
+                                                "ddr4 pin h2d index_k",
+                                            );
+                                            cuda_check(
+                                                cudaMemsetAsync(
+                                                    scratch.ik_bbox_valid.add(p0 * 8) as *mut c_void,
+                                                    0,
+                                                    rlen * 8,
+                                                    stream,
+                                                ),
+                                                "ddr4 clear ik_bbox_valid run",
+                                            );
+                                            po += nbytes;
+                                        }
+                                        if win_bytes_len > 0 {
+                                            cuda_check(
+                                                cudaMemcpyAsync(
+                                                    scratch.win_ring.add(sl * win_elems) as *mut c_void,
+                                                    pin_ptr.add(win_po) as *const c_void,
+                                                    win_bytes_len,
+                                                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                                                    stream,
+                                                ),
+                                                "ddr4 pin h2d win_ring",
                                             );
                                         }
+                                        for kv_s in 0..4usize {
+                                            let src_base = pin_ptr.add(carry_po + kv_s * carry_stride);
+                                            let c_off = (kv_s * scratch.max_slots + sl) * tc.head_dim;
+                                            let e_off = (kv_s * scratch.max_slots + sl) * 4 * tc.head_dim;
+                                            cuda_check(cudaMemcpyAsync(scratch.carry_ckv.add(c_off) as *mut c_void, src_base as *const c_void, carry_one, CUDA_MEMCPY_HOST_TO_DEVICE, stream), "ddr4 pin h2d c_ckv");
+                                            cuda_check(cudaMemcpyAsync(scratch.carry_cgate.add(c_off) as *mut c_void, src_base.add(carry_one) as *const c_void, carry_one, CUDA_MEMCPY_HOST_TO_DEVICE, stream), "ddr4 pin h2d c_cgate");
+                                            cuda_check(cudaMemcpyAsync(scratch.even_ring_ckv.add(e_off) as *mut c_void, src_base.add(2 * carry_one) as *const c_void, even_one, CUDA_MEMCPY_HOST_TO_DEVICE, stream), "ddr4 pin h2d e_ckv");
+                                            cuda_check(cudaMemcpyAsync(scratch.even_ring_cgate.add(e_off) as *mut c_void, src_base.add(2 * carry_one + even_one) as *const c_void, even_one, CUDA_MEMCPY_HOST_TO_DEVICE, stream), "ddr4 pin h2d e_cgate");
+                                        }
+                                        if has_dspark_blob {
+                                            for ml in 0..3 {
+                                                cuda_check(
+                                                    cudaMemcpyAsync(
+                                                        scratch.dspark_win_kv[ml].add(sl * d_elems) as *mut c_void,
+                                                        pin_ptr.add(dspark_po + ml * d_bytes_one) as *const c_void,
+                                                        d_bytes_one,
+                                                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                                                        stream,
+                                                    ),
+                                                    "ddr4 pin h2d dspark_win",
+                                                );
+                                            }
+                                        }
+                                        cuda_check(cudaStreamSynchronize(stream), "ddr4 pin restore sync");
+                                        // Ensure all 4 GPUs finished reading staging.h_embed before returning
+                                        worker_b.wait();
+                                    } else {
+                                        // Large-context fallback: still coalesces contiguous runs & bbox clears!
+                                        for &(bi0, p0, rlen) in &comp_runs {
+                                            cuda_check(
+                                                cudaMemcpyAsync(
+                                                    scratch.comp_kv.add(p0 * comp_blk_bytes) as *mut c_void,
+                                                    blob.comp_kv_bytes.as_ptr().add(bi0 * comp_blk_bytes) as *const c_void,
+                                                    rlen * comp_blk_bytes,
+                                                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                                                    stream,
+                                                ),
+                                                "ddr4 h2d comp_kv run",
+                                            );
+                                        }
+                                        for &(bi0, p0, rlen) in &idx_runs {
+                                            cuda_check(
+                                                cudaMemcpyAsync(
+                                                    scratch.index_k.add(p0 * idx_blk_bytes) as *mut c_void,
+                                                    blob.index_k_bytes.as_ptr().add(bi0 * idx_blk_bytes) as *const c_void,
+                                                    rlen * idx_blk_bytes,
+                                                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                                                    stream,
+                                                ),
+                                                "ddr4 h2d index_k run",
+                                            );
+                                            cuda_check(
+                                                cudaMemsetAsync(
+                                                    scratch.ik_bbox_valid.add(p0 * 8) as *mut c_void,
+                                                    0,
+                                                    rlen * 8,
+                                                    stream,
+                                                ),
+                                                "ddr4 clear ik_bbox_valid run",
+                                            );
+                                        }
+                                        cuda_check(
+                                            cudaMemcpyAsync(
+                                                scratch.win_ring.add(sl * win_elems) as *mut c_void,
+                                                blob.win_ring_bytes.as_ptr() as *const c_void,
+                                                win_bytes_len,
+                                                CUDA_MEMCPY_HOST_TO_DEVICE,
+                                                stream,
+                                            ),
+                                            "ddr4 h2d win_ring",
+                                        );
+                                        for kv_s in 0..4usize {
+                                            let src_base = blob.carry_bytes.as_ptr().add(kv_s * carry_stride);
+                                            let c_off = (kv_s * scratch.max_slots + sl) * tc.head_dim;
+                                            let e_off = (kv_s * scratch.max_slots + sl) * 4 * tc.head_dim;
+                                            cuda_check(cudaMemcpyAsync(scratch.carry_ckv.add(c_off) as *mut c_void, src_base as *const c_void, carry_one, CUDA_MEMCPY_HOST_TO_DEVICE, stream), "ddr4 h2d c_ckv");
+                                            cuda_check(cudaMemcpyAsync(scratch.carry_cgate.add(c_off) as *mut c_void, src_base.add(carry_one) as *const c_void, carry_one, CUDA_MEMCPY_HOST_TO_DEVICE, stream), "ddr4 h2d c_cgate");
+                                            cuda_check(cudaMemcpyAsync(scratch.even_ring_ckv.add(e_off) as *mut c_void, src_base.add(2 * carry_one) as *const c_void, even_one, CUDA_MEMCPY_HOST_TO_DEVICE, stream), "ddr4 h2d e_ckv");
+                                            cuda_check(cudaMemcpyAsync(scratch.even_ring_cgate.add(e_off) as *mut c_void, src_base.add(2 * carry_one + even_one) as *const c_void, even_one, CUDA_MEMCPY_HOST_TO_DEVICE, stream), "ddr4 h2d e_cgate");
+                                        }
+                                        if has_dspark_blob {
+                                            for ml in 0..3 {
+                                                cuda_check(
+                                                    cudaMemcpyAsync(
+                                                        scratch.dspark_win_kv[ml].add(sl * d_elems) as *mut c_void,
+                                                        blob.dspark_bytes.as_ptr().add(ml * d_bytes_one) as *const c_void,
+                                                        d_bytes_one,
+                                                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                                                        stream,
+                                                    ),
+                                                    "ddr4 h2d dspark_win",
+                                                );
+                                            }
+                                        }
+                                        cuda_check(cudaStreamSynchronize(stream), "ddr4 restore sync");
                                     }
-                                    cuda_check(cudaStreamSynchronize(stream), "ddr4 restore sync");
                                 }
                                 done_b.wait();
                             }
@@ -6942,7 +8002,7 @@ impl MoNaiZiEngine {
         }
     }
 
-    fn build_draft_input(&self, items: &[(i32, i32, i32)], k: usize, exact_fp8_act: bool) -> DraftDsparkInput {
+    fn build_draft_input(&self, items: &[DsparkDraftItem], k: usize, exact_fp8_act: bool) -> DraftDsparkInput {
         let tc = &self.cfg.text_config;
         let blk = tc.dspark_block_size; // 5
         let h = tc.hidden_size;
@@ -6953,17 +8013,30 @@ impl MoNaiZiEngine {
         let mut win_start = Vec::with_capacity(b);
         let mut win_count = Vec::with_capacity(b);
         let mut prev_toks = Vec::with_capacity(b);
+        let mut seeds = Vec::with_capacity(b);
+        let mut base_pos = Vec::with_capacity(b);
+        let mut temps = Vec::with_capacity(b);
         let mut draft_positions = Vec::with_capacity(b * blk);
         // MoNaiZi v11.0 5x-Less-H2D: stage ONLY B root token embeddings; GPU scatters noise_embed!
         let mut embed_bf16 = Vec::with_capacity(b * h);
         unsafe { embed_bf16.set_len(b * h); }
         let vocab_max = (tc.vocab_size - 1) as i32;
         let emb_host = &self.embed_host;
-        for (bi, &(slot_id, last_tok, anchor_pos)) in items.iter().enumerate() {
+        for (bi, item) in items.iter().enumerate() {
+            let slot_id = item.slot_id;
+            let last_tok = item.last_tok;
+            let anchor_pos = item.anchor_pos;
             slot_ids.push(slot_id);
             win_count.push((anchor_pos + 1).min(swa));
             win_start.push(if anchor_pos + 1 <= swa { 0 } else { (anchor_pos + 1) & (swa - 1) });
             prev_toks.push(last_tok);
+            seeds.push(item.seed);
+            base_pos.push(anchor_pos + 1);
+            temps.push(if item.temp > 0.01 && item.temp.is_finite() {
+                item.temp.clamp(1e-4, 4.0)
+            } else {
+                0.0
+            });
             for j in 0..blk {
                 draft_positions.push(anchor_pos + 1 + j as i32);
             }
@@ -6977,6 +8050,9 @@ impl MoNaiZiEngine {
             win_count,
             draft_positions,
             prev_toks,
+            seeds,
+            base_pos,
+            temps,
             embed_bf16,
             blk: blk as i32,
             k: k.clamp(1, blk) as i32,
@@ -6987,7 +8063,7 @@ impl MoNaiZiEngine {
 
     pub fn draft_dspark_batch_k(
         &mut self,
-        items: &[(i32, i32, i32)], // (slot_id, last_tok, anchor_pos)
+        items: &[DsparkDraftItem],
         k: usize,
         exact_fp8_act: bool,
     ) -> (Vec<i32>, f64) {
@@ -7001,9 +8077,10 @@ impl MoNaiZiEngine {
         (guard[..b * k_clamped].to_vec(), dt_ms)
     }
 
+    #[allow(dead_code)]
     pub fn draft_dspark_batch(
         &mut self,
-        items: &[(i32, i32, i32)],
+        items: &[DsparkDraftItem],
         exact_fp8_act: bool,
     ) -> (Vec<i32>, f64) {
         self.draft_dspark_batch_k(items, self.cfg.text_config.dspark_block_size, exact_fp8_act)
@@ -7015,7 +8092,7 @@ impl MoNaiZiEngine {
         &mut self,
         rollback: Vec<(i32, i32, i32, i32)>,
         seed_items: Vec<(i32, usize, Vec<i32>)>,
-        next_draft_items: Option<(&[(i32, i32, i32)], usize)>,
+        next_draft_items: Option<(&[DsparkDraftItem], usize)>,
         exact_fp8_act: bool,
     ) -> (usize, std::time::Instant) {
         let seed: Vec<SeedDsparkInput> = if self.has_dspark {
@@ -7069,7 +8146,7 @@ impl MoNaiZiEngine {
         &mut self,
         rollback: Vec<(i32, i32, i32, i32)>,
         seed_items: Vec<(i32, usize, Vec<i32>)>,
-        next_draft_items: Option<(&[(i32, i32, i32)], usize)>,
+        next_draft_items: Option<(&[DsparkDraftItem], usize)>,
         exact_fp8_act: bool,
     ) -> (Vec<i32>, f64) {
         let (out_len, t0) = self.start_post_verify_and_draft_async(rollback, seed_items, next_draft_items, exact_fp8_act);
@@ -7105,6 +8182,9 @@ impl MoNaiZiEngine {
             win_count: vec![win_count],
             draft_positions,
             prev_toks: vec![last_tok],
+            seeds: vec![0],
+            base_pos: vec![anchor_pos + 1],
+            temps: vec![0.0],
             embed_bf16,
             blk: blk as i32,
             k: k as i32,

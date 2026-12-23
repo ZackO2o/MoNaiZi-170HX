@@ -310,11 +310,13 @@ int mz_moe_router_sqrtsoftplus_topk6(
 
 // ---- MoNaiZi v14.0 SM80 Row-Masked BF16 LoRA Ops ----
 int mz_lora_add_bf16(
+    cublasHandle_t cublas,
     const void* x_bf16,
     const void* a_t_bf16,
     const void* b_bf16,
     const uint8_t* lora_rows,
     float* part_scratch_f32,
+    void* tmp_bf16,
     void* out_ptr,
     int M, int K, int R, int N,
     int out_f32,
@@ -322,12 +324,14 @@ int mz_lora_add_bf16(
 );
 
 int mz_lora_add_qkv_bf16(
+    cublasHandle_t cublas,
     const void* x_bf16,
     const void* a_qkv_t_bf16,
     const void* b_q_bf16,
     const void* b_kv_bf16,
     const uint8_t* lora_rows,
     float* part_scratch_f32,
+    void* tmp_bf16,
     void* out_q_bf16,
     void* out_kv_bf16,
     int M, int K, int Rq, int Rkv, int Nq, int Nkv,
@@ -404,7 +408,7 @@ int mz_csa2_flash_attn_bf16(
     void* out_bf16, void* split_scratch, const void* persist_stage, int persist_cap_blocks,
     int M, int H_local, int layer_id, int num_layers,
     int kv_src_idx, int max_comp_len, int max_kv_blocks, int ratio, int index_topk, int swa_window,
-    int ctx_bucket, int single_slot, int single_c_len, cudaStream_t stream
+    int swa_min_pos, int ctx_bucket, int single_slot, int single_c_len, cudaStream_t stream
 );
 
 // ---- DSpark 5-Token Speculative Decoding & Exact KV Rollback ----
@@ -446,6 +450,9 @@ int mz_dspark_markov_step_p2p_argmax(
     int32_t* prev_toks,
     const void* mk_embed_bf16,
     const void* mk_head_bf16,
+    const uint64_t* d_seeds,
+    const int32_t* d_base_pos,
+    const float* d_temps,
     void* dot_scratch,
     void* part_scratch,
     void* local_best_scratch,
@@ -567,6 +574,70 @@ int mz_top64_rows_f32(
     const float* logits, void* out_top64_pairs,
     int M, int V, int vocab_start, cudaStream_t stream
 );
+
+// Phase 2 SP4 Split Collectives, SP4 Engram & L2 Discard
+int mz_p2p_reducescatter_v5_bf16(
+    int rank,
+    const void* local_in_bf16,
+    void** s1_bufs_0, void** s1_bufs_1,
+    uint32_t** f1_ptrs,
+    uint32_t* d_seq_counter,
+    void* tmp_pack,
+    void* out_q_bf16,
+    int q_elems,
+    cudaStream_t stream
+);
+
+int mz_p2p_reducescatter_v5_f32in_bf16(
+    int rank,
+    const float* local_in_f32,
+    void** s1_bufs_0, void** s1_bufs_1,
+    uint32_t** f1_ptrs,
+    uint32_t* d_seq_counter,
+    void* tmp_pack,
+    void* out_q_bf16,
+    int q_elems,
+    cudaStream_t stream
+);
+
+int mz_p2p_allgather_v5_bf16(
+    int rank,
+    void** s1_bufs_0, void** s1_bufs_1,
+    uint32_t** f1_ptrs,
+    uint32_t* d_seq_counter,
+    void* buf_bf16,
+    int q_elems,
+    cudaStream_t stream
+);
+
+int mz_p2p_alltoall_4rank_bf16(
+    int rank,
+    const void* in_k_bf16,
+    void** s1_bufs_0, void** s1_bufs_1,
+    uint32_t** f1_ptrs,
+    uint32_t* d_seq_counter,
+    void* out_k4_bf16,
+    int q_elems,
+    cudaStream_t stream
+);
+
+int mz_engram_sp4_extract_k_bf16(
+    const void* kv_10240_bf16, void* out_k_bf16,
+    int M, int H, cudaStream_t stream
+);
+
+int mz_engram_sp4_apply_bf16(
+    void* h4_q_bf16,
+    const void* k4_q_bf16,
+    const void* kv_10240_q_bf16,
+    const void* q_weight_bf16,
+    const void* k_weight_bf16,
+    const uint8_t* img_mask_q,
+    float* out_h4_sqrsum_q,
+    int M_valid, int q_rows, int H, float eps, cudaStream_t stream
+);
+
+int mz_l2_discard_range(void* ptr, size_t bytes, cudaStream_t stream);
 
 #ifdef __cplusplus
 }

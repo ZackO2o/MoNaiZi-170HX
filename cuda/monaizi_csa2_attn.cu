@@ -140,7 +140,7 @@ __global__ void kv_win_commit_kernel(
     const int pos  = positions[m];
     const int ring_slot = pos & (kSwaWin - 1);
 
-    if (M > 192) {
+    if (M > kSwaWin) {
         if (m + kSwaWin < M && slot_ids[m + kSwaWin] == slot && positions[m + kSwaWin] >= pos + kSwaWin) {
             return;
         }
@@ -2390,7 +2390,7 @@ csa2_slab_score_bnb_8tok_kernel(
         __syncthreads();
 
         if (my_need) {
-            #pragma unroll
+            #pragma unroll 1
             for (int pt = 0; pt < 4; ++pt) {
                 float am[4] = {0.f, 0.f, 0.f, 0.f};
                 float ar[4] = {0.f, 0.f, 0.f, 0.f};
@@ -3358,7 +3358,7 @@ __global__ void csa2_flash_attn_kernel(
     const float* __restrict__ inv_freqs,
     __nv_bfloat16* __restrict__ out_bf16,
     int M, int H_local, int layer_id, int num_layers,
-    int kv_src_idx, int max_comp_len, int max_kv_blocks, int ratio, int index_topk, int swa_window
+    int kv_src_idx, int max_comp_len, int max_kv_blocks, int ratio, int index_topk, int swa_window, int swa_min_pos
 ) {
     const int h = blockIdx.x;
     const int m = blockIdx.y;
@@ -3383,7 +3383,7 @@ __global__ void csa2_flash_attn_kernel(
     }
 
     __shared__ int s_win_m_map[kSwaWin];
-    const int win_start = max(0, pos - swa_window + 1);
+    const int win_start = max(swa_min_pos, pos - swa_window + 1);
     const int win_len   = pos - win_start + 1;
 
     if (threadIdx.x < win_len) {
@@ -3404,8 +3404,9 @@ __global__ void csa2_flash_attn_kernel(
     }
     __syncthreads();
 
+    const int c_causal_lim = (ratio > 0) ? ((pos + 1) / ratio) : 0;
     const int comp_avail = (ratio > 0 && (comp_kv_gpu != nullptr || comp_kv_host != nullptr))
-        ? min((pos + 1) / ratio, index_topk) : 0;
+        ? min(c_causal_lim, index_topk) : 0;
     const int total_keys = win_len + comp_avail;
 
     const __nv_bfloat16* ring_base = win_ring + ((static_cast<size_t>(slot) * num_layers + layer_id) * kSwaWin) * kHeadDim;
@@ -3438,7 +3439,7 @@ __global__ void csa2_flash_attn_kernel(
             }
         } else {
             int c_idx = (tk_row != nullptr) ? tk_row[ki - win_len] : (ki - win_len);
-            if (c_idx < 0 || kv_src_idx < 0) continue;
+            if (c_idx < 0 || c_idx >= c_causal_lim || kv_src_idx < 0) continue;
             int phys_blk = kv_paged_phys_blk(kv_block_table, slot, kv_src_idx, max_kv_blocks, c_idx);
             const uint8_t* blk_p = kv_block_ptr_ro(comp_kv_gpu, comp_kv_host, gpu_comp_blocks, phys_blk, kCompKvBytes);
             if (blk_p == nullptr) continue;
@@ -3736,7 +3737,7 @@ csa2_flash_attn_wmma_gqa16_kernel(
     const float* __restrict__ inv_freqs,
     __nv_bfloat16* __restrict__ out_bf16,
     int M, int H_local, int layer_id, int num_layers,
-    int kv_src_idx, int max_comp_len, int max_kv_blocks, int ratio, int index_topk, int swa_window
+    int kv_src_idx, int max_comp_len, int max_kv_blocks, int ratio, int index_topk, int swa_window, int swa_min_pos
 ) {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -3785,7 +3786,7 @@ csa2_flash_attn_wmma_gqa16_kernel(
         s_l[tid] = 1.0f;
     }
 
-    const int win_start = max(0, pos - swa_window + 1);
+    const int win_start = max(swa_min_pos, pos - swa_window + 1);
     const int win_len   = pos - win_start + 1;
     if (tid < win_len) {
         const int p = win_start + tid;
@@ -3813,8 +3814,9 @@ csa2_flash_attn_wmma_gqa16_kernel(
         wmma::load_matrix_sync(fq[s], &sK[0][d0_w + s * 16], 520);
     }
 
+    const int c_causal_lim = (ratio > 0) ? ((pos + 1) / ratio) : 0;
     const int comp_avail = (ratio > 0 && (comp_kv_gpu != nullptr || comp_kv_host != nullptr))
-        ? min((pos + 1) / ratio, index_topk) : 0;
+        ? min(c_causal_lim, index_topk) : 0;
     const int total_keys = win_len + comp_avail;
 
     const __nv_bfloat16* ring_base = win_ring + ((static_cast<size_t>(slot) * num_layers + layer_id) * kSwaWin) * kHeadDim;
@@ -3839,7 +3841,7 @@ csa2_flash_attn_wmma_gqa16_kernel(
                                      : (ring_base + static_cast<size_t>((win_start + ki) & (kSwaWin - 1)) * kHeadDim);
                 } else {
                     int c_idx = (tk_row != nullptr) ? tk_row[ki - win_len] : (ki - win_len);
-                    if (c_idx >= 0 && kv_src_idx >= 0) {
+                    if (c_idx >= 0 && c_idx < c_causal_lim && kv_src_idx >= 0) {
                         int phys_blk = kv_paged_phys_blk(kv_block_table, slot, kv_src_idx, max_kv_blocks, c_idx);
                         const uint8_t* blk_p = nullptr;
                         if (phys_blk >= 0 && phys_blk < gpu_comp_blocks) {
@@ -4063,7 +4065,7 @@ csa2_flash_attn_v16_bf16cache_k32_kernel(
     const float* __restrict__ inv_freqs,
     __nv_bfloat16* __restrict__ out_bf16,
     int M, int H_local, int layer_id, int num_layers,
-    int ratio, int index_topk, int swa_window
+    int ratio, int index_topk, int swa_window, int swa_min_pos
 ) {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -4104,7 +4106,7 @@ csa2_flash_attn_v16_bf16cache_k32_kernel(
         sK[h][q8 ^ (h & 7)] = *reinterpret_cast<const uint4*>(o2);
     }
 
-    const int win_start = max(0, pos - swa_window + 1);
+    const int win_start = max(swa_min_pos, pos - swa_window + 1);
     const int win_len   = pos - win_start + 1;
     if (tid < win_len) {
         const int p = win_start + tid;
@@ -4128,7 +4130,8 @@ csa2_flash_attn_v16_bf16cache_k32_kernel(
         attn_ldmatrix_x4(fq[s][0], fq[s][1], fq[s][2], fq[s][3], &sK[q_ldm_r][q8 ^ (q_ldm_r & 7)]);
     }
 
-    const int comp_avail = (ratio > 0 && comp_kv_bf16 != nullptr) ? min((pos + 1) / ratio, index_topk) : 0;
+    const int c_causal_lim = (ratio > 0) ? min(c_len_cache, (pos + 1) / ratio) : 0;
+    const int comp_avail = (ratio > 0 && comp_kv_bf16 != nullptr) ? min(c_causal_lim, index_topk) : 0;
     const int total_keys = win_len + comp_avail;
     const __nv_bfloat16* ring_base = win_ring + ((static_cast<size_t>(slot) * num_layers + layer_id) * kSwaWin) * kHeadDim;
     const int32_t* tk_row = (topk_idxs != nullptr) ? (topk_idxs + static_cast<size_t>(m) * index_topk) : nullptr;
@@ -4145,7 +4148,7 @@ csa2_flash_attn_v16_bf16cache_k32_kernel(
                                      : (ring_base + static_cast<size_t>((win_start + ki) & (kSwaWin - 1)) * kHeadDim);
                 } else {
                     int c_idx = (tk_row != nullptr) ? __ldg(tk_row + (ki - win_len)) : (ki - win_len);
-                    if (c_idx >= 0 && c_idx < c_len_cache) {
+                    if (c_idx >= 0 && c_idx < c_causal_lim) {
                         kp = comp_kv_bf16 + static_cast<size_t>(c_idx) * kHeadDim;
                     }
                 }
@@ -4336,7 +4339,7 @@ csa2_flash_attn_wmma_gqa16_k32_kernel(
     const float* __restrict__ inv_freqs,
     __nv_bfloat16* __restrict__ out_bf16,
     int M, int H_local, int layer_id, int num_layers,
-    int kv_src_idx, int max_comp_len, int max_kv_blocks, int ratio, int index_topk, int swa_window
+    int kv_src_idx, int max_comp_len, int max_kv_blocks, int ratio, int index_topk, int swa_window, int swa_min_pos
 ) {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -4390,7 +4393,7 @@ csa2_flash_attn_wmma_gqa16_k32_kernel(
         *reinterpret_cast<float4*>(&sK[h][d8]) = *reinterpret_cast<const float4*>(o2);
     }
 
-    const int win_start = max(0, pos - swa_window + 1);
+    const int win_start = max(swa_min_pos, pos - swa_window + 1);
     const int win_len   = pos - win_start + 1;
     if (tid < win_len) {
         const int p = win_start + tid;
@@ -4420,8 +4423,9 @@ csa2_flash_attn_wmma_gqa16_k32_kernel(
         attn_ldmatrix_x4(fq[s][0], fq[s][1], fq[s][2], fq[s][3], &sK[q_ldm_r][d0_w + s * 16 + q_ldm_c]);
     }
 
+    const int c_causal_lim = (ratio > 0) ? ((pos + 1) / ratio) : 0;
     const int comp_avail = (ratio > 0 && (comp_kv_gpu != nullptr || comp_kv_host != nullptr))
-        ? min((pos + 1) / ratio, index_topk) : 0;
+        ? min(c_causal_lim, index_topk) : 0;
     const int total_keys = win_len + comp_avail;
     const __nv_bfloat16* ring_base = win_ring + ((static_cast<size_t>(slot) * num_layers + layer_id) * kSwaWin) * kHeadDim;
     const int32_t* tk_row = (topk_idxs != nullptr) ? (topk_idxs + static_cast<size_t>(m) * index_topk) : nullptr;
@@ -4439,7 +4443,7 @@ csa2_flash_attn_wmma_gqa16_k32_kernel(
                                      : (ring_base + static_cast<size_t>((win_start + ki) & (kSwaWin - 1)) * kHeadDim);
                 } else {
                     int c_idx = (tk_row != nullptr) ? __ldg(tk_row + (ki - win_len)) : (ki - win_len);
-                    if (c_idx >= 0 && kv_src_idx >= 0) {
+                    if (c_idx >= 0 && c_idx < c_causal_lim && kv_src_idx >= 0) {
                         int phys_blk = kv_paged_phys_blk(kv_block_table, slot, kv_src_idx, max_kv_blocks, c_idx);
                         const uint8_t* blk_p = nullptr;
                         if (phys_blk >= 0 && phys_blk < gpu_comp_blocks) {
@@ -4650,7 +4654,7 @@ csa2_flash_attn_splitkv_wmma_kernel(
     float* __restrict__ partial_m,   // [M, num_splits, 16]
     float* __restrict__ partial_l,   // [M, num_splits, 16]
     int M, int num_splits, int layer_id, int num_layers,
-    int kv_src_idx, int max_comp_len, int max_kv_blocks, int ratio, int index_topk, int swa_window
+    int kv_src_idx, int max_comp_len, int max_kv_blocks, int ratio, int index_topk, int swa_window, int swa_min_pos
 ) {
     const int m  = blockIdx.x;
     const int sp = blockIdx.y;
@@ -4664,10 +4668,11 @@ csa2_flash_attn_splitkv_wmma_kernel(
 
     const int slot = slot_ids[m];
     const int pos  = positions[m];
-    const int win_start  = max(0, pos - swa_window + 1);
+    const int win_start  = max(swa_min_pos, pos - swa_window + 1);
     const int win_len    = pos - win_start + 1;
+    const int c_causal_lim = (ratio > 0) ? ((pos + 1) / ratio) : 0;
     const int comp_avail = (ratio > 0 && (comp_kv_gpu != nullptr || comp_kv_host != nullptr))
-        ? min((pos + 1) / ratio, index_topk) : 0;
+        ? min(c_causal_lim, index_topk) : 0;
     const int total_keys = win_len + comp_avail;
     const int n_tiles    = (total_keys + 15) >> 4;
 
@@ -4754,7 +4759,7 @@ csa2_flash_attn_splitkv_wmma_kernel(
                                      : (ring_base + static_cast<size_t>((win_start + ki) & (kSwaWin - 1)) * kHeadDim);
                 } else {
                     int c_idx = (tk_row != nullptr) ? tk_row[ki - win_len] : (ki - win_len);
-                    if (c_idx >= 0 && kv_src_idx >= 0) {
+                    if (c_idx >= 0 && c_idx < c_causal_lim && kv_src_idx >= 0) {
                         int phys_blk = kv_paged_phys_blk(kv_block_table, slot, kv_src_idx, max_kv_blocks, c_idx);
                         const uint8_t* blk_p = kv_block_ptr_ro(comp_kv_gpu, comp_kv_host, gpu_comp_blocks, phys_blk, kCompKvBytes);
                         if (blk_p != nullptr) {
@@ -5160,6 +5165,9 @@ int mz_csa2_indexer_topk_bf16(
                         s0, cur_slab, is_last, ratio, index_topk, is_cand_src,
                         cand_topk_blocks, cand_block_size
                     );
+                    if (is_last) {
+                        mz_l2_discard_range(slab_scores, static_cast<size_t>(mc) * static_cast<size_t>(slab_stride) * sizeof(float), stream);
+                    }
                 }
             }
             return (int)cudaGetLastError();
@@ -5356,7 +5364,7 @@ int mz_csa2_flash_attn_bf16(
     void* out_bf16, void* split_scratch, const void* persist_stage, int persist_cap_blocks,
     int M, int H_local, int layer_id, int num_layers,
     int kv_src_idx, int max_comp_len, int max_kv_blocks, int ratio, int index_topk, int swa_window,
-    int ctx_bucket, int single_slot, int single_c_len, cudaStream_t stream
+    int swa_min_pos, int ctx_bucket, int single_slot, int single_c_len, cudaStream_t stream
 ) {
     if (M <= 0) return 0;
     // MoNaiZi v12.0 Context-Bucketed Adaptive Single-Kernel vs Split-KV FlashDecoding:
@@ -5393,7 +5401,7 @@ int mz_csa2_flash_attn_bf16(
             kv_block_table,
             topk_idxs, slot_ids, positions,
             p_o, p_m, p_l,
-            M, num_splits, layer_id, num_layers, kv_src_idx, max_comp_len, max_kv_blocks, ratio, index_topk, swa_window
+            M, num_splits, layer_id, num_layers, kv_src_idx, max_comp_len, max_kv_blocks, ratio, index_topk, swa_window, swa_min_pos
         );
         dim3 g_comb(16, M);
         csa2_flash_attn_splitkv_combine_kernel<<<g_comb, 256, 0, stream>>>(
@@ -5414,7 +5422,7 @@ int mz_csa2_flash_attn_bf16(
                 nullptr, 0,
                 nullptr, attn_sink, slot_ids, positions, inv_freqs,
                 reinterpret_cast<__nv_bfloat16*>(out_bf16),
-                M, H_local, layer_id, num_layers, 0, 0, swa_window
+                M, H_local, layer_id, num_layers, 0, 0, swa_window, swa_min_pos
             );
             return (int)cudaGetLastError();
         }
@@ -5454,7 +5462,7 @@ int mz_csa2_flash_attn_bf16(
                     bf16_cache, c_len_eff,
                     topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
                     reinterpret_cast<__nv_bfloat16*>(out_bf16),
-                    M, H_local, layer_id, num_layers, ratio, index_topk, swa_window
+                    M, H_local, layer_id, num_layers, ratio, index_topk, swa_window, swa_min_pos
                 );
                 return (int)cudaGetLastError();
             }
@@ -5503,7 +5511,7 @@ int mz_csa2_flash_attn_bf16(
                 kv_block_table,
                 topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
                 reinterpret_cast<__nv_bfloat16*>(out_bf16),
-                M, H_local, layer_id, num_layers, kv_src_idx, max_comp_len, max_kv_blocks, ratio, index_topk, swa_window
+                M, H_local, layer_id, num_layers, kv_src_idx, max_comp_len, max_kv_blocks, ratio, index_topk, swa_window, swa_min_pos
             );
             return (int)cudaGetLastError();
         }
@@ -5518,7 +5526,7 @@ int mz_csa2_flash_attn_bf16(
             kv_block_table,
             topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
             reinterpret_cast<__nv_bfloat16*>(out_bf16),
-            M, H_local, layer_id, num_layers, kv_src_idx, max_comp_len, max_kv_blocks, ratio, index_topk, swa_window
+            M, H_local, layer_id, num_layers, kv_src_idx, max_comp_len, max_kv_blocks, ratio, index_topk, swa_window, swa_min_pos
         );
         return (int)cudaGetLastError();
     }
@@ -5534,7 +5542,7 @@ int mz_csa2_flash_attn_bf16(
         kv_block_table,
         topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
         reinterpret_cast<__nv_bfloat16*>(out_bf16),
-        M, H_local, layer_id, num_layers, kv_src_idx, max_comp_len, max_kv_blocks, ratio, index_topk, swa_window
+        M, H_local, layer_id, num_layers, kv_src_idx, max_comp_len, max_kv_blocks, ratio, index_topk, swa_window, swa_min_pos
     );
     return (int)cudaGetLastError();
 }

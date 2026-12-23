@@ -545,11 +545,13 @@ extern "C" {
     ) -> c_int;
 
     pub fn mz_lora_add_bf16(
+        cublas: CublasHandle,
         x_bf16: *const c_void,
         a_t_bf16: *const c_void,
         b_bf16: *const c_void,
         lora_rows: *const u8,
         part_scratch_f32: *mut f32,
+        tmp_bf16: *mut c_void,
         out_ptr: *mut c_void,
         m: c_int,
         k: c_int,
@@ -560,12 +562,14 @@ extern "C" {
     ) -> c_int;
 
     pub fn mz_lora_add_qkv_bf16(
+        cublas: CublasHandle,
         x_bf16: *const c_void,
         a_qkv_t_bf16: *const c_void,
         b_q_bf16: *const c_void,
         b_kv_bf16: *const c_void,
         lora_rows: *const u8,
         part_scratch_f32: *mut f32,
+        tmp_bf16: *mut c_void,
         out_q_bf16: *mut c_void,
         out_kv_bf16: *mut c_void,
         m: c_int,
@@ -729,6 +733,7 @@ extern "C" {
         ratio: c_int,
         index_topk: c_int,
         swa_window: c_int,
+        swa_min_pos: c_int,
         ctx_bucket: c_int,
         single_slot: c_int,
         single_c_len: c_int,
@@ -801,6 +806,9 @@ extern "C" {
         prev_toks: *mut i32,
         mk_embed_bf16: *const c_void,
         mk_head_bf16: *const c_void,
+        d_seeds: *const u64,
+        d_base_pos: *const i32,
+        d_temps: *const f32,
         dot_scratch: *mut c_void,
         part_scratch: *mut c_void,
         local_best_scratch: *mut c_void,
@@ -952,6 +960,80 @@ extern "C" {
 
     pub fn mz_set_deterministic_w2(enabled: c_int);
     pub fn mz_get_deterministic_w2() -> c_int;
+
+    pub fn mz_p2p_reducescatter_v5_bf16(
+        rank: c_int,
+        local_in_bf16: *const c_void,
+        s1_bufs_0: *const *mut c_void,
+        s1_bufs_1: *const *mut c_void,
+        f1_ptrs: *const *mut u32,
+        d_seq_counter: *mut u32,
+        tmp_pack: *mut c_void,
+        out_q_bf16: *mut c_void,
+        q_elems: c_int,
+        stream: CudaStream,
+    ) -> c_int;
+
+    pub fn mz_p2p_reducescatter_v5_f32in_bf16(
+        rank: c_int,
+        local_in_f32: *const f32,
+        s1_bufs_0: *const *mut c_void,
+        s1_bufs_1: *const *mut c_void,
+        f1_ptrs: *const *mut u32,
+        d_seq_counter: *mut u32,
+        tmp_pack: *mut c_void,
+        out_q_bf16: *mut c_void,
+        q_elems: c_int,
+        stream: CudaStream,
+    ) -> c_int;
+
+    pub fn mz_p2p_allgather_v5_bf16(
+        rank: c_int,
+        s1_bufs_0: *const *mut c_void,
+        s1_bufs_1: *const *mut c_void,
+        f1_ptrs: *const *mut u32,
+        d_seq_counter: *mut u32,
+        buf_bf16: *mut c_void,
+        q_elems: c_int,
+        stream: CudaStream,
+    ) -> c_int;
+
+    pub fn mz_p2p_alltoall_4rank_bf16(
+        rank: c_int,
+        in_k_bf16: *const c_void,
+        s1_bufs_0: *const *mut c_void,
+        s1_bufs_1: *const *mut c_void,
+        f1_ptrs: *const *mut u32,
+        d_seq_counter: *mut u32,
+        out_k4_bf16: *mut c_void,
+        q_elems: c_int,
+        stream: CudaStream,
+    ) -> c_int;
+
+    pub fn mz_engram_sp4_extract_k_bf16(
+        kv_10240_bf16: *const c_void,
+        out_k_bf16: *mut c_void,
+        m: c_int,
+        h: c_int,
+        stream: CudaStream,
+    ) -> c_int;
+
+    pub fn mz_engram_sp4_apply_bf16(
+        h4_q_bf16: *mut c_void,
+        k4_q_bf16: *const c_void,
+        kv_10240_q_bf16: *const c_void,
+        q_weight_bf16: *const c_void,
+        k_weight_bf16: *const c_void,
+        img_mask_q: *const u8,
+        out_h4_sqrsum_q: *mut f32,
+        m_valid: c_int,
+        q_rows: c_int,
+        h: c_int,
+        eps: f32,
+        stream: CudaStream,
+    ) -> c_int;
+
+    pub fn mz_l2_discard_range(ptr: *mut c_void, bytes: usize, stream: CudaStream) -> c_int;
 }
 
 #[repr(C)]

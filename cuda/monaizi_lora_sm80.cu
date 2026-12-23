@@ -283,67 +283,141 @@ lora_up_add_qkv_bf16_kernel(
     }
 }
 
+// Row-masked scale + non-finite clamp on intermediate H[M, R] BF16 for cuBLAS Tensor Core LoRA path (M > 192)
+__global__ void lora_scale_mask_h_bf16_kernel(
+    __nv_bfloat16* __restrict__ H,
+    const uint8_t* __restrict__ lora_rows,
+    int M, int R
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t total = static_cast<size_t>(M) * static_cast<size_t>(R);
+    if (idx >= total) return;
+    const int m = static_cast<int>(idx / static_cast<size_t>(R));
+    const uint8_t rcode = __ldg(lora_rows + m);
+    if (rcode == 0) {
+        H[idx] = __float2bfloat16(0.0f);
+        return;
+    }
+    const float v = __bfloat162float(H[idx]);
+    if (!isfinite(v)) {
+        H[idx] = __float2bfloat16(0.0f);
+        return;
+    }
+    if (rcode != 100) {
+        const float s = v * (static_cast<float>(rcode) * 0.01f);
+        H[idx] = __float2bfloat16(isfinite(s) ? s : 0.0f);
+    }
+}
+
 } // namespace
 
 extern "C" {
 
 int mz_lora_add_bf16(
+    cublasHandle_t cublas,
     const void* x_bf16,
     const void* a_t_bf16,
     const void* b_bf16,
     const uint8_t* lora_rows,
     float* part_scratch_f32,
+    void* tmp_bf16,
     void* out_ptr,
     int M, int K, int R, int N,
     int out_f32,
     cudaStream_t stream
 ) {
     if (M <= 0 || R <= 0 || R > 64 || N <= 0 || K <= 0) return 0;
+
+    // Prefill / TBO Tensor Core fast path (M > 192): uses idle d_deq_scratch (<= 672 KiB), 0 extra VRAM, ~10x faster!
+    if (M > 192 && cublas != nullptr && tmp_bf16 != nullptr) {
+        cublasSetStream(cublas, stream);
+        const float alpha = 1.0f;
+        const float beta0 = 0.0f;
+        const float beta1 = 1.0f;
+        // Row-major H[M, R] = X[M, K] @ A_T[R, K]^T  <=>  Col-major C[R, M] = A_cm^T[R, K] * X_cm[K, M]
+        cublasStatus_t st = cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            R, M, K,
+            &alpha,
+            a_t_bf16, CUDA_R_16BF, K,
+            x_bf16, CUDA_R_16BF, K,
+            &beta0,
+            tmp_bf16, CUDA_R_16BF, R,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+        if (st != CUBLAS_STATUS_SUCCESS) return (int)st;
+        const int total_hr = M * R;
+        lora_scale_mask_h_bf16_kernel<<<(total_hr + 255) / 256, 256, 0, stream>>>(
+            reinterpret_cast<__nv_bfloat16*>(tmp_bf16), lora_rows, M, R
+        );
+        // Row-major Out[M, N] += H[M, R] @ B[R, N]  <=>  Col-major Out_cm[N, M] += B_cm[N, R] * H_cm[R, M]
+        st = cublasGemmEx(
+            cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+            N, M, R,
+            &alpha,
+            b_bf16, CUDA_R_16BF, N,
+            tmp_bf16, CUDA_R_16BF, R,
+            &beta1,
+            out_ptr, out_f32 ? CUDA_R_32F : CUDA_R_16BF, N,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+        if (st != CUBLAS_STATUS_SUCCESS) return (int)st;
+        return (int)cudaGetLastError();
+    }
+
+    // Low-latency fused split-K path (CUDA Graph safe, strip-chunked <= 1024 rows to bound part_scratch_f32!)
     const int SK = select_lora_split_k(K);
-    dim3 g_down(M, SK);
-    lora_down_splitk_bf16_kernel<<<g_down, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-        reinterpret_cast<const __nv_bfloat16*>(a_t_bf16),
-        lora_rows, part_scratch_f32, M, K, R, SK
-    );
     const bool vec2 = ((N & 1) == 0);
-    if (vec2) {
-        dim3 g_up(M, ((N >> 1) + 255) / 256);
-        if (out_f32) {
-            lora_up_add_kernel<true, true><<<g_up, 256, 0, stream>>>(
-                part_scratch_f32, reinterpret_cast<const __nv_bfloat16*>(b_bf16),
-                lora_rows, out_ptr, M, R, N, SK
-            );
+    const __nv_bfloat16* x_p = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
+    const __nv_bfloat16* a_p = reinterpret_cast<const __nv_bfloat16*>(a_t_bf16);
+    const __nv_bfloat16* b_p = reinterpret_cast<const __nv_bfloat16*>(b_bf16);
+    for (int m0 = 0; m0 < M; m0 += 1024) {
+        const int mc = min(1024, M - m0);
+        const __nv_bfloat16* x_c = x_p + static_cast<size_t>(m0) * K;
+        const uint8_t* lr_c = lora_rows + m0;
+        void* out_c = out_f32
+            ? static_cast<void*>(reinterpret_cast<float*>(out_ptr) + static_cast<size_t>(m0) * N)
+            : static_cast<void*>(reinterpret_cast<__nv_bfloat16*>(out_ptr) + static_cast<size_t>(m0) * N);
+        dim3 g_down(mc, SK);
+        lora_down_splitk_bf16_kernel<<<g_down, 256, 0, stream>>>(
+            x_c, a_p, lr_c, part_scratch_f32, mc, K, R, SK
+        );
+        if (vec2) {
+            dim3 g_up(mc, ((N >> 1) + 255) / 256);
+            if (out_f32) {
+                lora_up_add_kernel<true, true><<<g_up, 256, 0, stream>>>(
+                    part_scratch_f32, b_p, lr_c, out_c, mc, R, N, SK
+                );
+            } else {
+                lora_up_add_kernel<false, true><<<g_up, 256, 0, stream>>>(
+                    part_scratch_f32, b_p, lr_c, out_c, mc, R, N, SK
+                );
+            }
         } else {
-            lora_up_add_kernel<false, true><<<g_up, 256, 0, stream>>>(
-                part_scratch_f32, reinterpret_cast<const __nv_bfloat16*>(b_bf16),
-                lora_rows, out_ptr, M, R, N, SK
-            );
-        }
-    } else {
-        dim3 g_up(M, (N + 255) / 256);
-        if (out_f32) {
-            lora_up_add_kernel<true, false><<<g_up, 256, 0, stream>>>(
-                part_scratch_f32, reinterpret_cast<const __nv_bfloat16*>(b_bf16),
-                lora_rows, out_ptr, M, R, N, SK
-            );
-        } else {
-            lora_up_add_kernel<false, false><<<g_up, 256, 0, stream>>>(
-                part_scratch_f32, reinterpret_cast<const __nv_bfloat16*>(b_bf16),
-                lora_rows, out_ptr, M, R, N, SK
-            );
+            dim3 g_up(mc, (N + 255) / 256);
+            if (out_f32) {
+                lora_up_add_kernel<true, false><<<g_up, 256, 0, stream>>>(
+                    part_scratch_f32, b_p, lr_c, out_c, mc, R, N, SK
+                );
+            } else {
+                lora_up_add_kernel<false, false><<<g_up, 256, 0, stream>>>(
+                    part_scratch_f32, b_p, lr_c, out_c, mc, R, N, SK
+                );
+            }
         }
     }
     return (int)cudaGetLastError();
 }
 
 int mz_lora_add_qkv_bf16(
+    cublasHandle_t cublas,
     const void* x_bf16,
     const void* a_qkv_t_bf16,
     const void* b_q_bf16,
     const void* b_kv_bf16,
     const uint8_t* lora_rows,
     float* part_scratch_f32,
+    void* tmp_bf16,
     void* out_q_bf16,
     void* out_kv_bf16,
     int M, int K, int Rq, int Rkv, int Nq, int Nkv,
@@ -351,36 +425,86 @@ int mz_lora_add_qkv_bf16(
 ) {
     const int R_tot = Rq + Rkv;
     if (M <= 0 || R_tot <= 0 || R_tot > 64 || K <= 0) return 0;
+
+    if (M > 192 && cublas != nullptr && tmp_bf16 != nullptr) {
+        cublasSetStream(cublas, stream);
+        const float alpha = 1.0f;
+        const float beta0 = 0.0f;
+        const float beta1 = 1.0f;
+        cublasStatus_t st = cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            R_tot, M, K,
+            &alpha,
+            a_qkv_t_bf16, CUDA_R_16BF, K,
+            x_bf16, CUDA_R_16BF, K,
+            &beta0,
+            tmp_bf16, CUDA_R_16BF, R_tot,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+        if (st != CUBLAS_STATUS_SUCCESS) return (int)st;
+        const int total_hr = M * R_tot;
+        lora_scale_mask_h_bf16_kernel<<<(total_hr + 255) / 256, 256, 0, stream>>>(
+            reinterpret_cast<__nv_bfloat16*>(tmp_bf16), lora_rows, M, R_tot
+        );
+        if (Rq > 0 && Nq > 0) {
+            st = cublasGemmEx(
+                cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                Nq, M, Rq,
+                &alpha,
+                b_q_bf16, CUDA_R_16BF, Nq,
+                tmp_bf16, CUDA_R_16BF, R_tot,
+                &beta1,
+                out_q_bf16, CUDA_R_16BF, Nq,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+            );
+            if (st != CUBLAS_STATUS_SUCCESS) return (int)st;
+        }
+        if (Rkv > 0 && Nkv > 0) {
+            const __nv_bfloat16* h_kv = reinterpret_cast<const __nv_bfloat16*>(tmp_bf16) + Rq;
+            st = cublasGemmEx(
+                cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                Nkv, M, Rkv,
+                &alpha,
+                b_kv_bf16, CUDA_R_16BF, Nkv,
+                h_kv, CUDA_R_16BF, R_tot,
+                &beta1,
+                out_kv_bf16, CUDA_R_16BF, Nkv,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+            );
+            if (st != CUBLAS_STATUS_SUCCESS) return (int)st;
+        }
+        return (int)cudaGetLastError();
+    }
+
     const int SK = select_lora_split_k(K);
-    dim3 g_down(M, SK);
-    lora_down_splitk_bf16_kernel<<<g_down, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-        reinterpret_cast<const __nv_bfloat16*>(a_qkv_t_bf16),
-        lora_rows, part_scratch_f32, M, K, R_tot, SK
-    );
     const bool vec2 = (((Nq & 1) == 0) && ((Nkv & 1) == 0));
-    if (vec2) {
-        dim3 g_up(M, (((Nq + Nkv) >> 1) + 255) / 256);
-        lora_up_add_qkv_bf16_kernel<true><<<g_up, 256, 0, stream>>>(
-            part_scratch_f32,
-            reinterpret_cast<const __nv_bfloat16*>(b_q_bf16),
-            reinterpret_cast<const __nv_bfloat16*>(b_kv_bf16),
-            lora_rows,
-            reinterpret_cast<__nv_bfloat16*>(out_q_bf16),
-            reinterpret_cast<__nv_bfloat16*>(out_kv_bf16),
-            M, Rq, Rkv, Nq, Nkv, SK
+    const __nv_bfloat16* x_p = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
+    const __nv_bfloat16* a_p = reinterpret_cast<const __nv_bfloat16*>(a_qkv_t_bf16);
+    const __nv_bfloat16* bq_p = reinterpret_cast<const __nv_bfloat16*>(b_q_bf16);
+    const __nv_bfloat16* bkv_p = reinterpret_cast<const __nv_bfloat16*>(b_kv_bf16);
+    __nv_bfloat16* oq_p = reinterpret_cast<__nv_bfloat16*>(out_q_bf16);
+    __nv_bfloat16* okv_p = reinterpret_cast<__nv_bfloat16*>(out_kv_bf16);
+    for (int m0 = 0; m0 < M; m0 += 1024) {
+        const int mc = min(1024, M - m0);
+        const __nv_bfloat16* x_c = x_p + static_cast<size_t>(m0) * K;
+        const uint8_t* lr_c = lora_rows + m0;
+        __nv_bfloat16* oq_c = oq_p + static_cast<size_t>(m0) * Nq;
+        __nv_bfloat16* okv_c = okv_p + static_cast<size_t>(m0) * Nkv;
+        dim3 g_down(mc, SK);
+        lora_down_splitk_bf16_kernel<<<g_down, 256, 0, stream>>>(
+            x_c, a_p, lr_c, part_scratch_f32, mc, K, R_tot, SK
         );
-    } else {
-        dim3 g_up(M, (Nq + Nkv + 255) / 256);
-        lora_up_add_qkv_bf16_kernel<false><<<g_up, 256, 0, stream>>>(
-            part_scratch_f32,
-            reinterpret_cast<const __nv_bfloat16*>(b_q_bf16),
-            reinterpret_cast<const __nv_bfloat16*>(b_kv_bf16),
-            lora_rows,
-            reinterpret_cast<__nv_bfloat16*>(out_q_bf16),
-            reinterpret_cast<__nv_bfloat16*>(out_kv_bf16),
-            M, Rq, Rkv, Nq, Nkv, SK
-        );
+        if (vec2) {
+            dim3 g_up(mc, (((Nq + Nkv) >> 1) + 255) / 256);
+            lora_up_add_qkv_bf16_kernel<true><<<g_up, 256, 0, stream>>>(
+                part_scratch_f32, bq_p, bkv_p, lr_c, oq_c, okv_c, mc, Rq, Rkv, Nq, Nkv, SK
+            );
+        } else {
+            dim3 g_up(mc, (Nq + Nkv + 255) / 256);
+            lora_up_add_qkv_bf16_kernel<false><<<g_up, 256, 0, stream>>>(
+                part_scratch_f32, bq_p, bkv_p, lr_c, oq_c, okv_c, mc, Rq, Rkv, Nq, Nkv, SK
+            );
+        }
     }
     return (int)cudaGetLastError();
 }

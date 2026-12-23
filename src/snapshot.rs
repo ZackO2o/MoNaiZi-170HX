@@ -20,6 +20,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
+fn fadvise_dontneed(file: &File) {
+    use std::os::unix::io::AsRawFd;
+    unsafe {
+        let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fadvise_dontneed(_file: &File) {}
+
 const SPILL_MAGIC: &[u8; 8] = b"MZKV128\0";
 const ALIGN_4K: usize = 4096;
 const DEFAULT_MAX_MEM_ENTRIES: usize = 128;
@@ -312,6 +323,9 @@ impl KvSnapshotStore {
                 }
             }
             w.flush()?;
+            let file = w.into_inner().map_err(|e| anyhow!("flush spill: {}", e))?;
+            let _ = file.sync_data();
+            fadvise_dontneed(&file);
         }
         fs::rename(&tmp_spill, &spill_path)?;
         let digest = hasher.finalize().to_hex().to_string();
@@ -471,6 +485,7 @@ impl KvSnapshotStore {
         let win_ring_bytes = read_section(manifest.section_lens[3])?;
         let carry_bytes = read_section(manifest.section_lens[4])?;
         let dspark_bytes = read_section(manifest.section_lens[5])?;
+        fadvise_dontneed(r.get_ref());
 
         let computed = hasher.finalize().to_hex().to_string();
         if computed != manifest.blake3 {

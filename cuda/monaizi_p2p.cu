@@ -1525,3 +1525,358 @@ int mz_p2p_embed_colshard_allgather_bf16(
 }
 
 } // extern "C"
+
+// ============================================================================
+// 6. MoNaiZi Phase 2 SP4 Split Collectives & L2 Cache-Line Discard:
+//    - mz_p2p_reducescatter_v5_{bf16,f32in_bf16}: 3-Hop INT8-blk32 Fast-Ring RS
+//      into rank's owned quadrant my_q = (5 - rank) & 3 (skips hop-2 INT8 repack!)
+//    - mz_p2p_allgather_v5_bf16: 0-ULP Exact-BF16 3-Hop Ping-Pong Ring AG
+//      in lower 15 MiB of s1_bufs_0/1 (auto-stripped <= 14 MiB per strip!)
+//    - mz_p2p_alltoall_4rank_bf16: 1-step full-mesh All-to-All for SP4 Engram K_rank
+//    - mz_l2_discard_range: SM80 PTX discard.global.L2 [%0], 128 on dead scratch
+//    Uses completely disjoint f1_ptrs[0..15] and d_seq_counter[0..15]!
+// ============================================================================
+__global__ void p2p_sp4_wait_free_kernel(const uint32_t* my_ack, uint32_t* d_seq, int inc_seq, uint32_t mul, uint32_t add) {
+    if (threadIdx.x == 0) {
+        uint32_t seq = *d_seq;
+        if (inc_seq) { seq += 1u; *d_seq = seq; }
+        const uint32_t req = (seq - 1u) * mul + add;
+        if (req > 0u) {
+            while (ld_acquire_sys_u32(my_ack) < req) { __nanosleep(64); }
+        }
+    }
+}
+
+__global__ void p2p_sp4_sig_free_kernel(uint32_t* prev_ack, const uint32_t* d_seq, uint32_t mul, uint32_t add) {
+    if (threadIdx.x == 0) {
+        const uint32_t seq = *d_seq;
+        __threadfence_system();
+        st_release_sys_u32(prev_ack, (seq - 1u) * mul + add);
+    }
+}
+
+template <bool F32_IN>
+static int p2p_reducescatter_v5_dispatch(
+    int rank,
+    const void* local_in,
+    void** s1_bufs_0, void** s1_bufs_1,
+    uint32_t** f1_ptrs,
+    uint32_t* d_seq_counter,
+    void* tmp_pack,
+    void* out_q_bf16,
+    int q_elems,
+    cudaStream_t stream
+) {
+    if (q_elems <= 0) return 0;
+    if ((q_elems & 31) != 0) return (int)cudaErrorInvalidValue;
+    const int rp   = (4 - rank) & 3;
+    const int nxt  = (rank + 3) & 3;
+    const int prev = (rank + 1) & 3;
+    const int n_blks = q_elems >> 5;
+    const size_t q_packed_bytes = static_cast<size_t>(n_blks) * 34ULL;
+    if (q_packed_bytes > 15ULL * 1024ULL * 1024ULL) return (int)cudaErrorInvalidValue;
+    const size_t elem_bytes = F32_IN ? 4 : 2;
+
+    const uint8_t* in_bytes = reinterpret_cast<const uint8_t*>(local_in);
+    uint8_t* local_pack = reinterpret_cast<uint8_t*>(tmp_pack);
+    __nv_bfloat16* out_q = reinterpret_cast<__nv_bfloat16*>(out_q_bf16);
+
+    const int grid = min(((q_elems >> 3) + 255) / 256, 64);
+    uint32_t* d_sp4_seq = d_seq_counter + 0;
+
+    for (int hop = 0; hop < 3; ++hop) {
+        const int b = hop & 1;
+        const int send_q = (rp - hop) & 3;
+        const int recv_q = (rp - hop - 1) & 3;
+        void* d_rx = b ? s1_bufs_1[nxt]  : s1_bufs_0[nxt];
+        void* m_rx = b ? s1_bufs_1[rank] : s1_bufs_0[rank];
+        if (hop == 0) {
+            p2p_pack_i8_blk32_v25_kernel<F32_IN><<<grid, 256, 0, stream>>>(
+                in_bytes + static_cast<size_t>(send_q) * q_elems * elem_bytes, local_pack, q_elems
+            );
+        }
+        // s1_0 (b=0) used twice per call: req = 2*(seq-1) on hop 0, 2*(seq-1)+1 on hop 2
+        // s1_1 (b=1) used once per call:  req = (seq-1) on hop 1
+        const uint32_t mul = (b == 0) ? 2u : 1u;
+        const uint32_t req_add = (hop == 2) ? 1u : 0u;
+        const uint32_t ack_add = (hop == 2) ? 2u : 1u;
+        p2p_sp4_wait_free_kernel<<<1, 1, 0, stream>>>(
+            f1_ptrs[rank] + 3 + b, d_sp4_seq, (hop == 0) ? 1 : 0, mul, req_add
+        );
+        cudaError_t err = cudaMemcpyPeerAsync(d_rx, nxt, local_pack, rank, q_packed_bytes, stream);
+        if (err != cudaSuccess) return (int)err;
+        p2p_flag_signal_wait_kernel<<<1, 1, 0, stream>>>(
+            f1_ptrs[rank] + hop, f1_ptrs[nxt] + hop, d_sp4_seq, 0
+        );
+        // Hop 2 writes exact FP32->BF16 directly into out_q (nxt = nullptr skips redundant INT8 repack!)
+        p2p_add_pack_i8_blk32_v25_kernel<F32_IN><<<grid, 256, 0, stream>>>(
+            in_bytes + static_cast<size_t>(recv_q) * q_elems * elem_bytes,
+            reinterpret_cast<const uint8_t*>(m_rx),
+            out_q,
+            (hop < 2) ? local_pack : nullptr,
+            q_elems
+        );
+        p2p_sp4_sig_free_kernel<<<1, 1, 0, stream>>>(
+            f1_ptrs[prev] + 3 + b, d_sp4_seq, mul, ack_add
+        );
+    }
+    return (int)cudaGetLastError();
+}
+
+extern "C" {
+
+int mz_p2p_reducescatter_v5_bf16(
+    int rank,
+    const void* local_in_bf16,
+    void** s1_bufs_0, void** s1_bufs_1,
+    uint32_t** f1_ptrs,
+    uint32_t* d_seq_counter,
+    void* tmp_pack,
+    void* out_q_bf16,
+    int q_elems,
+    cudaStream_t stream
+) {
+    return p2p_reducescatter_v5_dispatch<false>(
+        rank, local_in_bf16, s1_bufs_0, s1_bufs_1, f1_ptrs, d_seq_counter, tmp_pack, out_q_bf16, q_elems, stream
+    );
+}
+
+int mz_p2p_reducescatter_v5_f32in_bf16(
+    int rank,
+    const float* local_in_f32,
+    void** s1_bufs_0, void** s1_bufs_1,
+    uint32_t** f1_ptrs,
+    uint32_t* d_seq_counter,
+    void* tmp_pack,
+    void* out_q_bf16,
+    int q_elems,
+    cudaStream_t stream
+) {
+    return p2p_reducescatter_v5_dispatch<true>(
+        rank, local_in_f32, s1_bufs_0, s1_bufs_1, f1_ptrs, d_seq_counter, tmp_pack, out_q_bf16, q_elems, stream
+    );
+}
+
+__global__ void p2p_sp4_sig_only_kernel(uint32_t* peer_f, const uint32_t* d_seq) {
+    if (threadIdx.x == 0) {
+        const uint32_t seq = *d_seq;
+        __threadfence_system();
+        st_release_sys_u32(peer_f, seq);
+    }
+}
+
+__global__ void p2p_sp4_wait_only_kernel(const uint32_t* my_f, const uint32_t* d_seq) {
+    if (threadIdx.x == 0) {
+        const uint32_t seq = *d_seq;
+        while (ld_acquire_sys_u32(my_f) < seq) { __nanosleep(64); }
+    }
+}
+
+// 0-ULP Exact-BF16 3-Hop Ping-Pong Ring AllGather on lower 15 MiB of s1_bufs_0/1!
+// Rank `rank` holds its owned quadrant `my_q = (5 - rank) & 3` in `buf_bf16[my_q * q_elems .. (my_q + 1) * q_elems)`.
+// Signals `nxt` BEFORE local D2D copy so `nxt` begins next PCIe hop while `rank` drains D2D in parallel!
+int mz_p2p_allgather_v5_bf16(
+    int rank,
+    void** s1_bufs_0, void** s1_bufs_1,
+    uint32_t** f1_ptrs,
+    uint32_t* d_seq_counter,
+    void* buf_bf16,
+    int q_elems,
+    cudaStream_t stream
+) {
+    if (q_elems <= 0) return 0;
+    const int my_q = (5 - rank) & 3;
+    const int nxt  = (rank + 3) & 3;
+    const int prev = (rank + 1) & 3;
+    uint32_t* d_sp4_seq = d_seq_counter + 0;
+    __nv_bfloat16* buf = reinterpret_cast<__nv_bfloat16*>(buf_bf16);
+    constexpr int kMaxStripElems = 7 * 1024 * 1024; // 14.0 MiB <= 15.0 MiB lower DMA region!
+
+    for (int off = 0; off < q_elems; off += kMaxStripElems) {
+        const int cur_elems = min(kMaxStripElems, q_elems - off);
+        const size_t strip_bytes = static_cast<size_t>(cur_elems) * sizeof(__nv_bfloat16);
+
+        // Hop 0: send my_q -> s1_0[nxt], receive q0 = (my_q - 1) & 3 into s1_0[rank]
+        p2p_sp4_wait_free_kernel<<<1, 1, 0, stream>>>(f1_ptrs[rank] + 3, d_sp4_seq, 1, 2u, 0u);
+        cudaError_t err = cudaMemcpyPeerAsync(
+            s1_bufs_0[nxt], nxt, buf + static_cast<size_t>(my_q) * q_elems + off, rank, strip_bytes, stream
+        );
+        if (err != cudaSuccess) return (int)err;
+        p2p_flag_signal_wait_kernel<<<1, 1, 0, stream>>>(f1_ptrs[rank] + 0, f1_ptrs[nxt] + 0, d_sp4_seq, 0);
+
+        // Hop 1: forward s1_0[rank] -> s1_1[nxt], signal nxt IMMEDIATELY, overlap local D2D + release s1_0, then wait f1[1]!
+        p2p_sp4_wait_free_kernel<<<1, 1, 0, stream>>>(f1_ptrs[rank] + 4, d_sp4_seq, 0, 1u, 0u);
+        err = cudaMemcpyPeerAsync(s1_bufs_1[nxt], nxt, s1_bufs_0[rank], rank, strip_bytes, stream);
+        if (err != cudaSuccess) return (int)err;
+        p2p_sp4_sig_only_kernel<<<1, 1, 0, stream>>>(f1_ptrs[nxt] + 1, d_sp4_seq);
+        const int q0 = (my_q - 1) & 3;
+        err = cudaMemcpyAsync(buf + static_cast<size_t>(q0) * q_elems + off, s1_bufs_0[rank], strip_bytes, cudaMemcpyDeviceToDevice, stream);
+        if (err != cudaSuccess) return (int)err;
+        p2p_sp4_sig_free_kernel<<<1, 1, 0, stream>>>(f1_ptrs[prev] + 3, d_sp4_seq, 2u, 1u);
+        p2p_sp4_wait_only_kernel<<<1, 1, 0, stream>>>(f1_ptrs[rank] + 1, d_sp4_seq);
+
+        // Hop 2: forward s1_1[rank] -> s1_0[nxt], signal nxt IMMEDIATELY, overlap local D2D + release s1_1, then wait f1[2]!
+        p2p_sp4_wait_free_kernel<<<1, 1, 0, stream>>>(f1_ptrs[rank] + 3, d_sp4_seq, 0, 2u, 1u);
+        err = cudaMemcpyPeerAsync(s1_bufs_0[nxt], nxt, s1_bufs_1[rank], rank, strip_bytes, stream);
+        if (err != cudaSuccess) return (int)err;
+        p2p_sp4_sig_only_kernel<<<1, 1, 0, stream>>>(f1_ptrs[nxt] + 2, d_sp4_seq);
+        const int q1 = (my_q - 2) & 3;
+        err = cudaMemcpyAsync(buf + static_cast<size_t>(q1) * q_elems + off, s1_bufs_1[rank], strip_bytes, cudaMemcpyDeviceToDevice, stream);
+        if (err != cudaSuccess) return (int)err;
+        p2p_sp4_sig_free_kernel<<<1, 1, 0, stream>>>(f1_ptrs[prev] + 4, d_sp4_seq, 1u, 1u);
+        p2p_sp4_wait_only_kernel<<<1, 1, 0, stream>>>(f1_ptrs[rank] + 2, d_sp4_seq);
+
+        // Epilogue: copy s1_0[rank] -> buf[q2], release s1_0[rank]
+        const int q2 = (my_q - 3) & 3;
+        err = cudaMemcpyAsync(buf + static_cast<size_t>(q2) * q_elems + off, s1_bufs_0[rank], strip_bytes, cudaMemcpyDeviceToDevice, stream);
+        if (err != cudaSuccess) return (int)err;
+        p2p_sp4_sig_free_kernel<<<1, 1, 0, stream>>>(f1_ptrs[prev] + 3, d_sp4_seq, 2u, 2u);
+    }
+    return (int)cudaGetLastError();
+}
+
+__global__ void p2p_alltoall_sig_wait_kernel(
+    uint32_t* f_p0, uint32_t* f_p1, uint32_t* f_p2,
+    const uint32_t* my_f0, const uint32_t* my_f1, const uint32_t* my_f2,
+    uint32_t* d_seq, int inc_seq
+) {
+    if (threadIdx.x == 0) {
+        uint32_t seq = *d_seq;
+        if (inc_seq) { seq += 1u; *d_seq = seq; }
+        __threadfence_system();
+        st_release_sys_u32(f_p0, seq);
+        st_release_sys_u32(f_p1, seq);
+        st_release_sys_u32(f_p2, seq);
+        while (ld_acquire_sys_u32(my_f0) < seq) { __nanosleep(64); }
+        while (ld_acquire_sys_u32(my_f1) < seq) { __nanosleep(64); }
+        while (ld_acquire_sys_u32(my_f2) < seq) { __nanosleep(64); }
+    }
+}
+
+// Direct 1-Step Full-Mesh All-to-All for SP4 Engram K_rank (called on `stream` after p2p_stream is drained!).
+// Input:  in_k_bf16[4, q_elems]  (quadrants q = 0..3 of this rank's K_rank stream)
+// Output: out_k4_bf16[4, q_elems] (streams s = 0..3 for this rank's owned quadrant my_q = (5 - rank) & 3!)
+// Uses s1_bufs_0[0..28 MiB) + s1_bufs_1[0..14 MiB) and disjoint flags f1_ptrs[5..12], d_seq_counter[5]!
+int mz_p2p_alltoall_4rank_bf16(
+    int rank,
+    const void* in_k_bf16,
+    void** s1_bufs_0, void** s1_bufs_1,
+    uint32_t** f1_ptrs,
+    uint32_t* d_seq_counter,
+    void* out_k4_bf16,
+    int q_elems,
+    cudaStream_t stream
+) {
+    if (q_elems <= 0) return 0;
+    const size_t q_bytes = static_cast<size_t>(q_elems) * sizeof(__nv_bfloat16);
+    if (q_bytes > 14ULL * 1024ULL * 1024ULL) return (int)cudaErrorInvalidValue;
+    const int my_q = (5 - rank) & 3;
+    const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(in_k_bf16);
+    __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(out_k4_bf16);
+    uint32_t* d_a2a_seq = d_seq_counter + 5;
+
+    // Peer inbox slot on destination peer `p` for sender `s` (s != p): idx in {0, 1, 2}
+    auto peer_slot_ptr = [&](int dst_dev, int sender_r) -> void* {
+        const int idx = (sender_r < dst_dev) ? sender_r : (sender_r - 1);
+        if (idx == 0) return s1_bufs_0[dst_dev];
+        if (idx == 1) return static_cast<uint8_t*>(s1_bufs_0[dst_dev]) + 14ULL * 1024ULL * 1024ULL;
+        return s1_bufs_1[dst_dev];
+    };
+
+    // Entry barrier (f1[5..7]) ensures all peers finished prior s1_bufs use before writing!
+    int peers[3];
+    int pi = 0;
+    for (int p = 0; p < 4; ++p) if (p != rank) peers[pi++] = p;
+    p2p_alltoall_sig_wait_kernel<<<1, 1, 0, stream>>>(
+        f1_ptrs[peers[0]] + 5 + ((rank < peers[0]) ? rank : (rank - 1)),
+        f1_ptrs[peers[1]] + 5 + ((rank < peers[1]) ? rank : (rank - 1)),
+        f1_ptrs[peers[2]] + 5 + ((rank < peers[2]) ? rank : (rank - 1)),
+        f1_ptrs[rank] + 5, f1_ptrs[rank] + 6, f1_ptrs[rank] + 7,
+        d_a2a_seq, 1
+    );
+
+    // Local copy for own stream `rank` (my_q -> dst[rank])
+    cudaError_t err = cudaMemcpyAsync(
+        dst + static_cast<size_t>(rank) * q_elems,
+        src + static_cast<size_t>(my_q) * q_elems,
+        q_bytes, cudaMemcpyDeviceToDevice, stream
+    );
+    if (err != cudaSuccess) return (int)err;
+
+    // Direct P2P sends for the 3 remote quadrants q != my_q to owner(q) = (5 - q) & 3
+    for (int q = 0; q < 4; ++q) {
+        const int owner = (5 - q) & 3;
+        if (owner == rank) continue;
+        err = cudaMemcpyPeerAsync(
+            peer_slot_ptr(owner, rank), owner,
+            src + static_cast<size_t>(q) * q_elems, rank,
+            q_bytes, stream
+        );
+        if (err != cudaSuccess) return (int)err;
+    }
+
+    // Data-ready barrier (f1[8..10])
+    p2p_alltoall_sig_wait_kernel<<<1, 1, 0, stream>>>(
+        f1_ptrs[peers[0]] + 8 + ((rank < peers[0]) ? rank : (rank - 1)),
+        f1_ptrs[peers[1]] + 8 + ((rank < peers[1]) ? rank : (rank - 1)),
+        f1_ptrs[peers[2]] + 8 + ((rank < peers[2]) ? rank : (rank - 1)),
+        f1_ptrs[rank] + 8, f1_ptrs[rank] + 9, f1_ptrs[rank] + 10,
+        d_a2a_seq, 0
+    );
+
+    // Copy 3 received remote streams into dst[s]
+    for (int s = 0; s < 4; ++s) {
+        if (s == rank) continue;
+        err = cudaMemcpyAsync(
+            dst + static_cast<size_t>(s) * q_elems,
+            peer_slot_ptr(rank, s),
+            q_bytes, cudaMemcpyDeviceToDevice, stream
+        );
+        if (err != cudaSuccess) return (int)err;
+    }
+
+    // Trailing release barrier (f1[11..13]) so s1_bufs_0/1 are 100% consumed before returning!
+    p2p_alltoall_sig_wait_kernel<<<1, 1, 0, stream>>>(
+        f1_ptrs[peers[0]] + 11 + ((rank < peers[0]) ? rank : (rank - 1)),
+        f1_ptrs[peers[1]] + 11 + ((rank < peers[1]) ? rank : (rank - 1)),
+        f1_ptrs[peers[2]] + 11 + ((rank < peers[2]) ? rank : (rank - 1)),
+        f1_ptrs[rank] + 11, f1_ptrs[rank] + 12, f1_ptrs[rank] + 13,
+        d_a2a_seq, 0
+    );
+    return (int)cudaGetLastError();
+}
+
+// SM80 PTX L2 Cache-Line Invalidation (discard.global.L2 [%0], 128) for dead scratch buffers!
+// Evicts dirty write-back lines of dead intermediate buffers (tbo_moe_mid, tbo_q, tbo_attn_out, slab_scores)
+// WITHOUT writing them back to HBM2e, preserving 100% mathematical equivalence while saving HBM2e write BW!
+static inline int get_l2_discard_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("MONAIZI_L2_DISCARD");
+        cached = (env != nullptr && env[0] == '0') ? 0 : 1;
+    }
+    return cached;
+}
+
+__global__ void l2_discard_128b_kernel(uintptr_t base_addr, size_t n_lines) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = tid; i < n_lines; i += stride) {
+        const void* p = reinterpret_cast<const void*>(base_addr + (i << 7));
+        asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p));
+    }
+}
+
+int mz_l2_discard_range(void* ptr, size_t bytes, cudaStream_t stream) {
+    if (!get_l2_discard_enabled() || ptr == nullptr || bytes < (8ULL << 20)) return 0;
+    const uintptr_t p0 = (reinterpret_cast<uintptr_t>(ptr) + 127ULL) & ~uintptr_t(127ULL);
+    const uintptr_t p1 = (reinterpret_cast<uintptr_t>(ptr) + bytes) & ~uintptr_t(127ULL);
+    if (p1 <= p0) return 0;
+    const size_t n_lines = (p1 - p0) >> 7;
+    const size_t blocks_raw = (n_lines + 255ULL) >> 8;
+    const int grid = static_cast<int>(blocks_raw > 256ULL ? 256ULL : blocks_raw);
+    l2_discard_128b_kernel<<<grid, 256, 0, stream>>>(p0, n_lines);
+    return (int)cudaGetLastError();
+}
+
+} // extern "C"

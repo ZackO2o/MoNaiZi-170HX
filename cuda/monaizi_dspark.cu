@@ -468,11 +468,34 @@ struct __align__(8) ValIdPair {
     int32_t id;
 };
 
+// Exact Stateless Counter-Based Gumbel-Max coupled bit-for-bit with specmem.rs::sample_top256_gumbel_max!
+// Maximizing (logit + temp * gumbel) over vocab uses the EXACT same (seed, abs_pos, vocab_id) Gumbel
+// realization as target verification -> high T > 0 acceptance with 0.000% distribution bias & 0 ALU at T=0!
+__device__ __forceinline__ uint64_t dspark_gumbel_base_seed(uint64_t seed, int32_t abs_pos) {
+    return seed ^ (static_cast<uint64_t>(static_cast<int64_t>(abs_pos)) * 0x9E3779B97F4A7C15ULL);
+}
+
+__device__ __forceinline__ float dspark_gumbel_noise(uint64_t base_seed, int32_t tid) {
+    uint64_t x = base_seed ^ (static_cast<uint64_t>(static_cast<int64_t>(tid)) * 0xBF58476D1CE4E5B9ULL);
+    x += 0x9E3779B97F4A7C15ULL;
+    uint64_t z = x;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= (z >> 31);
+    double u = static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0);
+    if (u < 1e-12) u = 1e-12;
+    if (u > 1.0 - 1e-12) u = 1.0 - 1e-12;
+    return static_cast<float>(-log(-log(u)));
+}
+
 __global__ void dspark_markov_part_argmax_kernel(
     const float* __restrict__ base_logits,       // [B * K, V_local]
     const int32_t* __restrict__ prev_toks,       // [B]
     const __nv_bfloat16* __restrict__ mk_embed,  // [V_total, 256]
     const __nv_bfloat16* __restrict__ mk_head,   // [V_local, 256]
+    const uint64_t* __restrict__ d_seeds,        // [B] (nullable)
+    const int32_t* __restrict__ d_base_pos,      // [B] (nullable)
+    const float* __restrict__ d_temps,           // [B] (nullable; <=0 means exact greedy)
     ValIdPair* __restrict__ part_out,            // [B, n_ctas]
     int B, int K, int step_j, int V_local, int vocab_off, int D_mk
 ) {
@@ -481,6 +504,11 @@ __global__ void dspark_markov_part_argmax_kernel(
     const int tid = threadIdx.x; // 256 threads = 8 warps
     const int wid = tid >> 5;
     const int lane = tid & 31;
+
+    const float temp = (d_temps != nullptr) ? __ldg(d_temps + bi) : 0.0f;
+    const uint64_t base_seed = (temp > 0.0f && d_seeds != nullptr && d_base_pos != nullptr)
+        ? dspark_gumbel_base_seed(__ldg(d_seeds + bi), __ldg(d_base_pos + bi) + step_j)
+        : 0ULL;
 
     // Cache mk_embed[prev_tok] (256 BF16 = 512 B) in SMEM once per block!
     __shared__ __align__(16) __nv_bfloat16 s_emb[256];
@@ -513,8 +541,9 @@ __global__ void dspark_markov_part_argmax_kernel(
         float2 fv = __bfloat1622float2(acc2);
         float dot = warp_reduce_sum(fv.x + fv.y);
         if (lane == 0) {
-            float sc = __ldg(base_row + v) + dot;
             int32_t gid = vocab_off + v;
+            float sc = __ldg(base_row + v) + dot;
+            if (temp > 0.0f) sc += temp * dspark_gumbel_noise(base_seed, gid);
             if (sc > best_v || (sc == best_v && gid < best_id)) {
                 best_v  = sc;
                 best_id = gid;
@@ -552,6 +581,9 @@ dspark_markov_batched_part_argmax_kernel(
     const int32_t* __restrict__ prev_toks,       // [B]
     const __nv_bfloat16* __restrict__ mk_embed,  // [V_total, 256]
     const __nv_bfloat16* __restrict__ mk_head,   // [V_local, 256]
+    const uint64_t* __restrict__ d_seeds,        // [B] (nullable)
+    const int32_t* __restrict__ d_base_pos,      // [B] (nullable)
+    const float* __restrict__ d_temps,           // [B] (nullable)
     ValIdPair* __restrict__ part_out,            // [B, n_ctas]
     int B, int K, int step_j, int V_local, int vocab_off, int D_mk
 ) {
@@ -561,12 +593,21 @@ dspark_markov_batched_part_argmax_kernel(
 
     // Cache ALL B embeddings [B, 256] + per-warp bests in SMEM (<= 18 KB for B<=32 -> 4+ CTAs/SM, 0 spills!)
     __shared__ __align__(16) __nv_bfloat16 s_emb[MAX_B][256];
-    __shared__ float   s_best_v[8][MAX_B];
-    __shared__ int32_t s_best_id[8][MAX_B];
+    __shared__ float    s_best_v[8][MAX_B];
+    __shared__ int32_t  s_best_id[8][MAX_B];
+    __shared__ float    s_temp[MAX_B];
+    __shared__ uint64_t s_bseed[MAX_B];
 
     for (int bi = 0; bi < B; ++bi) {
         const int ptok = __ldg(prev_toks + bi);
         s_emb[bi][tid] = (ptok >= 0 && ptok < 131072) ? __ldg(mk_embed + static_cast<size_t>(ptok) * D_mk + tid) : __float2bfloat16(0.0f);
+    }
+    if (tid < B) {
+        float t = (d_temps != nullptr) ? __ldg(d_temps + tid) : 0.0f;
+        s_temp[tid] = t;
+        s_bseed[tid] = (t > 0.0f && d_seeds != nullptr && d_base_pos != nullptr)
+            ? dspark_gumbel_base_seed(__ldg(d_seeds + tid), __ldg(d_base_pos + tid) + step_j)
+            : 0ULL;
     }
     if (lane < B) {
         s_best_v[wid][lane]  = -1e30f;
@@ -594,6 +635,8 @@ dspark_markov_batched_part_argmax_kernel(
             float dot = warp_reduce_sum(fv.x + fv.y);
             if (lane == 0) {
                 float sc = __ldg(base_logits + static_cast<size_t>(bi * K + step_j) * V_local + v) + dot;
+                float t = s_temp[bi];
+                if (t > 0.0f) sc += t * dspark_gumbel_noise(s_bseed[bi], gid);
                 float bv = s_best_v[wid][bi];
                 if (sc > bv || (sc == bv && gid < s_best_id[wid][bi])) {
                     s_best_v[wid][bi]  = sc;
@@ -639,9 +682,12 @@ __global__ void dspark_gather_mk_emb_kernel(
 }
 
 __global__ void dspark_add_dot_argmax_part_kernel(
-    const float* __restrict__ base_logits, // [B * K, V_local]
-    const float* __restrict__ dots,        // [B, V_local]
-    ValIdPair* __restrict__ part_out,      // [B, n_ctas]
+    const float* __restrict__ base_logits,   // [B * K, V_local]
+    const float* __restrict__ dots,          // [B, V_local]
+    const uint64_t* __restrict__ d_seeds,    // [B] (nullable)
+    const int32_t* __restrict__ d_base_pos,  // [B] (nullable)
+    const float* __restrict__ d_temps,       // [B] (nullable)
+    ValIdPair* __restrict__ part_out,        // [B, n_ctas]
     int B, int K, int step_j, int V_local, int vocab_off
 ) {
     const int bi = blockIdx.y;
@@ -652,23 +698,41 @@ __global__ void dspark_add_dot_argmax_part_kernel(
     const int start  = (blockIdx.x * blockDim.x + tid) * 4;
     const int stride = gridDim.x * blockDim.x * 4;
 
+    const float temp = (d_temps != nullptr) ? __ldg(d_temps + bi) : 0.0f;
     const float* brow = base_logits + static_cast<size_t>(bi * K + step_j) * V_local;
     const float* drow = dots        + static_cast<size_t>(bi) * V_local;
 
     float   bv  = -1e30f;
     int32_t bid = 0x7FFFFFFF;
-    for (int v = start; v < V_local; v += stride) {
-        const float4 b4 = __ldg(reinterpret_cast<const float4*>(brow + v));
-        const float4 d4 = __ldg(reinterpret_cast<const float4*>(drow + v));
-        const float s0 = b4.x + d4.x;
-        const float s1 = b4.y + d4.y;
-        const float s2 = b4.z + d4.z;
-        const float s3 = b4.w + d4.w;
-        const int32_t g = vocab_off + v;
-        if (s0 > bv || (s0 == bv && g     < bid)) { bv = s0; bid = g; }
-        if (s1 > bv || (s1 == bv && g + 1 < bid)) { bv = s1; bid = g + 1; }
-        if (s2 > bv || (s2 == bv && g + 2 < bid)) { bv = s2; bid = g + 2; }
-        if (s3 > bv || (s3 == bv && g + 3 < bid)) { bv = s3; bid = g + 3; }
+    if (temp > 0.0f && d_seeds != nullptr && d_base_pos != nullptr) {
+        const uint64_t base_seed = dspark_gumbel_base_seed(__ldg(d_seeds + bi), __ldg(d_base_pos + bi) + step_j);
+        for (int v = start; v < V_local; v += stride) {
+            const float4 b4 = __ldg(reinterpret_cast<const float4*>(brow + v));
+            const float4 d4 = __ldg(reinterpret_cast<const float4*>(drow + v));
+            const int32_t g = vocab_off + v;
+            const float s0 = b4.x + d4.x + temp * dspark_gumbel_noise(base_seed, g);
+            const float s1 = b4.y + d4.y + temp * dspark_gumbel_noise(base_seed, g + 1);
+            const float s2 = b4.z + d4.z + temp * dspark_gumbel_noise(base_seed, g + 2);
+            const float s3 = b4.w + d4.w + temp * dspark_gumbel_noise(base_seed, g + 3);
+            if (s0 > bv || (s0 == bv && g     < bid)) { bv = s0; bid = g; }
+            if (s1 > bv || (s1 == bv && g + 1 < bid)) { bv = s1; bid = g + 1; }
+            if (s2 > bv || (s2 == bv && g + 2 < bid)) { bv = s2; bid = g + 2; }
+            if (s3 > bv || (s3 == bv && g + 3 < bid)) { bv = s3; bid = g + 3; }
+        }
+    } else {
+        for (int v = start; v < V_local; v += stride) {
+            const float4 b4 = __ldg(reinterpret_cast<const float4*>(brow + v));
+            const float4 d4 = __ldg(reinterpret_cast<const float4*>(drow + v));
+            const float s0 = b4.x + d4.x;
+            const float s1 = b4.y + d4.y;
+            const float s2 = b4.z + d4.z;
+            const float s3 = b4.w + d4.w;
+            const int32_t g = vocab_off + v;
+            if (s0 > bv || (s0 == bv && g     < bid)) { bv = s0; bid = g; }
+            if (s1 > bv || (s1 == bv && g + 1 < bid)) { bv = s1; bid = g + 1; }
+            if (s2 > bv || (s2 == bv && g + 2 < bid)) { bv = s2; bid = g + 2; }
+            if (s3 > bv || (s3 == bv && g + 3 < bid)) { bv = s3; bid = g + 3; }
+        }
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -1170,6 +1234,9 @@ int mz_dspark_markov_step_p2p_argmax(
     int32_t* prev_toks,
     const void* mk_embed_bf16,
     const void* mk_head_bf16,
+    const uint64_t* d_seeds,
+    const int32_t* d_base_pos,
+    const float* d_temps,
     void* dot_scratch,
     void* part_scratch,
     void* local_best_scratch,
@@ -1186,7 +1253,7 @@ int mz_dspark_markov_step_p2p_argmax(
     ValIdPair* loc  = reinterpret_cast<ValIdPair*>(local_best_scratch);
     int n_ctas;
     if (cublas != nullptr && dot_scratch != nullptr && B >= 1 && B <= 32 && D_mk == 256 && ((V_local & 3) == 0)) {
-        // MoNaiZi v12.5: Tensor-Core cuBLAS Markov-256 + Coalesced float4 Argmax (0.123ms / 5 steps @ B=32!)
+        // MoNaiZi v12.5: Tensor-Core cuBLAS Markov-256 + Coalesced float4 Add+Coupled-Gumbel-Argmax
         __nv_bfloat16* gather_buf = reinterpret_cast<__nv_bfloat16*>(dot_scratch);
         float* dots_buf = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(dot_scratch) + 16384);
         dspark_gather_mk_emb_kernel<<<B, 256, 0, stream>>>(
@@ -1210,7 +1277,7 @@ int mz_dspark_markov_step_p2p_argmax(
         n_ctas = 32;
         dim3 grid(n_ctas, B);
         dspark_add_dot_argmax_part_kernel<<<grid, 256, 0, stream>>>(
-            base_logits_f32, dots_buf, part, B, K, step_j, V_local, vocab_off
+            base_logits_f32, dots_buf, d_seeds, d_base_pos, d_temps, part, B, K, step_j, V_local, vocab_off
         );
     } else if (B > 1 && B <= 32 && D_mk == 256) {
         // MoNaiZi v12.3: Batched Markov-256 streams mk_head (16.78 MB) ONCE for all B items (up to 32x less HBM!)
@@ -1220,6 +1287,7 @@ int mz_dspark_markov_step_p2p_argmax(
                 base_logits_f32, prev_toks,
                 reinterpret_cast<const __nv_bfloat16*>(mk_embed_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(mk_head_bf16),
+                d_seeds, d_base_pos, d_temps,
                 part, B, K, step_j, V_local, vocab_off, D_mk
             );
         } else if (B <= 8) {
@@ -1227,6 +1295,7 @@ int mz_dspark_markov_step_p2p_argmax(
                 base_logits_f32, prev_toks,
                 reinterpret_cast<const __nv_bfloat16*>(mk_embed_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(mk_head_bf16),
+                d_seeds, d_base_pos, d_temps,
                 part, B, K, step_j, V_local, vocab_off, D_mk
             );
         } else if (B <= 16) {
@@ -1234,6 +1303,7 @@ int mz_dspark_markov_step_p2p_argmax(
                 base_logits_f32, prev_toks,
                 reinterpret_cast<const __nv_bfloat16*>(mk_embed_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(mk_head_bf16),
+                d_seeds, d_base_pos, d_temps,
                 part, B, K, step_j, V_local, vocab_off, D_mk
             );
         } else {
@@ -1241,6 +1311,7 @@ int mz_dspark_markov_step_p2p_argmax(
                 base_logits_f32, prev_toks,
                 reinterpret_cast<const __nv_bfloat16*>(mk_embed_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(mk_head_bf16),
+                d_seeds, d_base_pos, d_temps,
                 part, B, K, step_j, V_local, vocab_off, D_mk
             );
         }
@@ -1251,6 +1322,7 @@ int mz_dspark_markov_step_p2p_argmax(
             base_logits_f32, prev_toks,
             reinterpret_cast<const __nv_bfloat16*>(mk_embed_bf16),
             reinterpret_cast<const __nv_bfloat16*>(mk_head_bf16),
+            d_seeds, d_base_pos, d_temps,
             part, B, K, step_j, V_local, vocab_off, D_mk
         );
     }

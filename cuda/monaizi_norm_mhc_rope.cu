@@ -1843,7 +1843,7 @@ int mz_mhc_post_combine_pre_rmsnorm_sinkhorn_bf16(
     int M, int H, float rms_eps, float hc_eps, int sink_iters, cudaStream_t stream
 ) {
     if (M <= 0) return 0;
-    if (M >= 256 && H == 5120) {
+    if (M >= 64 && H == 5120) {
         const bool do_xnorm = (cur_pre_mix != nullptr && out_x_norm != nullptr && cur_norm_w_bf16 != nullptr);
         mhc_v17_fused_bm16_c128_kernel<<<(M + 15) / 16, 128, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(residual_h4),
@@ -2078,6 +2078,179 @@ int mz_engram_tp4_val_add_sqrsum_bf16(
         reinterpret_cast<__nv_bfloat16*>(h4_bf16),
         reinterpret_cast<const __nv_bfloat16*>(kv_10240_bf16),
         gates_4xM, out_h4_sqrsum, M, H
+    );
+    return (int)cudaGetLastError();
+}
+
+// MoNaiZi Phase 2 SP4 Engram: extract contiguous K_rank[M, H] from kv_10240[M, 2, H]
+__global__ void engram_sp4_extract_k_kernel(
+    const __nv_bfloat16* __restrict__ kv_10240,
+    __nv_bfloat16* __restrict__ out_k,
+    int M, int H
+) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int h8 = H >> 3;
+    const float4* src = reinterpret_cast<const float4*>(kv_10240 + (static_cast<size_t>(m) * 2 + 0) * H);
+    float4* dst = reinterpret_cast<float4*>(out_k + static_cast<size_t>(m) * H);
+    for (int d8 = threadIdx.x; d8 < h8; d8 += blockDim.x) {
+        dst[d8] = __ldg(src + d8);
+    }
+}
+
+// MoNaiZi Phase 2 SP4 Engram: compute all 4 stream gates + val add + h4_sqrsum locally on rank's quadrant!
+// Inputs:
+//   h4[M_valid, 4, H]         : local quadrant residual streams (updated in-place!)
+//   k4[4, q_rows, H]          : gathered K_0..K_3 for local quadrant
+//   kv_10240_q[M_valid, 2, H] : local quadrant [K_rank, V] (reads V at +H!)
+//   q_weight[4, H], k_weight[4, H], img_mask_q (nullable [M_valid])
+__global__ void engram_sp4_apply_kernel(
+    __nv_bfloat16* __restrict__ h4,
+    const __nv_bfloat16* __restrict__ k4,
+    const __nv_bfloat16* __restrict__ kv_10240_q,
+    const __nv_bfloat16* __restrict__ q_weight,
+    const __nv_bfloat16* __restrict__ k_weight,
+    const uint8_t* __restrict__ img_mask_q,
+    float* __restrict__ out_h4_sqrsum,
+    int M_valid, int q_rows, int H, float eps
+) {
+    const int m = blockIdx.x;
+    if (m >= M_valid) return;
+    const int tid = threadIdx.x;
+    const int h8 = H >> 3;
+    const bool masked = (img_mask_q != nullptr && img_mask_q[m] != 0u);
+    __shared__ float sm_h[8], sm_k[8], sm_d[8];
+    __shared__ float s_gate[4];
+
+    if (masked) {
+        if (tid < 4) s_gate[tid] = 0.0f;
+    } else {
+        for (int s = 0; s < 4; ++s) {
+            const float4* hs4 = reinterpret_cast<const float4*>(h4 + (static_cast<size_t>(m) * 4 + s) * H);
+            const float4* ks4 = reinterpret_cast<const float4*>(k4 + (static_cast<size_t>(s) * q_rows + m) * H);
+            const float4* qw4 = reinterpret_cast<const float4*>(q_weight + static_cast<size_t>(s) * H);
+            const float4* kw4 = reinterpret_cast<const float4*>(k_weight + static_cast<size_t>(s) * H);
+            float h_sq = 0.0f, k_sq = 0.0f, dot = 0.0f;
+            for (int d8 = tid; d8 < h8; d8 += 256) {
+                const float4 hv4 = __ldg(hs4 + d8);
+                const float4 kv4 = __ldg(ks4 + d8);
+                const float4 qv4 = __ldg(qw4 + d8);
+                const float4 wv4 = __ldg(kw4 + d8);
+                const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hv4);
+                const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kv4);
+                const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv4);
+                const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv4);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 hf = __bfloat1622float2(h2[j]);
+                    float2 kf = __bfloat1622float2(k2[j]);
+                    float2 qf = __bfloat1622float2(q2[j]);
+                    float2 wf = __bfloat1622float2(w2[j]);
+                    h_sq = fmaf(hf.x, hf.x, fmaf(hf.y, hf.y, h_sq));
+                    k_sq = fmaf(kf.x, kf.x, fmaf(kf.y, kf.y, k_sq));
+                    dot  = fmaf(hf.x * (qf.x * wf.x), kf.x, fmaf(hf.y * (qf.y * wf.y), kf.y, dot));
+                }
+            }
+            float wh = warp_reduce_sum(h_sq);
+            float wk = warp_reduce_sum(k_sq);
+            float wd = warp_reduce_sum(dot);
+            if ((tid & 31) == 0) {
+                int wid = tid >> 5;
+                sm_h[wid] = wh; sm_k[wid] = wk; sm_d[wid] = wd;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                double th = 0.0, tk = 0.0, td = 0.0;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) { th += sm_h[i]; tk += sm_k[i]; td += sm_d[i]; }
+                const double rstd = (1.0 / sqrt(th / static_cast<double>(H) + static_cast<double>(eps)))
+                                  * (1.0 / sqrt(tk / static_cast<double>(H) + static_cast<double>(eps)));
+                const double d_scaled = td * rstd / sqrt(static_cast<double>(H));
+                const float mag = sqrtf(fmaxf(fabsf(static_cast<float>(d_scaled)), 1e-6f));
+                const float signed_mag = (d_scaled < 0.0) ? -mag : mag;
+                s_gate[s] = 1.0f / (1.0f + expf(-signed_mag));
+            }
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+
+    const float g0 = s_gate[0], g1 = s_gate[1], g2 = s_gate[2], g3 = s_gate[3];
+    const float4* val4 = reinterpret_cast<const float4*>(kv_10240_q + (static_cast<size_t>(m) * 2 + 1) * H);
+    float4* ptrs[4] = {
+        reinterpret_cast<float4*>(h4 + (static_cast<size_t>(m) * 4 + 0) * H),
+        reinterpret_cast<float4*>(h4 + (static_cast<size_t>(m) * 4 + 1) * H),
+        reinterpret_cast<float4*>(h4 + (static_cast<size_t>(m) * 4 + 2) * H),
+        reinterpret_cast<float4*>(h4 + (static_cast<size_t>(m) * 4 + 3) * H),
+    };
+    const float gs[4] = { g0, g1, g2, g3 };
+    float sq_sum = 0.0f;
+    for (int d8 = tid; d8 < h8; d8 += 256) {
+        const float4 vv4 = __ldg(val4 + d8);
+        const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vv4);
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const float4 hv4 = __ldg(ptrs[s] + d8);
+            const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hv4);
+            const float g = gs[s];
+            __nv_bfloat162 o2[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 hf = __bfloat1622float2(h2[j]);
+                float2 vf = __bfloat1622float2(v2[j]);
+                float nx = fmaf(g, vf.x, hf.x);
+                float ny = fmaf(g, vf.y, hf.y);
+                __nv_bfloat162 ob = __floats2bfloat162_rn(nx, ny);
+                o2[j] = ob;
+                float2 rf = __bfloat1622float2(ob);
+                sq_sum = fmaf(rf.x, rf.x, fmaf(rf.y, rf.y, sq_sum));
+            }
+            ptrs[s][d8] = *reinterpret_cast<const float4*>(o2);
+        }
+    }
+    float wsq = warp_reduce_sum(sq_sum);
+    if ((tid & 31) == 0) sm_h[tid >> 5] = wsq;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += sm_h[i];
+        out_h4_sqrsum[m] = tot;
+    }
+}
+
+int mz_engram_sp4_extract_k_bf16(
+    const void* kv_10240_bf16, void* out_k_bf16,
+    int M, int H, cudaStream_t stream
+) {
+    if (M <= 0) return 0;
+    engram_sp4_extract_k_kernel<<<M, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(kv_10240_bf16),
+        reinterpret_cast<__nv_bfloat16*>(out_k_bf16),
+        M, H
+    );
+    return (int)cudaGetLastError();
+}
+
+int mz_engram_sp4_apply_bf16(
+    void* h4_q_bf16,
+    const void* k4_q_bf16,
+    const void* kv_10240_q_bf16,
+    const void* q_weight_bf16,
+    const void* k_weight_bf16,
+    const uint8_t* img_mask_q,
+    float* out_h4_sqrsum_q,
+    int M_valid, int q_rows, int H, float eps, cudaStream_t stream
+) {
+    if (M_valid <= 0) return 0;
+    engram_sp4_apply_kernel<<<M_valid, 256, 0, stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(h4_q_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(k4_q_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(kv_10240_q_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(q_weight_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(k_weight_bf16),
+        img_mask_q, out_h4_sqrsum_q,
+        M_valid, q_rows, H, eps
     );
     return (int)cudaGetLastError();
 }

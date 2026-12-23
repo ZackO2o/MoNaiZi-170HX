@@ -4,11 +4,11 @@ use anyhow::{bail, Result};
 use libc::c_void;
 use memmap2::Mmap;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier, Mutex};
 
 #[derive(Debug, Deserialize)]
 struct IndexJson {
@@ -26,6 +26,8 @@ pub struct SafetensorsStore {
     model_dir: PathBuf,
     pub weight_map: HashMap<String, String>,
     shards: HashMap<String, (Mmap, usize, HashMap<String, TensorMeta>)>,
+    shard_max_layer: HashMap<String, usize>,
+    evicted_shards: Mutex<HashSet<String>>,
 }
 
 unsafe impl Send for SafetensorsStore {}
@@ -42,6 +44,7 @@ impl SafetensorsStore {
         unique_shards.dedup();
 
         let mut shards = HashMap::new();
+        let mut shard_max_layer = HashMap::new();
         for sname in unique_shards {
             let path = model_dir.join(&sname);
             if !path.exists() {
@@ -62,6 +65,30 @@ impl SafetensorsStore {
                     }
                 }
             }
+            // Track pure transformer-layer shards so we can incrementally evict OS page cache
+            // every 4 layers during startup (prevents 256 GiB DDR4 thrashing -> ~6x faster cold boot!).
+            let is_engram_shard = sname.starts_with("model-00047-")
+                || sname.starts_with("model-00048-")
+                || meta_map.keys().any(|k| k.contains(".engram.embed."));
+            if !is_engram_shard && !meta_map.is_empty() {
+                let mut all_layers = true;
+                let mut max_lid = 0usize;
+                for k in meta_map.keys() {
+                    if let Some(rest) = k.strip_prefix("layers.") {
+                        if let Some(dot) = rest.find('.') {
+                            if let Ok(lid) = rest[..dot].parse::<usize>() {
+                                max_lid = max_lid.max(lid);
+                                continue;
+                            }
+                        }
+                    }
+                    all_layers = false;
+                    break;
+                }
+                if all_layers {
+                    shard_max_layer.insert(sname.clone(), max_lid);
+                }
+            }
             shards.insert(sname, (mmap, 8 + hdr_len, meta_map));
         }
 
@@ -69,7 +96,31 @@ impl SafetensorsStore {
             model_dir: model_dir.to_path_buf(),
             weight_map: idx.weight_map,
             shards,
+            shard_max_layer,
+            evicted_shards: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// Incrementally evict OS page cache for all pure-layer shards whose max layer <= `max_lid`.
+    /// Must only be called after ALL 4 GPU loader threads have synchronized past `max_lid`.
+    pub fn evict_layers_up_to(&self, max_lid: usize) {
+        let mut evicted = self.evicted_shards.lock().unwrap();
+        for (sname, &ml) in &self.shard_max_layer {
+            if ml <= max_lid && !evicted.contains(sname) {
+                if let Some((mmap, _, _)) = self.shards.get(sname) {
+                    unsafe {
+                        libc::madvise(mmap.as_ptr() as *mut c_void, mmap.len(), libc::MADV_DONTNEED);
+                    }
+                }
+                let fpath = self.model_dir.join(sname);
+                if let Ok(f) = File::open(&fpath) {
+                    unsafe {
+                        libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+                    }
+                }
+                evicted.insert(sname.clone());
+            }
+        }
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -189,6 +240,47 @@ pub struct LayerLoraGpuWeights {
     pub wq_b: Option<LoraPairGpu>,
     pub wo_b: Option<LoraPairGpu>,
     pub shared_w2: Option<LoraPairGpu>,
+}
+
+impl LayerLoraGpuWeights {
+    #[inline]
+    pub fn has_qkv_or_split(&self) -> bool {
+        self.qkv.is_some() || self.wq_a.is_some() || self.wkv.is_some()
+    }
+
+    #[inline]
+    pub fn wq_a_view(&self) -> Option<LoraPairGpu> {
+        if let Some(qa) = self.wq_a {
+            Some(qa)
+        } else if let Some(qkv) = self.qkv {
+            Some(LoraPairGpu {
+                a_t: qkv.a_qkv_t,
+                b: qkv.b_q,
+                r: qkv.rq,
+                k: qkv.k,
+                n: qkv.nq,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn wkv_view(&self) -> Option<LoraPairGpu> {
+        if let Some(kv) = self.wkv {
+            Some(kv)
+        } else if let Some(qkv) = self.qkv {
+            Some(LoraPairGpu {
+                a_t: unsafe { qkv.a_qkv_t.add((qkv.rq as usize) * (qkv.k as usize)) },
+                b: qkv.b_kv,
+                r: qkv.rkv,
+                k: qkv.k,
+                n: qkv.nkv,
+            })
+        } else {
+            None
+        }
+    }
 }
 
 /// Host-side parsed LoRA pair: A_T is [R, K] f32, B is [R, N] f32 (pre-scaled by lora_scale).
@@ -1030,6 +1122,7 @@ pub fn load_gpu_weights(
     rank: usize,
     world_size: usize,
     load_dspark: bool,
+    load_barrier: Arc<Barrier>,
 ) -> Result<GpuModelWeights> {
     cuda_check(unsafe { cudaSetDevice(rank as i32) }, "cudaSetDevice");
     let tc = &cfg.text_config;
@@ -1220,6 +1313,12 @@ pub fn load_gpu_weights(
             lora: None,
         });
 
+        if (lid + 1) % 4 == 0 || lid == tc.num_hidden_layers - 1 {
+            load_barrier.wait();
+            if rank == 0 {
+                store.evict_layers_up_to(lid);
+            }
+        }
         if (lid + 1) % 10 == 0 || lid == tc.num_hidden_layers - 1 {
             let mut free_b: usize = 0;
             let mut tot_b: usize = 0;

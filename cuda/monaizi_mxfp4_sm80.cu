@@ -2115,7 +2115,7 @@ static inline int get_moe_pair_enabled() {
     static int cached = -1;
     if (cached < 0) {
         const char* env = getenv("MONAIZI_MOE_PAIR");
-        cached = (env != nullptr && env[0] == '0') ? 0 : 1;
+        cached = (env != nullptr && env[0] == '1') ? 1 : 0;
     }
     return cached;
 }
@@ -2650,17 +2650,17 @@ mxfp4_v27_w1w3_bm64_pair_split_kernel(
                     int s0 = s_sid[r0], s1 = s_sid[r1];
                     if (s0 >= 0) {
                         __nv_bfloat16* o = mid_out + static_cast<size_t>(s0) * N + col;
-                        o[0]  = swiglu_clamped<false>(sG[nw_loc][r0][g + 0],  acc[h][0][0], swiglu_limit);
-                        o[8]  = swiglu_clamped<false>(sG[nw_loc][r0][g + 8],  acc[h][0][2], swiglu_limit);
-                        o[16] = swiglu_clamped<false>(sG[nw_loc][r0][g + 16], acc[h][1][0], swiglu_limit);
-                        o[24] = swiglu_clamped<false>(sG[nw_loc][r0][g + 24], acc[h][1][2], swiglu_limit);
+                        o[0]  = swiglu_v21_raw(sG[nw_loc][r0][g + 0],  acc[h][0][0], swiglu_limit);
+                        o[8]  = swiglu_v21_raw(sG[nw_loc][r0][g + 8],  acc[h][0][2], swiglu_limit);
+                        o[16] = swiglu_v21_raw(sG[nw_loc][r0][g + 16], acc[h][1][0], swiglu_limit);
+                        o[24] = swiglu_v21_raw(sG[nw_loc][r0][g + 24], acc[h][1][2], swiglu_limit);
                     }
                     if (s1 >= 0) {
                         __nv_bfloat16* o = mid_out + static_cast<size_t>(s1) * N + col;
-                        o[0]  = swiglu_clamped<false>(sG[nw_loc][r1][g + 0],  acc[h][0][1], swiglu_limit);
-                        o[8]  = swiglu_clamped<false>(sG[nw_loc][r1][g + 8],  acc[h][0][3], swiglu_limit);
-                        o[16] = swiglu_clamped<false>(sG[nw_loc][r1][g + 16], acc[h][1][1], swiglu_limit);
-                        o[24] = swiglu_clamped<false>(sG[nw_loc][r1][g + 24], acc[h][1][3], swiglu_limit);
+                        o[0]  = swiglu_v21_raw(sG[nw_loc][r1][g + 0],  acc[h][0][1], swiglu_limit);
+                        o[8]  = swiglu_v21_raw(sG[nw_loc][r1][g + 8],  acc[h][0][3], swiglu_limit);
+                        o[16] = swiglu_v21_raw(sG[nw_loc][r1][g + 16], acc[h][1][1], swiglu_limit);
+                        o[24] = swiglu_v21_raw(sG[nw_loc][r1][g + 24], acc[h][1][3], swiglu_limit);
                     }
                 }
             }
@@ -3866,6 +3866,11 @@ int mz_init_luts_on_current_device(void) {
     cudaFuncSetAttribute(mxfp4_v25_w1w3_bm32_split_tail_kernel<1, 10>, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
     cudaFuncSetAttribute(mxfp4_v25_w1w3_bm32_split_tail_kernel<2, 6>, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
     cudaFuncSetAttribute(mxfp4_v25_w1w3_bm32_split_tail_kernel<3, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    cudaFuncSetAttribute(mxfp4_v27_w1w3_bm64_pair_split_kernel<4, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    cudaFuncSetAttribute(mxfp4_v27_w1w3_bm64_pair_split_kernel<3, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    cudaFuncSetAttribute(mxfp4_v27_w1w3_bm64_pair_split_kernel<2, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    cudaFuncSetAttribute(mxfp4_v27_w1w3_bm64_pair_split_kernel<1, 8>, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    cudaFuncSetAttribute(mxfp4_v26_w2_bm64_pair_hmul2u_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
     init_fp8_lut_current_device();
     init_csa2_attn_attrs_current_device();
     return (int)cudaGetLastError();

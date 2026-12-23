@@ -1,5 +1,5 @@
 use crate::dsml::{parse_all_tool_calls, sanitize_tool_arguments, StreamToolBuffer};
-use crate::engine::{Ddr4KvBlob, MoNaiZiEngine, LIVE_PROFILE, LIVE_TIMING};
+use crate::engine::{Ddr4KvBlob, DsparkDraftItem, MoNaiZiEngine, LIVE_PROFILE, LIVE_TIMING};
 use crate::guidance::{parse_response_format, GuidanceFactory, GuidanceMatcher};
 use crate::loader::{LoraHostBundle, LoraSummary};
 use crate::snapshot::KvSnapshotStore;
@@ -571,6 +571,63 @@ fn detect_repetition_in_slice(ids: &[i32], in_thinking: bool, thinking_tokens: u
     false
 }
 
+fn yoco_ced_enabled() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        !matches!(
+            std::env::var("MONAIZI_YOCO_CED")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "off" | "disabled"
+        )
+    })
+}
+
+/// Exact streaming stop-string holdback helper:
+/// Appends `piece` into `holdback`, checks for the earliest complete match of any non-empty
+/// stop string, and otherwise flushes only the prefix guaranteed NOT to begin a partial stop match.
+/// Returns `(safe_text_to_emit, matched_stop)`.
+fn push_stop_holdback(holdback: &mut String, piece: &str, stops: &[String]) -> (String, bool) {
+    holdback.push_str(piece);
+    let mut earliest: Option<usize> = None;
+    for st in stops {
+        if st.is_empty() {
+            continue;
+        }
+        if let Some(pos) = holdback.find(st.as_str()) {
+            earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+        }
+    }
+    if let Some(pos) = earliest {
+        let emit = holdback[..pos].to_string();
+        holdback.clear();
+        return (emit, true);
+    }
+    let mut keep_suffix = 0usize;
+    for st in stops {
+        if st.len() <= 1 {
+            continue;
+        }
+        let max_k = holdback.len().min(st.len() - 1);
+        for (idx, _) in st.char_indices().skip(1) {
+            if idx > max_k {
+                break;
+            }
+            if holdback.ends_with(&st[..idx]) && idx > keep_suffix {
+                keep_suffix = idx;
+            }
+        }
+    }
+    let safe_len = holdback.len() - keep_suffix;
+    if safe_len == 0 {
+        return (String::new(), false);
+    }
+    let emit: String = holdback.drain(..safe_len).collect();
+    (emit, false)
+}
+
 struct ActiveSlot {
     slot_id: i32,
     all_tokens: Vec<i32>,
@@ -590,7 +647,7 @@ struct ActiveSlot {
     vis_anchor: Option<u32>,
     vis_anchor_str: String,
     pending_vis: Vec<u32>,
-    recent_text: String,
+    stop_holdback: String,
     in_thinking: bool,
     thinking_tokens: usize,
     total_reasoning_tokens: usize,
@@ -756,6 +813,9 @@ impl ActiveSlot {
                     && self.generated_ids.len() + 4 < self.params.max_tokens
                     && self.all_tokens.len() + 4 < max_model_len
                 {
+                    if !self.stop_holdback.is_empty() {
+                        step_delta.push_str(&std::mem::take(&mut self.stop_holdback));
+                    }
                     if !step_delta.is_empty() || !step_ids.is_empty() {
                         let _ = self.tx.send(TokenEvent::Token {
                             token_ids: std::mem::take(&mut step_ids),
@@ -784,6 +844,9 @@ impl ActiveSlot {
             if tok == TOK_THINK_START || tok == TOK_THINK_END {
                 if tok == TOK_THINK_START && self.think_force_closed {
                     // Never allow re-entering `<think>` after a forced budget/loop close!
+                    if !self.stop_holdback.is_empty() {
+                        step_delta.push_str(&std::mem::take(&mut self.stop_holdback));
+                    }
                     if !step_delta.is_empty() || !step_ids.is_empty() {
                         let _ = self.tx.send(TokenEvent::Token {
                             token_ids: std::mem::take(&mut step_ids),
@@ -800,6 +863,9 @@ impl ActiveSlot {
                     committed_len = idx + 1;
                     force_think_end = true;
                     break;
+                }
+                if !self.stop_holdback.is_empty() {
+                    step_delta.push_str(&std::mem::take(&mut self.stop_holdback));
                 }
                 if !step_delta.is_empty() || !step_ids.is_empty() {
                     let _ = self.tx.send(TokenEvent::Token {
@@ -829,6 +895,9 @@ impl ActiveSlot {
             // Enforce thinking budget cap BEFORE committing an over-budget thinking token.
             if self.in_thinking && self.params.thinking_budget > 0 {
                 if self.thinking_tokens >= self.params.thinking_budget {
+                    if !self.stop_holdback.is_empty() {
+                        step_delta.push_str(&std::mem::take(&mut self.stop_holdback));
+                    }
                     if !step_delta.is_empty() || !step_ids.is_empty() {
                         let _ = self.tx.send(TokenEvent::Token {
                             token_ids: std::mem::take(&mut step_ids),
@@ -908,26 +977,16 @@ impl ActiveSlot {
             };
 
             if !piece_str.ends_with('\u{fffd}') && !piece_str.is_empty() {
-                step_delta.push_str(piece_str);
                 if !self.params.stop.is_empty() {
-                    self.recent_text.push_str(piece_str);
-                    if self.recent_text.len() > 256 {
-                        let cut = self.recent_text.len() - 128;
-                        let mut b = cut;
-                        while b < self.recent_text.len() && !self.recent_text.is_char_boundary(b) {
-                            b += 1;
-                        }
-                        self.recent_text.drain(..b);
-                    }
-                    if self
-                        .params
-                        .stop
-                        .iter()
-                        .any(|st| !st.is_empty() && self.recent_text.ends_with(st.as_str()))
-                    {
+                    let (safe_emit, matched) =
+                        push_stop_holdback(&mut self.stop_holdback, piece_str, &self.params.stop);
+                    step_delta.push_str(&safe_emit);
+                    if matched {
                         hit_stop_reason = Some("stop");
                         break;
                     }
+                } else {
+                    step_delta.push_str(piece_str);
                 }
             }
 
@@ -980,6 +1039,10 @@ impl ActiveSlot {
                 hit_stop_reason = Some("length");
                 break;
             }
+        }
+
+        if hit_stop_reason.is_some() && !self.stop_holdback.is_empty() {
+            step_delta.push_str(&std::mem::take(&mut self.stop_holdback));
         }
 
         if !step_delta.is_empty() || (!step_ids.is_empty() && self.params.return_token_ids) {
@@ -1061,9 +1124,30 @@ impl ServerMetrics {
     }
 }
 
-/// MoNaiZi v9.0 Bounded Host DDR4 Paged Radix KV Cache (Tier 3: 12 GiB cap = ~1,000 x 6.4K prefixes!)
+const DDR4_RADIX_BLOCK: usize = 256;
+
+#[inline]
+fn compute_ddr4_block_hashes(tokens: &[i32]) -> Vec<u64> {
+    let n_blks = tokens.len() / DDR4_RADIX_BLOCK;
+    let mut out = Vec::with_capacity(n_blks);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in 0..n_blks {
+        let base = b * DDR4_RADIX_BLOCK;
+        for &t in &tokens[base..base + DDR4_RADIX_BLOCK] {
+            h ^= t as u32 as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        out.push(h);
+    }
+    out
+}
+
+/// MoNaiZi v9.0 + Phase 4A Bounded Host DDR4 256-Token Block-Hash Radix KV Cache
+/// (Tier 3: 12 GiB cap = ~1,000 x 6.4K prefixes, O(1) first-block lookup + 0% hash-collision risk!)
 struct Ddr4KvEntry {
     hash: u64,
+    first256_hash: u64,
+    block_hashes: Vec<u64>,
     cache_tag: u64,
     blob: Arc<Ddr4KvBlob>,
     last_used: u64,
@@ -1071,6 +1155,7 @@ struct Ddr4KvEntry {
 
 struct Ddr4KvCache {
     entries: Vec<Ddr4KvEntry>,
+    first256_buckets: std::collections::HashMap<u64, Vec<usize>>,
     total_bytes: usize,
     max_bytes: usize,
     max_entries: usize,
@@ -1080,14 +1165,37 @@ impl Ddr4KvCache {
     fn new(max_bytes: usize, max_entries: usize) -> Self {
         Self {
             entries: Vec::with_capacity(64),
+            first256_buckets: std::collections::HashMap::with_capacity(64),
             total_bytes: 0,
             max_bytes,
             max_entries,
         }
     }
 
+    fn rebuild_buckets(&mut self) {
+        self.first256_buckets.clear();
+        for (i, e) in self.entries.iter().enumerate() {
+            if !e.block_hashes.is_empty() {
+                self.first256_buckets.entry(e.first256_hash).or_default().push(i);
+            }
+        }
+    }
+
     fn contains(&self, tokens: &[i32], full_40l: bool, cache_tag: u64) -> bool {
         let h = fnv1a_tokens(tokens);
+        if tokens.len() >= DDR4_RADIX_BLOCK {
+            let h256 = fnv1a_tokens(&tokens[..DDR4_RADIX_BLOCK]);
+            if let Some(bucket) = self.first256_buckets.get(&h256) {
+                return bucket.iter().any(|&i| {
+                    let e = &self.entries[i];
+                    e.hash == h
+                        && e.blob.full_40l == full_40l
+                        && (!full_40l || e.cache_tag == cache_tag)
+                        && e.blob.tokens == tokens
+                });
+            }
+            return false;
+        }
         self.entries.iter().any(|e| {
             e.hash == h
                 && e.blob.full_40l == full_40l
@@ -1102,7 +1210,23 @@ impl Ddr4KvCache {
             return;
         }
         let h = fnv1a_tokens(&blob.tokens);
-        if let Some(existing) = self.entries.iter_mut().find(|e| {
+        let block_hashes = compute_ddr4_block_hashes(&blob.tokens);
+        let first256_hash = block_hashes.first().copied().unwrap_or(0);
+        if !block_hashes.is_empty() {
+            if let Some(bucket) = self.first256_buckets.get(&first256_hash) {
+                for &i in bucket {
+                    let e = &self.entries[i];
+                    if e.hash == h
+                        && e.blob.full_40l == blob.full_40l
+                        && (!blob.full_40l || e.cache_tag == cache_tag)
+                        && e.blob.tokens == blob.tokens
+                    {
+                        self.entries[i].last_used = tick;
+                        return;
+                    }
+                }
+            }
+        } else if let Some(existing) = self.entries.iter_mut().find(|e| {
             e.hash == h
                 && e.blob.full_40l == blob.full_40l
                 && (!blob.full_40l || e.cache_tag == cache_tag)
@@ -1111,23 +1235,35 @@ impl Ddr4KvCache {
             existing.last_used = tick;
             return;
         }
+        let mut evicted = false;
         while (self.total_bytes + sz > self.max_bytes || self.entries.len() >= self.max_entries)
             && !self.entries.is_empty()
         {
             if let Some((lru_i, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
                 let ev = self.entries.remove(lru_i);
                 self.total_bytes = self.total_bytes.saturating_sub(ev.blob.byte_len());
+                evicted = true;
             } else {
                 break;
             }
         }
+        if evicted {
+            self.rebuild_buckets();
+        }
         self.total_bytes += sz;
+        let new_idx = self.entries.len();
+        let has_blk = !block_hashes.is_empty();
         self.entries.push(Ddr4KvEntry {
             hash: h,
+            first256_hash,
+            block_hashes,
             cache_tag,
             blob,
             last_used: tick,
         });
+        if has_blk {
+            self.first256_buckets.entry(first256_hash).or_default().push(new_idx);
+        }
         metrics.ddr4_kv_entries.store(self.entries.len() as u64, Ordering::Relaxed);
         metrics.ddr4_kv_bytes.store(self.total_bytes as u64, Ordering::Relaxed);
     }
@@ -1135,31 +1271,53 @@ impl Ddr4KvCache {
     fn find_best(
         &mut self,
         prompt_tokens: &[i32],
-        tail_start: usize,
+        full40_tail_start: usize,
+        yoco_tail_start: usize,
         cache_tag: u64,
         yoco_prefix_shared: bool,
         tick: u64,
     ) -> Option<Arc<Ddr4KvBlob>> {
         let prompt_len = prompt_tokens.len();
+        if prompt_len < DDR4_RADIX_BLOCK {
+            return None;
+        }
+        let p_h256 = fnv1a_tokens(&prompt_tokens[..DDR4_RADIX_BLOCK]);
+        let bucket = self.first256_buckets.get(&p_h256)?;
+        let prompt_blks = compute_ddr4_block_hashes(prompt_tokens);
+
         let mut best: Option<(usize, usize)> = None;
-        for (i, e) in self.entries.iter().enumerate() {
+        for &i in bucket {
+            let e = &self.entries[i];
             let vlen = e.blob.tokens.len();
             let (valid, eff_reuse) = if e.blob.full_40l {
-                if e.cache_tag == cache_tag && vlen >= 256 && vlen < prompt_len && prompt_tokens[..vlen] == e.blob.tokens[..vlen] {
-                    (true, vlen)
-                } else if e.cache_tag == cache_tag && vlen >= prompt_len && prompt_len >= 256 && prompt_tokens[..prompt_len] == e.blob.tokens[..prompt_len] {
-                    (true, tail_start & !1)
+                if e.cache_tag == cache_tag && vlen >= DDR4_RADIX_BLOCK && vlen < prompt_len {
+                    let check_blk = vlen / DDR4_RADIX_BLOCK;
+                    let ok = check_blk > 0
+                        && e.block_hashes[check_blk - 1] == prompt_blks[check_blk - 1]
+                        && prompt_tokens[..vlen] == e.blob.tokens[..vlen];
+                    (ok, vlen)
+                } else if e.cache_tag == cache_tag && vlen >= prompt_len {
+                    let check_blk = prompt_len / DDR4_RADIX_BLOCK;
+                    let ok = check_blk > 0
+                        && e.block_hashes[check_blk - 1] == prompt_blks[check_blk - 1]
+                        && prompt_tokens[..prompt_len] == e.blob.tokens[..prompt_len];
+                    (ok, full40_tail_start & !1)
                 } else {
                     (false, 0)
                 }
-            } else {
-                let ok = (yoco_prefix_shared || e.cache_tag == cache_tag)
-                    && vlen >= 256
-                    && vlen <= tail_start
+            } else if (yoco_prefix_shared || e.cache_tag == cache_tag)
+                && vlen >= DDR4_RADIX_BLOCK
+                && vlen <= yoco_tail_start
+            {
+                let check_blk = vlen / DDR4_RADIX_BLOCK;
+                let ok = check_blk > 0
+                    && e.block_hashes[check_blk - 1] == prompt_blks[check_blk - 1]
                     && prompt_tokens[..vlen] == e.blob.tokens[..vlen];
                 (ok, vlen)
+            } else {
+                (false, 0)
             };
-            if valid && eff_reuse >= 256 {
+            if valid && eff_reuse >= DDR4_RADIX_BLOCK {
                 if best.map(|(_, bl)| eff_reuse > bl).unwrap_or(true) {
                     best = Some((i, eff_reuse));
                 }
@@ -1613,7 +1771,9 @@ fn spawn_scheduler_thread(
                         continue;
                     }
                     let mut prompt_len = req.prompt_tokens.len();
+                    let yoco_tail = if yoco_ced_enabled() { swa + 18 * (swa - 1) } else { swa };
                     let tail_start = prompt_len.saturating_sub(swa);
+                    let yoco_tail_start = prompt_len.saturating_sub(yoco_tail);
                     let has_images = !req.pending_images.is_empty();
                     let req_cache_tag = req.params.cache_tag();
 
@@ -1701,7 +1861,7 @@ fn spawn_scheduler_thread(
                     if !has_images && yoco_prefix_shared {
                         for (pi, entry) in prefix_cache.iter().enumerate() {
                             let plen = entry.tokens.len();
-                            if plen <= tail_start && req.prompt_tokens[..plen] == entry.tokens[..plen] {
+                            if plen <= yoco_tail_start && req.prompt_tokens[..plen] == entry.tokens[..plen] {
                                 if best_pc_idx.map(|(_, bl)| plen > bl).unwrap_or(true) {
                                     best_pc_idx = Some((pi, plen));
                                 }
@@ -1757,7 +1917,7 @@ fn spawn_scheduler_thread(
                         // Tier 3: Host DDR4 Paged Radix KV Cache Hydrate (~0.7 ms H2D -> 100,000+ tok/s effective!)
                         lru_tick += 1;
                         if !has_images {
-                            if let Some(blob) = ddr4_cache.find_best(&req.prompt_tokens, tail_start, req_cache_tag, yoco_prefix_shared, lru_tick) {
+                            if let Some(blob) = ddr4_cache.find_best(&req.prompt_tokens, tail_start, yoco_tail_start, req_cache_tag, yoco_prefix_shared, lru_tick) {
                                 let blen = blob.tokens.len();
                                 engine.release_slot_kv_blocks(sl);
                                 let need_b = engine.needed_kv_blocks_for_slot(sl, blen);
@@ -1776,7 +1936,7 @@ fn spawn_scheduler_thread(
                             } else {
                                 engine.reset_slot(sl);
                                 // 2nd-occurrence staggered system-prompt auto-cache trigger (ZERO splitting on cold 1st request!)
-                                let snap_at = if let Some(plen) = find_sys_prefix_len(&req.prompt_tokens, swa) {
+                                let snap_at = if let Some(plen) = find_sys_prefix_len(&req.prompt_tokens, yoco_tail) {
                                     let h = fnv1a_tokens(&req.prompt_tokens[..plen]);
                                     if seen_sys_hashes.contains(&h) {
                                         Some(plen)
@@ -1836,7 +1996,7 @@ fn spawn_scheduler_thread(
                         vis_anchor: None,
                         vis_anchor_str: String::new(),
                         pending_vis: Vec::with_capacity(4),
-                        recent_text: String::new(),
+                        stop_holdback: String::new(),
                         in_thinking: req.params.start_in_thinking,
                         thinking_tokens: 0,
                         total_reasoning_tokens: 0,
@@ -1894,9 +2054,9 @@ fn spawn_scheduler_thread(
                             prefilling.swap(0, short_i);
                         }
                     }
-                    // 4a-fast. MoNaiZi v7.3 Fused Single-Pass YOCO-21L -> L20 GPU Tail Slice -> 19L Tail + LM Head!
-                    // Triggered when a single prefill request fits inside engine.max_m (<= 6400) with >= 2*swa tokens
-                    // and no prefix-cache snapshot needed -> eliminates 2nd Engram, 2nd H2D & duplicate L0..19 (-22 ms, 100% bit-exact!).
+                    let yoco_tail = if yoco_ced_enabled() { swa + 18 * (swa - 1) } else { swa };
+                    // 4a-fast. MoNaiZi Fused Single-Pass YOCO-21L -> L20 GPU Tail Slice -> Conical Early Drop L20..39 + LM Head!
+                    // Preserves 100% mathematical bit-exactness of the 19-layer SWA-128 receptive cone (2,414 -> 128).
                     if prefilling.len() == 1
                         && decoding.is_empty()
                         && !prefilling[0].tx.is_closed()
@@ -1906,11 +2066,12 @@ fn spawn_scheduler_thread(
                         let end_pos = prefilling[0].prompt_len;
                         // mz_csa2_indexer_topk_bf16 sub-batches cleanly across ALL contexts up to 1M!
                         let c_len_est = (end_pos / 2) + 64;
-                        let max_yoco_chunk = if exact_fp8_act { engine.max_m.min(5248) } else { engine.max_m };
-                        if rem_all <= max_yoco_chunk
+                        let max_yoco_chunk = if exact_fp8_act { engine.max_m.min(2560) } else { engine.max_m };
+                        let can_ced_fast = rem_all <= max_yoco_chunk
                             && rem_all >= 2 * swa + 64
-                            && c_len_est <= engine.max_idx_score_floats
-                        {
+                            && (prefilling[0].prefill_pos == 0 || rem_all >= yoco_tail)
+                            && c_len_est <= engine.max_idx_score_floats;
+                        if can_ced_fast {
                             let s_id = prefilling[0].slot_id;
                             let need_b = engine.needed_kv_blocks_for_slot(s_id, end_pos);
                             ensure_kv_blocks(&mut engine, need_b, Some(s_id), &mut free_slots, &mut slot_kv, &mut prefix_cache, &mut ddr4_cache, &mut lru_tick, &metrics);
@@ -1933,8 +2094,9 @@ fn spawn_scheduler_thread(
                                 let lora_rows = vec![lr_act; rem_all];
                                 engine.set_next_step_masks(Some(&lora_rows));
                             }
+                            let tail_slice = yoco_tail.min(rem_all);
                             let (lg, _, _) = engine.forward_fused_yoco_tail_logits_img(
-                                &slot_ids, &tok_ids, &positions, &ctx4, &img_ov, swa, exact_fp8_act,
+                                &slot_ids, &tok_ids, &positions, &ctx4, &img_ov, tail_slice, exact_fp8_act,
                             );
                             let s_mut = &mut prefilling[0];
                             s_mut.image_spans.clear();
@@ -2016,12 +2178,16 @@ fn spawn_scheduler_thread(
                             .collect();
                         if cold_indices.len() >= 2 {
                             let li = cold_indices[0];
-                            let l_tail = prefilling[li].prompt_len.saturating_sub(swa);
+                            let l_tail = prefilling[li].prompt_len.saturating_sub(yoco_tail);
+                            let l_tag = prefilling[li].params.cache_tag();
                             if l_tail >= 256 {
                                 let mut best_lcp = usize::MAX;
                                 let mut match_cnt = 0usize;
                                 for &j in &cold_indices[1..] {
-                                    let j_tail = prefilling[j].prompt_len.saturating_sub(swa);
+                                    if prefilling[j].params.cache_tag() != l_tag {
+                                        continue;
+                                    }
+                                    let j_tail = prefilling[j].prompt_len.saturating_sub(yoco_tail);
                                     let c = lcp_len(&prefilling[li].all_tokens, &prefilling[j].all_tokens)
                                         .min(l_tail)
                                         .min(j_tail)
@@ -2042,7 +2208,7 @@ fn spawn_scheduler_thread(
                     if let Some((li, tgt)) = co_leader {
                         let s_id = prefilling[li].slot_id;
                         let start = prefilling[li].prefill_pos;
-                        let max_yoco_chunk = if exact_fp8_act { engine.max_m.min(5248) } else { engine.max_m };
+                        let max_yoco_chunk = if exact_fp8_act { engine.max_m.min(2560) } else { engine.max_m };
                         let max_end_est = (start + max_yoco_chunk).min(tgt);
                         let c_len_est = (max_end_est / 2) + 64;
                         let mut safe_chunk = ((engine.max_idx_score_floats / c_len_est.max(1)) * 4)
@@ -2067,6 +2233,11 @@ fn spawn_scheduler_thread(
                                 if p >= 3 { s.all_tokens[p - 3] } else { pad },
                             ]);
                         }
+                        let lr_act = s.lora_row_active();
+                        if lr_act != 0 {
+                            let lora_rows = vec![lr_act; chunk_len];
+                            engine.set_next_step_masks(Some(&lora_rows));
+                        }
                         engine.forward_yoco_encoder_only(
                             &slot_ids,
                             &s.all_tokens[start..end],
@@ -2080,13 +2251,18 @@ fn spawn_scheduler_thread(
                         if end >= tgt {
                             s.co_prefill_target = None;
                             let leader_slot = s.slot_id;
+                            let leader_tag = s.params.cache_tag();
+                            let leader_shared = s.params.cache_salt_hash == 0
+                                && (leader_tag == 0
+                                    || engine.lora_info.as_ref().map(|l| l.min_layer >= 20).unwrap_or(true));
                             let prefix_toks = s.all_tokens[..tgt].to_vec();
                             let mut follower_indices = Vec::new();
                             let mut follower_slots = Vec::new();
                             for (j, peer) in prefilling.iter().enumerate() {
                                 if j != li
                                     && peer.prefill_pos == 0
-                                    && peer.prompt_len.saturating_sub(swa) >= tgt
+                                    && peer.params.cache_tag() == leader_tag
+                                    && peer.prompt_len.saturating_sub(yoco_tail) >= tgt
                                     && peer.all_tokens.len() >= tgt
                                     && peer.all_tokens[..tgt] == prefix_toks[..]
                                 {
@@ -2110,17 +2286,19 @@ fn spawn_scheduler_thread(
                                     }
                                 }
                             }
-                            store_prefix_cache(
-                                &mut engine,
-                                leader_slot,
-                                &prefix_toks,
-                                &mut free_slots,
-                                &mut slot_kv,
-                                &mut prefix_cache,
-                                &mut ddr4_cache,
-                                &mut lru_tick,
-                                &metrics,
-                            );
+                            if leader_shared {
+                                store_prefix_cache(
+                                    &mut engine,
+                                    leader_slot,
+                                    &prefix_toks,
+                                    &mut free_slots,
+                                    &mut slot_kv,
+                                    &mut prefix_cache,
+                                    &mut ddr4_cache,
+                                    &mut lru_tick,
+                                    &metrics,
+                                );
+                            }
                         }
                         if !decoding.is_empty() {
                             prefills_since_decode += 1;
@@ -2146,7 +2324,7 @@ fn spawn_scheduler_thread(
                     let mut pack_slots_count = 0usize;
                     let first_needs_tail = {
                         let s0 = &prefilling[0];
-                        let t0 = s0.prompt_len.saturating_sub(swa);
+                        let t0 = s0.prompt_len.saturating_sub(yoco_tail);
                         let rem_y = t0.saturating_sub(s0.prefill_pos);
                         s0.prefill_pos >= t0
                             || (s0.snapshot_prefix_at.is_none()
@@ -2157,7 +2335,7 @@ fn spawn_scheduler_thread(
                     if !first_needs_tail {
                         // Safe YOCO chunk budget for 1M context: mz_csa2_indexer_topk_bf16 sub-batches cleanly,
                         // so keeping floor at 4096 keeps TBO + Host-UVA staging 100% active all the way to 1M!
-                        let max_yoco_chunk = if exact_fp8_act { engine.max_m.min(5248) } else { engine.max_m };
+                        let max_yoco_chunk = if exact_fp8_act { engine.max_m.min(2560) } else { engine.max_m };
                         let max_prefill_pos = prefilling
                             .iter()
                             .filter(|s| !s.tx.is_closed())
@@ -2191,7 +2369,7 @@ fn spawn_scheduler_thread(
                             if s.tx.is_closed() {
                                 continue;
                             }
-                            let tail_start = s.prompt_len.saturating_sub(swa);
+                            let tail_start = s.prompt_len.saturating_sub(yoco_tail);
                             if s.prefill_pos >= tail_start {
                                 continue;
                             }
@@ -2227,21 +2405,31 @@ fn spawn_scheduler_thread(
                         let mut tok_ids = Vec::with_capacity(pack_total);
                         let mut positions = Vec::with_capacity(pack_total);
                         let mut ctx4 = Vec::with_capacity(pack_total);
+                        let mut yoco_lora_rows = Vec::with_capacity(pack_total);
+                        let mut any_yoco_lora = false;
                         let mut img_ov: Vec<(usize, &[u16])> = Vec::new();
                         let h_dim = engine.cfg.text_config.hidden_size;
                         let mut row_off = 0usize;
                         for &(idx, start, end) in &pack_slices {
                             let s = &prefilling[idx];
+                            let lr = s.lora_row_active();
+                            if lr != 0 {
+                                any_yoco_lora = true;
+                            }
                             for p in start..end {
                                 slot_ids.push(s.slot_id);
                                 tok_ids.push(s.all_tokens[p]);
                                 positions.push(p as i32);
                                 ctx4.push(ctx4_at(&s.all_tokens, p, pad));
+                                yoco_lora_rows.push(lr);
                             }
                             if !s.image_spans.is_empty() {
                                 collect_img_overrides(s, start, end, row_off, h_dim, &mut img_ov);
                             }
                             row_off += end - start;
+                        }
+                        if any_yoco_lora {
+                            engine.set_next_step_masks(Some(&yoco_lora_rows));
                         }
                         engine.forward_yoco_encoder_only_img(
                             &slot_ids,
@@ -2280,15 +2468,16 @@ fn spawn_scheduler_thread(
                             // MoNaiZi v12.6: Auto-snapshot YOCO-21L prefix [..tail_start] into DDR4 KV Cache!
                             // Ends 128 tokens BEFORE TOK_ASSISTANT / <think>, so multi-turn Turn 2..N ALWAYS hits
                             // DDR4 KV Hydrate (~0.7 ms) regardless of enable_thinking or assistant-turn edits!
-                            let tail_start = s.prompt_len.saturating_sub(swa);
+                            let tail_start = s.prompt_len.saturating_sub(yoco_tail);
                             if !s.has_images && end == tail_start && tail_start >= 256 && tail_start <= 65_536 {
                                 let sl = s.slot_id;
+                                let ctag = s.params.cache_tag();
                                 offload_to_ddr4(
                                     &engine,
                                     sl,
                                     &s.kv_tokens,
                                     false,
-                                    0,
+                                    ctag,
                                     &mut ddr4_cache,
                                     &mut lru_tick,
                                     &metrics,
@@ -2308,7 +2497,7 @@ fn spawn_scheduler_thread(
                         if s.tx.is_closed() {
                             continue;
                         }
-                        let tail_start = s.prompt_len.saturating_sub(swa);
+                        let tail_start = s.prompt_len.saturating_sub(yoco_tail);
                         let rem_yoco = tail_start.saturating_sub(s.prefill_pos);
                         let eligible = s.prefill_pos >= tail_start
                             || (s.snapshot_prefix_at.is_none()
@@ -2531,9 +2720,15 @@ fn spawn_scheduler_thread(
                             s.pending_drafts.as_ref().map(|d| d.len() < k_batch).unwrap_or(true)
                         });
                         if need_draft {
-                            let draft_items: Vec<(i32, i32, i32)> = decoding
+                            let draft_items: Vec<DsparkDraftItem> = decoding
                                 .iter()
-                                .map(|s| (s.slot_id, s.root_tok, s.apos))
+                                .map(|s| DsparkDraftItem {
+                                    slot_id: s.slot_id,
+                                    last_tok: s.root_tok,
+                                    anchor_pos: s.apos,
+                                    seed: s.sampling_seed,
+                                    temp: s.params.temperature,
+                                })
                                 .collect();
                             let (all_d, _) = engine.draft_dspark_batch_k(&draft_items, k_batch, exact_fp8_act);
                             for (bi, s) in decoding.iter_mut().enumerate() {
@@ -2734,12 +2929,18 @@ fn spawn_scheduler_thread(
                             } else {
                                 0
                             };
-                            let next_draft_items: Vec<(i32, i32, i32)> = if k_next >= 1 {
+                            let next_draft_items: Vec<DsparkDraftItem> = if k_next >= 1 {
                                 (0..b)
                                     .map(|bi| {
                                         let n_commit = 1 + k_matches[bi];
                                         let new_apos = base_positions[bi] + n_commit as i32 - 1;
-                                        (decoding[bi].slot_id, bonus_toks[bi], new_apos)
+                                        DsparkDraftItem {
+                                            slot_id: decoding[bi].slot_id,
+                                            last_tok: bonus_toks[bi],
+                                            anchor_pos: new_apos,
+                                            seed: decoding[bi].sampling_seed,
+                                            temp: decoding[bi].params.temperature,
+                                        }
                                     })
                                     .collect()
                             } else {
@@ -2847,10 +3048,16 @@ fn spawn_scheduler_thread(
                             } else {
                                 0
                             };
-                            let next_draft_items: Vec<(i32, i32, i32)> = if k_next >= 1 {
+                            let next_draft_items: Vec<DsparkDraftItem> = if k_next >= 1 {
                                 alive_indices
                                     .iter()
-                                    .map(|&i| (decoding[i].slot_id, decoding[i].root_tok, decoding[i].apos))
+                                    .map(|&i| DsparkDraftItem {
+                                        slot_id: decoding[i].slot_id,
+                                        last_tok: decoding[i].root_tok,
+                                        anchor_pos: decoding[i].apos,
+                                        seed: decoding[i].sampling_seed,
+                                        temp: decoding[i].params.temperature,
+                                    })
                                     .collect()
                             } else {
                                 Vec::new()
@@ -4693,11 +4900,25 @@ async fn chat_completions_handler(
 
     if is_stream {
         let stream_rx = UnboundedReceiverStream::new(rx);
-        let state_tuple = (StreamToolBuffer::new(has_tools), false, Option::<String>::None, 0usize);
+        let state_tuple = (
+            StreamToolBuffer::new(has_tools),
+            false,
+            Option::<String>::None,
+            0usize,
+            String::new(),
+            false,
+        );
         let sse_stream = stream_rx
             .scan(state_tuple, move |st_buf, ev| {
                 let mut events: Vec<Result<Event, Infallible>> = Vec::new();
-                let (ref mut tbuf, ref mut sent_role, ref mut saved_state_id, ref mut emitted_tool_idx) = *st_buf;
+                let (
+                    ref mut tbuf,
+                    ref mut sent_role,
+                    ref mut saved_state_id,
+                    ref mut emitted_tool_idx,
+                    ref mut reasoning_acc,
+                    ref mut emitted_content_nonws,
+                ) = *st_buf;
                 if !*sent_role {
                     *sent_role = true;
                     let init_chunk = json!({
@@ -4769,6 +4990,9 @@ async fn chat_completions_handler(
                         is_reasoning,
                     } => {
                         if is_reasoning {
+                            if has_tools && *emitted_tool_idx == 0 && !text_delta.is_empty() {
+                                reasoning_acc.push_str(&text_delta);
+                            }
                             if !text_delta.is_empty() || return_token_ids {
                                 let mut choice = json!({
                                     "index": 0,
@@ -4789,6 +5013,9 @@ async fn chat_completions_handler(
                             }
                         } else {
                             let (emit_text, live_calls) = tbuf.push_text_live(&text_delta, req_seq);
+                            if !emit_text.trim().is_empty() {
+                                *emitted_content_nonws = true;
+                            }
                             if !emit_text.is_empty() || (return_token_ids && !token_ids.is_empty()) {
                                 let mut choice = json!({
                                     "index": 0,
@@ -4823,7 +5050,19 @@ async fn chat_completions_handler(
                         reasoning_tokens,
                     } => {
                         let taken = std::mem::replace(tbuf, StreamToolBuffer::new(false));
-                        let (rem_text, calls) = taken.finish(req_seq);
+                        let (rem_text, mut calls) = taken.finish(req_seq);
+                        if has_tools
+                            && *emitted_tool_idx == 0
+                            && calls.is_empty()
+                            && !*emitted_content_nonws
+                            && rem_text.trim().is_empty()
+                            && !reasoning_acc.is_empty()
+                        {
+                            let (_, r_calls) = parse_all_tool_calls(reasoning_acc, req_seq);
+                            if !r_calls.is_empty() {
+                                calls = r_calls;
+                            }
+                        }
                         if !rem_text.is_empty() {
                             let chunk = json!({
                                 "id": req_id,
@@ -5348,6 +5587,8 @@ struct AnthropicSseState {
     next_index: usize,
     emitted_tools: usize,
     tbuf: StreamToolBuffer,
+    reasoning_acc: String,
+    emitted_text_nonws: bool,
 }
 
 async fn anthropic_messages_handler(
@@ -5517,6 +5758,8 @@ async fn anthropic_messages_handler(
             next_index: 0,
             emitted_tools: 0,
             tbuf: StreamToolBuffer::new(has_tools),
+            reasoning_acc: String::new(),
+            emitted_text_nonws: false,
         };
         let sse_stream = stream_rx
             .scan(init_state, move |ast, ev| {
@@ -5569,6 +5812,9 @@ async fn anthropic_messages_handler(
                         ..
                     } => {
                         if is_reasoning {
+                            if has_tools && ast.emitted_tools == 0 && !text_delta.is_empty() {
+                                ast.reasoning_acc.push_str(&text_delta);
+                            }
                             if !text_delta.is_empty() {
                                 if ast.cur_block_kind != Some(1) {
                                     close_cur(ast, &mut events);
@@ -5592,6 +5838,9 @@ async fn anthropic_messages_handler(
                             }
                         } else {
                             let (emit_text, live_calls) = ast.tbuf.push_text_live(&text_delta, req_seq);
+                            if !emit_text.trim().is_empty() {
+                                ast.emitted_text_nonws = true;
+                            }
                             if !emit_text.is_empty() {
                                 if ast.cur_block_kind != Some(2) {
                                     close_cur(ast, &mut events);
@@ -5654,7 +5903,19 @@ async fn anthropic_messages_handler(
                         ..
                     } => {
                         let taken = std::mem::replace(&mut ast.tbuf, StreamToolBuffer::new(false));
-                        let (rem_text, calls) = taken.finish(req_seq);
+                        let (rem_text, mut calls) = taken.finish(req_seq);
+                        if has_tools
+                            && ast.emitted_tools == 0
+                            && calls.is_empty()
+                            && !ast.emitted_text_nonws
+                            && rem_text.trim().is_empty()
+                            && !ast.reasoning_acc.is_empty()
+                        {
+                            let (_, r_calls) = parse_all_tool_calls(&ast.reasoning_acc, req_seq);
+                            if !r_calls.is_empty() {
+                                calls = r_calls;
+                            }
+                        }
                         if !rem_text.is_empty() {
                             if ast.cur_block_kind != Some(2) {
                                 close_cur(ast, &mut events);
@@ -6479,5 +6740,99 @@ mod tests {
         assert_eq!(with_think[1], TOK_SYSTEM);
         assert_eq!(with_think[with_think.len() - 1], TOK_THINK_START);
         assert_eq!(with_think[with_think.len() - 2], TOK_ASSISTANT);
+    }
+
+    #[test]
+    fn test_stop_holdback_zero_leak_and_utf8() {
+        let stops = vec!["</tool>".to_string(), "STOP".to_string(), "结束".to_string()];
+        // Split stop string across 3 chunks: must emit prefix before stop and ZERO chars of stop!
+        let mut hb = String::new();
+        let mut out = String::new();
+        let (e1, m1) = push_stop_holdback(&mut hb, "Hello </to", &stops);
+        out.push_str(&e1);
+        assert!(!m1);
+        assert_eq!(out, "Hello ");
+        let (e2, m2) = push_stop_holdback(&mut hb, "ol>trailing", &stops);
+        out.push_str(&e2);
+        assert!(m2);
+        assert_eq!(out, "Hello ");
+        assert!(hb.is_empty());
+
+        // False alarm partial match ("ST" followed by "ART") must flush cleanly
+        let mut hb2 = String::new();
+        let (a1, ma1) = push_stop_holdback(&mut hb2, "abc ST", &stops);
+        assert!(!ma1);
+        assert_eq!(a1, "abc ");
+        let (a2, ma2) = push_stop_holdback(&mut hb2, "ART!", &stops);
+        assert!(!ma2);
+        assert_eq!(a2, "START!");
+        assert!(hb2.is_empty());
+
+        // Multi-byte UTF-8 stop string split on char boundary
+        let mut hb3 = String::new();
+        let (u1, mu1) = push_stop_holdback(&mut hb3, "正文结", &stops);
+        assert!(!mu1);
+        assert_eq!(u1, "正文");
+        let (u2, mu2) = push_stop_holdback(&mut hb3, "束后面", &stops);
+        assert!(mu2);
+        assert_eq!(u2, "");
+        assert!(hb3.is_empty());
+    }
+
+    #[test]
+    fn test_ddr4_kv_cache_radix_prefix_lookup() {
+        let metrics = ServerMetrics::new();
+        let mut cache = Ddr4KvCache::new(64 * 1024 * 1024, 4);
+        let mk_blob = |tokens: Vec<i32>, full_40l: bool| -> Arc<Ddr4KvBlob> {
+            Arc::new(Ddr4KvBlob {
+                tokens,
+                full_40l,
+                block_counts: [1, 1, 1, 1],
+                comp_kv_bytes: vec![1u8; 1024],
+                index_k_bytes: vec![2u8; 512],
+                win_ring_bytes: vec![3u8; 256],
+                carry_bytes: vec![4u8; 64],
+                dspark_bytes: Vec::new(),
+            })
+        };
+
+        let p512: Vec<i32> = (100..612).collect();
+        let p768: Vec<i32> = (100..868).collect();
+        let mut other512: Vec<i32> = (5000..5512).collect();
+        cache.insert(mk_blob(p512.clone(), false), 7, 1, &metrics);
+        cache.insert(mk_blob(p768.clone(), false), 7, 2, &metrics);
+        cache.insert(mk_blob(other512.clone(), true), 9, 3, &metrics);
+        assert!(cache.contains(&p768, false, 7));
+
+        // Longest matching YOCO prefix (768 > 512) must win!
+        let mut query: Vec<i32> = (100..1200).collect();
+        let hit = cache.find_best(&query, 900, 1000, 7, false, 10).unwrap();
+        assert_eq!(hit.tokens.len(), 768);
+
+        // Divergent token at position 600 must skip 768 and cleanly fall back to 512!
+        query[600] = 999_999;
+        let hit2 = cache.find_best(&query, 900, 1000, 7, false, 11).unwrap();
+        assert_eq!(hit2.tokens.len(), 512);
+
+        // Unrelated prompt must O(1) miss via first256_buckets
+        let miss_q: Vec<i32> = (8000..8600).collect();
+        assert!(cache.find_best(&miss_q, 400, 500, 7, true, 12).is_none());
+
+        // Full-40L tag isolation: wrong tag must miss, right tag must hit
+        other512.extend(9000..9100);
+        assert!(cache.find_best(&other512, 400, 500, 7, true, 13).is_none());
+        let hit3 = cache.find_best(&other512, 400, 500, 9, true, 14).unwrap();
+        assert!(hit3.full_40l);
+        assert_eq!(hit3.tokens.len(), 512);
+
+        // LRU eviction must keep bucket indices consistent
+        for k in 0..5i32 {
+            let v: Vec<i32> = ((20_000 + k * 1000)..(20_000 + k * 1000 + 300)).collect();
+            cache.insert(mk_blob(v, false), 1, 20 + k as u64, &metrics);
+        }
+        assert!(cache.entries.len() <= 4);
+        let newest: Vec<i32> = (24_000..24_400).collect();
+        let hit4 = cache.find_best(&newest, 350, 350, 1, false, 30).unwrap();
+        assert_eq!(hit4.tokens.len(), 300);
     }
 }
