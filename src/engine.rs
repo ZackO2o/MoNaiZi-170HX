@@ -4452,12 +4452,37 @@ fn run_gpu_forward_step(
                 Some(*ge)
             } else if is_canon_m {
                 cuda_check(cudaStreamSynchronize(stream), "pre-capture sync");
-                // Cap 40L CUDA Graph cache at 8 LRU entries (~80 MiB) so 64G GPU1 always keeps >=110 MiB VRAM headroom!
-                if graphs.len() >= 8 {
+                // Rank-invariant LoRA-aware 40L CUDA Graph LRU cap:
+                // Each 40L graph consumes ~12-14 MiB driver VRAM on 64G GPU1 (~184 MiB post-boot headroom).
+                // Keep 8 graphs for base/small LoRAs (r<=2), 5 for medium LoRAs, and 3 for full-depth r=32 LoRAs (~70 MiB/GPU)
+                // so cudaGraphLaunch never hits OOM on GPU1 even with 290 MB PEFT adapters loaded.
+                let lora_rank_sum: usize = w
+                    .layers
+                    .iter()
+                    .filter_map(|l| l.lora.as_ref())
+                    .map(|ll| {
+                        ll.qkv.map(|x| (x.rq + x.rkv) as usize).unwrap_or(0)
+                            + ll.wq_a.map(|x| x.r as usize).unwrap_or(0)
+                            + ll.wkv.map(|x| x.r as usize).unwrap_or(0)
+                            + ll.wq_b.map(|x| x.r as usize).unwrap_or(0)
+                            + ll.wo_b.map(|x| x.r as usize).unwrap_or(0)
+                            + ll.shared_w2.map(|x| x.r as usize).unwrap_or(0)
+                    })
+                    .sum();
+                let max_graphs: usize = if lora_rank_sum >= 2048 {
+                    3
+                } else if lora_rank_sum >= 512 {
+                    5
+                } else {
+                    8
+                };
+                while graphs.len() >= max_graphs {
                     if let Some(evict_key) = graphs.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k) {
                         if let Some((old_ge, _)) = graphs.remove(&evict_key) {
                             let _ = cudaGraphExecDestroy(old_ge);
                         }
+                    } else {
+                        break;
                     }
                 }
                 cuda_check(cudaStreamBeginCapture(stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCapture");
@@ -4474,7 +4499,7 @@ fn run_gpu_forward_step(
                 cuda_check(cudaGraphDestroy(graph), "graphDestroy");
                 graphs.insert(key, (ge, now_tick));
                 if w.rank == 0 {
-                    eprintln!("[MoNaiZi] Captured persistent 40L FULL CUDA Graph M={} (ctx_b={}, mode={:?}, engram={}, lora={}, cached={}/8)", m, ctx_bucket, inp.head_mode, inp.use_engram, inp.has_lora_rows, graphs.len());
+                    eprintln!("[MoNaiZi] Captured persistent 40L FULL CUDA Graph M={} (ctx_b={}, mode={:?}, engram={}, lora={}, cached={}/{})", m, ctx_bucket, inp.head_mode, inp.use_engram, inp.has_lora_rows, graphs.len(), max_graphs);
                 }
                 Some(ge)
             } else {
@@ -6005,12 +6030,16 @@ impl MoNaiZiEngine {
                                 unsafe {
                                     cuda_check(cudaStreamSynchronize(stream), "swap_lora pre-sync");
                                 }
-                                let old_lora_keys: Vec<_> = graphs
+                                let evict_all_graphs = bundle
+                                    .as_ref()
+                                    .map(|lb| lb.summary.rank * lb.summary.num_tensors >= 1024)
+                                    .unwrap_or(false);
+                                let old_graph_keys: Vec<_> = graphs
                                     .keys()
                                     .copied()
-                                    .filter(|k| k.5)
+                                    .filter(|k| evict_all_graphs || k.5)
                                     .collect();
-                                for k in old_lora_keys {
+                                for k in old_graph_keys {
                                     if let Some((old_ge, _)) = graphs.remove(&k) {
                                         unsafe { let _ = cudaGraphExecDestroy(old_ge); }
                                     }
