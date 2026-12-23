@@ -39,9 +39,8 @@
 | **31K Cold Prefill (`31,216 tok`, `cached=0`) — Peak** | Pure Lossless Native | **`20,145.7 tok/s`** (`1.55 s` TTFT) |
 | **31K Cold Prefill (`31,216 tok`, `cached=0`) — Sustained** | Pure Lossless Native | **`20,001 – 20,053 tok/s`** |
 | **8K Cold Prefill (`7,842 tok`, `cached=0`)** | Pure Lossless Native | **`17,542.4 tok/s`** (`0.447 s` TTFT) |
-| **C=1 Reasoning Decode (LoRA)** | Official Base + TinyERC2 (`scale=1.0`) | **`358.4 – 456.0 tok/s`** |
-| **C=1 Reasoning Decode (Native)** | Pure Lossless Native (`scale=0.0`) | **`276.5 – 300.8 tok/s`** |
-| **C=1 LoRazor Thinking Decode** | Official Base + Runtime LoRA | **`231.5 – 275.0 tok/s`** |
+| **C=1 Reasoning Decode (PEFT LoRA)** | Official Base + PEFT LoRA (`lora_scale=1.0`) | **`358.4 – 456.0 tok/s`** |
+| **C=1 Reasoning Decode (Native)** | Pure Lossless Native (`lora=false`) | **`276.5 – 300.8 tok/s`** |
 | **C=1 Sustained Decode / Chinese Prose** | Pure Lossless Native | **`188.1 – 230.5 tok/s`** |
 | **C=1 Complex Code / SVG** | Pure Lossless Native | **`400.7 tok/s`** (`2,559 tok`) |
 | **C=8 Concurrent Aggregate** | Continuous Batching (`1M` KV Pool) | **`588.2 tok/s`** (`0.157 s` max TTFT) |
@@ -118,10 +117,10 @@ LD_LIBRARY_PATH=/usr/local/cuda/lib64 \
 | `GET` | `/debug/diag` | Live scheduler, latency, P2P & watchdog diagnostics |
 
 ```bash
-# Hot-load LoRA adapter (~156 ms, zero downtime)
+# Hot-load standard HuggingFace PEFT LoRA adapter (~156 ms, zero downtime)
 curl -s -X POST http://127.0.0.1:8100/v1/lora/load \
   -H "Content-Type: application/json" \
-  -d '{"path": "/var/lib/monaizi/loras/tiny-erc2", "scale": 1.0}'
+  -d '{"path": "/var/lib/monaizi/loras/my-peft-adapter", "scale": 1.0}'
 
 # Per-request lora_scale (0.0 = pure official base, 1.0 = full LoRA)
 curl -s http://127.0.0.1:8100/v1/chat/completions \

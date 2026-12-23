@@ -106,7 +106,7 @@ lora_down_splitk_bf16_kernel(
 }
 
 // Up-projection & in-place residual add: Out[m, col] += sum_r (sum_sk Part[m, sk, r]) * row_scale * B[r, col]
-// MoNaiZi v26.0:
+// Vectorized BF162 LoRA Up-Projection Kernel
 //  - Dynamic per-row lora_scale encoded in lora_rows[m] (0 = off / 0-ULP exit, 1..=255 = val * 0.01f; 100 = 1.00x!)
 //  - Vectorized BF162 path (2 cols/thread) when N % 2 == 0 -> 2x wider coalesced B loads & 2x fewer CTAs!
 template <bool OUT_F32, bool VEC2>

@@ -10,8 +10,7 @@ use tokenizers::normalizers::replace::ReplacePattern;
 use tokenizers::normalizers::{NormalizerWrapper, Replace, Sequence, Strip, StripAccents, Lowercase, NFKC, NFD};
 use tokenizers::{Normalizer, Tokenizer};
 
-/// Frozen exact DeepSeek-V4.1-Flash-1214 Engram hash constants
-/// (SHA-256 verified against golden_teacher_1214.py: 0c5426a30305e39b18b2032489a73354da3c403f03e4cb59a7e366ae424ff36a)
+/// Frozen DeepSeek-V4.1-Flash-1214 Engram n-gram hash constants.
 const MULTIPLIERS: [[u64; 4]; 2] = [
     [76632096046245, 4839876093313, 35959672319349, 73987337458391],
     [67716810739261, 51510806800915, 30921347202721, 82619226485591],

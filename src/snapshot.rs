@@ -1,6 +1,6 @@
-//! MoNaiZi v13.1 — Hardened Persistent NVMe CoW KV Snapshot Store + Sub-Millisecond `/v1/state/fork`
+//! MoNaiZi 1.0.0 — Persistent NVMe CoW KV Snapshot Store + Sub-Millisecond `/v1/state/fork`
 //!
-//! Architecture (inspired by tensa DES-458, adapted for DeepSeek-V4.1-Flash NVFP4 CSA2 1M KV):
+//! Architecture for DeepSeek-V4.1-Flash NVFP4 CSA2 1M KV:
 //! - In-memory CoW entries hold refcounted `Arc<Ddr4KvBlob>` so `/v1/state/fork` clones only
 //!   lightweight metadata (< 0.1 ms, zero KV byte copy!).
 //! - Bounded LRU memory eviction (`MAX_MEM_ENTRIES`, `MAX_MEM_BYTES`) prevents unbounded Host RAM growth.

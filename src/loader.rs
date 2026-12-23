@@ -24,8 +24,6 @@ pub struct TensorMeta {
 
 pub struct SafetensorsStore {
     model_dir: PathBuf,
-    overlay_path: Option<PathBuf>,
-    pub overlay_tensors: usize,
     pub weight_map: HashMap<String, String>,
     shards: HashMap<String, (Mmap, usize, HashMap<String, TensorMeta>)>,
 }
@@ -34,9 +32,9 @@ unsafe impl Send for SafetensorsStore {}
 unsafe impl Sync for SafetensorsStore {}
 
 impl SafetensorsStore {
-    pub fn open(model_dir: &Path, overlay_path: Option<&Path>) -> Result<Self> {
+    pub fn open(model_dir: &Path) -> Result<Self> {
         let idx_str = fs::read_to_string(model_dir.join("model.safetensors.index.json"))?;
-        let mut idx: IndexJson = serde_json::from_str(&idx_str)?;
+        let idx: IndexJson = serde_json::from_str(&idx_str)?;
 
         // Open all non-engram shards (46 shards, skip 00047/00048 which EngramEngine opens directly)
         let mut unique_shards: Vec<String> = idx.weight_map.values().cloned().collect();
@@ -67,65 +65,8 @@ impl SafetensorsStore {
             shards.insert(sname, (mmap, 8 + hdr_len, meta_map));
         }
 
-        // MoNaiZi v12.9: Optional zero-copy tensor-level safetensors overlay (e.g. Unbound v2 uncensored patch)
-        // Leaves official base weights 100% untouched on disk with 0.00 GiB extra VRAM and 0.00 ms runtime overhead.
-        let mut overlay_tensors = 0usize;
-        let overlay_path_buf = overlay_path.map(|p| p.to_path_buf());
-        if let Some(ov_path) = overlay_path {
-            if !ov_path.exists() {
-                bail!("Overlay safetensors file not found: {}", ov_path.display());
-            }
-            let file = File::open(ov_path)?;
-            let mmap = unsafe { Mmap::map(&file)? };
-            let ov_bytes = mmap.len();
-            let hdr_len = u64::from_le_bytes(mmap[0..8].try_into()?) as usize;
-            let raw_hdr: serde_json::Value = serde_json::from_slice(&mmap[8..8 + hdr_len])?;
-            let mut ov_meta = HashMap::new();
-            if let Some(obj) = raw_hdr.as_object() {
-                for (k, v) in obj {
-                    if k == "__metadata__" {
-                        continue;
-                    }
-                    if let Ok(tm) = serde_json::from_value::<TensorMeta>(v.clone()) {
-                        let base_shard = idx
-                            .weight_map
-                            .get(k)
-                            .ok_or_else(|| anyhow::anyhow!("Overlay tensor '{}' does not exist in base model", k))?;
-                        let base_tm = shards[base_shard]
-                            .2
-                            .get(k)
-                            .ok_or_else(|| anyhow::anyhow!("Base meta missing for overlay tensor '{}'", k))?;
-                        if tm.dtype != base_tm.dtype || tm.shape != base_tm.shape {
-                            bail!(
-                                "Overlay tensor '{}' mismatch: overlay=({}, {:?}) vs base=({}, {:?})",
-                                k,
-                                tm.dtype,
-                                tm.shape,
-                                base_tm.dtype,
-                                base_tm.shape
-                            );
-                        }
-                        ov_meta.insert(k.clone(), tm);
-                    }
-                }
-            }
-            for k in ov_meta.keys() {
-                idx.weight_map.insert(k.clone(), "__overlay__".to_string());
-                overlay_tensors += 1;
-            }
-            shards.insert("__overlay__".to_string(), (mmap, 8 + hdr_len, ov_meta));
-            eprintln!(
-                "[Loader] Applied safetensors overlay {} ({} tensors overridden, {:.2} MiB, base checkpoint 100% untouched!)",
-                ov_path.display(),
-                overlay_tensors,
-                ov_bytes as f64 / (1024.0 * 1024.0)
-            );
-        }
-
         Ok(Self {
             model_dir: model_dir.to_path_buf(),
-            overlay_path: overlay_path_buf,
-            overlay_tensors,
             weight_map: idx.weight_map,
             shards,
         })
@@ -170,14 +111,7 @@ impl SafetensorsStore {
         self.shards.clear();
         let mut evicted = 0usize;
         for sname in to_evict {
-            let fpath = if sname == "__overlay__" {
-                match self.overlay_path.as_ref() {
-                    Some(p) => p.clone(),
-                    None => continue,
-                }
-            } else {
-                self.model_dir.join(&sname)
-            };
+            let fpath = self.model_dir.join(&sname);
             if let Ok(f) = File::open(&fpath) {
                 unsafe {
                     libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
@@ -397,6 +331,7 @@ fn decode_tensor_f32(bytes: &[u8], meta: &TensorMeta) -> Result<Vec<f32>> {
     Ok(out)
 }
 
+/// Parse standard HuggingFace PEFT safetensors LoRA tensor keys only.
 fn parse_lora_key(key: &str) -> Option<(usize, &'static str, char)> {
     let mut s = key;
     for pref in ["base_model.model.", "language_model.", "model."] {
@@ -404,16 +339,12 @@ fn parse_lora_key(key: &str) -> Option<(usize, &'static str, char)> {
             s = rest;
         }
     }
-    let after_blk = s.strip_prefix("blocks.").or_else(|| s.strip_prefix("layers."))?;
+    let after_blk = s.strip_prefix("layers.")?;
     let dot = after_blk.find('.')?;
     let lid: usize = after_blk[..dot].parse().ok()?;
     let rest = &after_blk[dot + 1..];
 
-    let (mod_path, side) = if let Some(p) = rest.strip_suffix(".lora_a") {
-        (p, 'A')
-    } else if let Some(p) = rest.strip_suffix(".lora_b") {
-        (p, 'B')
-    } else if let Some(p) = rest.strip_suffix(".lora_A.weight") {
+    let (mod_path, side) = if let Some(p) = rest.strip_suffix(".lora_A.weight") {
         (p, 'A')
     } else if let Some(p) = rest.strip_suffix(".lora_B.weight") {
         (p, 'B')
@@ -426,11 +357,11 @@ fn parse_lora_key(key: &str) -> Option<(usize, &'static str, char)> {
     };
 
     let target = match mod_path {
-        "attn.linears.wq_a" | "attn.wq_a" | "self_attn.q_a_proj" | "self_attn.wq_a" | "wq_a" | "q_a_proj" => "wq_a",
-        "attn.linears.wkv" | "attn.wkv" | "self_attn.kv_a_proj_with_mqa" | "self_attn.wkv" | "wkv" | "kv_a_proj_with_mqa" => "wkv",
-        "attn.linears.wq_b" | "attn.wq_b" | "self_attn.q_b_proj" | "self_attn.wq_b" | "wq_b" | "q_b_proj" => "wq_b",
-        "attn.linears.wo_b" | "attn.wo_b" | "self_attn.o_b_proj" | "self_attn.o_proj" | "self_attn.wo_b" | "wo_b" | "o_b_proj" | "o_proj" => "wo_b",
-        "ffn.shared_experts.w2" | "mlp.shared_experts.down_proj" | "ffn.shared_experts.down_proj" | "ffn.shexp_w2" | "shared_experts.down_proj" | "shexp_w2" => "shared_w2",
+        "self_attn.q_a_proj" | "self_attn.wq_a" | "attn.wq_a" => "wq_a",
+        "self_attn.kv_a_proj_with_mqa" | "self_attn.wkv" | "attn.wkv" => "wkv",
+        "self_attn.q_b_proj" | "self_attn.wq_b" | "attn.wq_b" => "wq_b",
+        "self_attn.o_b_proj" | "self_attn.o_proj" | "self_attn.wo_b" | "attn.wo_b" => "wo_b",
+        "mlp.shared_experts.down_proj" | "ffn.shared_experts.down_proj" | "ffn.shared_experts.w2" => "shared_w2",
         _ => return None,
     };
     Some((lid, target, side))
@@ -443,29 +374,23 @@ impl LoraHostBundle {
         }
         let cfg_path = lora_dir.join("adapter_config.json");
         if !cfg_path.is_file() {
-            bail!("Missing adapter_config.json in {}", lora_dir.display());
+            bail!("Missing PEFT adapter_config.json in {}", lora_dir.display());
         }
-        let st_path = if lora_dir.join("adapter_model.safetensors").is_file() {
-            lora_dir.join("adapter_model.safetensors")
-        } else if lora_dir.join("adapter.safetensors").is_file() {
-            lora_dir.join("adapter.safetensors")
-        } else {
-            bail!("Missing adapter_model.safetensors in {}", lora_dir.display());
-        };
+        let st_path = lora_dir.join("adapter_model.safetensors");
+        if !st_path.is_file() {
+            bail!("Missing PEFT adapter_model.safetensors in {}", lora_dir.display());
+        }
 
         let cfg_v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg_path)?)?;
         let rank = cfg_v
             .get("r")
-            .or_else(|| cfg_v.get("rank"))
             .and_then(|v| v.as_u64())
-            .ok_or_else(|| anyhow::anyhow!("Missing valid 'r'/'rank' in {}", cfg_path.display()))? as usize;
+            .ok_or_else(|| anyhow::anyhow!("Missing valid PEFT 'r' in {}", cfg_path.display()))? as usize;
         if rank == 0 || rank > 32 {
             bail!("LoRA rank {} out of supported range 1..=32 (fused qkv uses 2*r<=64)", rank);
         }
         let (alpha, base_scale) = if let Some(a) = cfg_v.get("lora_alpha").and_then(|v| v.as_f64()) {
             (a as f32, (a / (rank as f64)) as f32)
-        } else if let Some(sc) = cfg_v.get("lora_scale").and_then(|v| v.as_f64()) {
-            ((sc * (rank as f64)) as f32, sc as f32)
         } else {
             (rank as f32, 1.0f32)
         };
@@ -509,36 +434,22 @@ impl LoraHostBundle {
             if a_sh.len() != 2 || b_sh.len() != 2 {
                 bail!("Expected 2D LoRA tensors for L{}.{}, got {:?} / {:?}", lid, target, a_sh, b_sh);
             }
-            let (a_t, k_dim) = if a_sh[0] == rank {
-                (a_vals, a_sh[1])
-            } else if a_sh[1] == rank {
-                let k = a_sh[0];
-                let mut at = vec![0.0f32; rank * k];
-                for ki in 0..k {
-                    for ri in 0..rank {
-                        at[ri * k + ki] = a_vals[ki * rank + ri];
-                    }
+            // Standard PEFT layout: lora_A is [r, K], lora_B is [N, r]
+            if a_sh[0] != rank {
+                bail!("L{}.{} lora_A shape {:?} does not match standard PEFT [r={}, K]", lid, target, a_sh, rank);
+            }
+            if b_sh[1] != rank {
+                bail!("L{}.{} lora_B shape {:?} does not match standard PEFT [N, r={}]", lid, target, b_sh, rank);
+            }
+            let k_dim = a_sh[1];
+            let a_t = a_vals;
+            let n_dim = b_sh[0];
+            let mut b_scaled = vec![0.0f32; rank * n_dim];
+            for ni in 0..n_dim {
+                for ri in 0..rank {
+                    b_scaled[ri * n_dim + ni] = b_vals[ni * rank + ri] * eff_scale;
                 }
-                (at, k)
-            } else {
-                bail!("L{}.{} lora_A shape {:?} incompatible with r={}", lid, target, a_sh, rank);
-            };
-            let (b_scaled, n_dim) = if b_sh[0] == rank {
-                let n = b_sh[1];
-                let bs: Vec<f32> = b_vals.into_iter().map(|v| v * eff_scale).collect();
-                (bs, n)
-            } else if b_sh[1] == rank {
-                let n = b_sh[0];
-                let mut bs = vec![0.0f32; rank * n];
-                for ni in 0..n {
-                    for ri in 0..rank {
-                        bs[ri * n + ni] = b_vals[ni * rank + ri] * eff_scale;
-                    }
-                }
-                (bs, n)
-            } else {
-                bail!("L{}.{} lora_B shape {:?} incompatible with r={}", lid, target, b_sh, rank);
-            };
+            }
             let pair = HostLoraPair { a_t, b: b_scaled, r: rank, k: k_dim, n: n_dim };
             let ll = layers.entry(lid).or_default();
             match target {
@@ -792,7 +703,7 @@ pub struct LayerGpuWeights {
     pub w2_w: *mut u8,            // Repacked tile32 [384, KG=ni_local/32, NT=160, 32] int4
     pub w2_s: *mut u8,            // Repacked tile32 [384, KG=ni_local/32, NT=160, 8]  u32
 
-    // MoNaiZi v14.0 Optional Row-Masked BF16 LoRA Weights (e.g. TinyERC2 on L30..37)
+    // Optional row-masked BF16 PEFT LoRA weights
     pub lora: Option<LayerLoraGpuWeights>,
 }
 
@@ -1558,21 +1469,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_lora_keys_tinyerc2_and_peft() {
-        assert_eq!(parse_lora_key("blocks.30.attn.linears.wq_a.lora_a"), Some((30, "wq_a", 'A')));
-        assert_eq!(parse_lora_key("blocks.37.attn.linears.wkv.lora_b"), Some((37, "wkv", 'B')));
-        assert_eq!(parse_lora_key("blocks.32.attn.linears.wq_b.lora_a"), Some((32, "wq_b", 'A')));
-        assert_eq!(parse_lora_key("blocks.35.attn.linears.wo_b.lora_b"), Some((35, "wo_b", 'B')));
-        assert_eq!(parse_lora_key("blocks.34.ffn.shared_experts.w2.lora_a"), Some((34, "shared_w2", 'A')));
+    fn test_parse_lora_keys_peft_strict() {
         assert_eq!(
             parse_lora_key("base_model.model.layers.31.self_attn.q_a_proj.lora_A.weight"),
             Some((31, "wq_a", 'A'))
         );
         assert_eq!(
+            parse_lora_key("base_model.model.layers.32.self_attn.wo_b.lora_B.default.weight"),
+            Some((32, "wo_b", 'B'))
+        );
+        assert_eq!(
             parse_lora_key("model.layers.36.mlp.shared_experts.down_proj.lora_B.weight"),
             Some((36, "shared_w2", 'B'))
         );
-        assert_eq!(parse_lora_key("blocks.30.ffn.experts.0.w1.lora_a"), None);
+        // Non-PEFT custom key formats must be rejected
+        assert_eq!(parse_lora_key("blocks.30.attn.linears.wq_a.lora_a"), None);
+        assert_eq!(parse_lora_key("blocks.34.ffn.shared_experts.w2.lora_a"), None);
+        assert_eq!(parse_lora_key("layers.30.ffn.experts.0.w1.lora_A.weight"), None);
     }
 
     #[test]

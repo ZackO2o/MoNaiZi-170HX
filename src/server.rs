@@ -44,7 +44,6 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024; // 32 MiB for large multi-turn a
 #[derive(Clone)]
 pub struct ServerConfig {
     pub model_dir: std::path::PathBuf,
-    pub overlay: Option<String>,
     pub api_key: Option<String>,
     pub host: String,
     pub port: u16,
@@ -56,7 +55,6 @@ pub struct ServerConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoraMode {
     Off,
-    ThinkOnly, // World-first LoRazor x <think>-Only dynamic gating!
     Full,
 }
 
@@ -64,8 +62,7 @@ impl LoraMode {
     fn as_str(self) -> &'static str {
         match self {
             LoraMode::Off => "off",
-            LoraMode::ThinkOnly => "think_only",
-            LoraMode::Full => "full",
+            LoraMode::Full => "on",
         }
     }
 }
@@ -109,13 +106,6 @@ impl GenParams {
         }
         match self.lora_mode {
             LoraMode::Off => 0u8,
-            LoraMode::ThinkOnly => {
-                if self.start_in_thinking {
-                    (self.lora_epoch.wrapping_mul(31) ^ self.lora_scale_q8 ^ 0xA5) | 1
-                } else {
-                    0u8
-                }
-            }
             LoraMode::Full => (self.lora_epoch.wrapping_mul(31) ^ self.lora_scale_q8 ^ 0x5A) | 1,
         }
     }
@@ -400,7 +390,7 @@ struct EmitResult {
     loop_broken: bool,
 }
 
-/// Redis-style O(1) 2-Anchor Verified Fast Detokenizer!
+/// O(1) 2-Anchor Verified Fast Detokenizer.
 /// Precomputes exact UTF-8 byte-level BPE pieces for all 129,280 vocab IDs once at startup (~40 ms),
 /// verifying context-independence against TWO distinct anchors ("a" and "1").
 /// Eliminates 384x serial `tokenizer.decode()` CPU stalls between GPU Barrier 1 & Barrier 2
@@ -596,7 +586,6 @@ impl ActiveSlot {
         match self.params.lora_mode {
             LoraMode::Off => 0,
             LoraMode::Full => self.params.lora_scale_q8,
-            LoraMode::ThinkOnly => if self.in_thinking { self.params.lora_scale_q8 } else { 0 },
         }
     }
 
@@ -690,7 +679,7 @@ impl ActiveSlot {
         top[0].0 as i32
     }
 
-    /// O(1) tail repetition / "雷霆大思考" doom-loop detector (<2us per step, zero heap alloc).
+    /// O(1) tail repetition / runaway-thinking loop detector (<2us per step, zero heap alloc).
     /// Catches single-token spam, exact cycles (period 2..=96), and thinking-only rambling spirals.
     fn detect_repetition_loop(&self) -> bool {
         if !self.params.enable_loop_guard {
@@ -806,7 +795,7 @@ impl ActiveSlot {
                 continue;
             }
 
-            // Anti-"雷霆大思考" check BEFORE committing an over-budget thinking token!
+            // Enforce thinking budget cap BEFORE committing an over-budget thinking token.
             if self.in_thinking && self.params.thinking_budget > 0 {
                 if self.thinking_tokens >= self.params.thinking_budget {
                     if !step_delta.is_empty() || !step_ids.is_empty() {
@@ -847,7 +836,7 @@ impl ActiveSlot {
                 self.total_reasoning_tokens += 1;
             }
 
-            // Redis-style O(1) FastDetokenizer path (<5 ns, ZERO heap alloc, 99.5%+ hit rate!)
+            // O(1) FastDetokenizer path (<5 ns, ZERO heap alloc, 99.5%+ hit rate)
             // Falls back to exact 2-token anchor decode ONLY for split multi-byte UTF-8 fragments!
             let fast_piece_opt = if self.pending_vis.is_empty() {
                 fast_detok.get(tok)
@@ -1197,7 +1186,6 @@ struct AppState {
     prefix_insert_tx: mpsc::UnboundedSender<Arc<Ddr4KvBlob>>,
     engram_warm: Arc<AtomicBool>,
     has_dspark: bool,
-    overlay_tensors: usize,
     lora_info: Arc<RwLock<Option<LoraSummary>>>,
     lora_epoch: Arc<AtomicU8>,
     max_slots: usize,
@@ -1857,7 +1845,7 @@ fn spawn_scheduler_thread(
                             if !s_mut.has_images {
                                 spec_mem.record_slice(&s_mut.all_tokens);
                             }
-                            // MoNaiZi v26.0: Eliminate redundant inline defer_ddr4_offload double-write!
+                            // Eliminate redundant inline defer_ddr4_offload double-write.
                             // Finished slots stay GPU-hot in IdleSlotKv (0 us Tier-1 hit) and offload ONCE via
                             // coalesced pinned-DMA (~2.3 ms) in the idle loop/evictor with complete generated tokens.
                             let slot = prefilling.remove(0);
@@ -3400,11 +3388,7 @@ struct ChatCompletionReq {
     #[serde(default)]
     lora: Option<Value>,
     #[serde(default)]
-    lora_mode: Option<String>,
-    #[serde(default)]
     lora_scale: Option<f32>,
-    #[serde(default)]
-    ultra: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3466,11 +3450,7 @@ struct AnthropicReq {
     #[serde(default)]
     lora: Option<Value>,
     #[serde(default)]
-    lora_mode: Option<String>,
-    #[serde(default)]
     lora_scale: Option<f32>,
-    #[serde(default)]
-    ultra: Option<bool>,
 }
 
 /// Apply OpenAI / Anthropic `tool_choice` semantics cleanly:
@@ -3570,8 +3550,7 @@ fn default_lora_mode() -> LoraMode {
         .to_ascii_lowercase()
         .as_str()
     {
-        "full" | "ultra" | "on" | "true" | "tiny-erc2" | "tiny-erc3" | "tinyerc3" => LoraMode::Full,
-        "think_only" | "think" | "lorazor" => LoraMode::ThinkOnly,
+        "on" | "full" | "true" | "1" | "enabled" => LoraMode::Full,
         _ => LoraMode::Off,
     }
 }
@@ -3579,25 +3558,17 @@ fn default_lora_mode() -> LoraMode {
 fn parse_lora_mode_str(s: &str) -> Option<LoraMode> {
     match s.trim().to_ascii_lowercase().as_str() {
         "off" | "none" | "false" | "0" | "disabled" => Some(LoraMode::Off),
-        "think_only" | "think-only" | "think" | "lorazor" => Some(LoraMode::ThinkOnly),
-        "full" | "ultra" | "on" | "true" | "1" | "enabled" | "tiny-erc2" | "tinyerc2" | "tiny-erc3" | "tinyerc3" => Some(LoraMode::Full),
+        "on" | "full" | "true" | "1" | "enabled" => Some(LoraMode::Full),
         _ => None,
     }
 }
 
 fn resolve_lora_mode(
     has_lora_loaded: bool,
-    lora_mode: Option<&str>,
     lora: Option<&Value>,
-    ultra: Option<bool>,
 ) -> LoraMode {
     if !has_lora_loaded {
         return LoraMode::Off;
-    }
-    if let Some(s) = lora_mode {
-        if let Some(m) = parse_lora_mode_str(s) {
-            return m;
-        }
     }
     if let Some(v) = lora {
         match v {
@@ -3609,9 +3580,6 @@ fn resolve_lora_mode(
             }
             _ => {}
         }
-    }
-    if let Some(u) = ultra {
-        return if u { LoraMode::Full } else { LoraMode::Off };
     }
     default_lora_mode()
 }
@@ -3737,7 +3705,7 @@ fn clamp_thinking_budget(raw: usize, max_tokens: usize) -> usize {
 }
 
 /// Resolve (enable_thinking, thinking_budget) safely so thinking NEVER starves final output or spirals!
-/// Supports all standard OpenAI / DeepSeek / Anthropic / OpenRouter / vLLM parameters:
+/// Supports standard OpenAI / DeepSeek / Anthropic thinking and reasoning parameters:
 /// - `enable_thinking: true|false`
 /// - `thinking: true|false | "off"|"fast"|"low"|"medium"|"high" | {"type":"enabled"|"disabled"|"adaptive", "budget_tokens":N, "effort":"..."}`
 /// - `reasoning: true|false | "off"|"fast"|... | {"enabled":bool, "effort":"...", "max_tokens":N}`
@@ -3904,7 +3872,6 @@ async fn auth_middleware(
 struct DiagQuery {
     profile: Option<u8>,
     timing: Option<u8>,
-    quest_pages: Option<i32>,
     deterministic: Option<u8>,
 }
 
@@ -3915,7 +3882,6 @@ async fn diag_handler(
 ) -> Response {
     if q.profile.is_some()
         || q.timing.is_some()
-        || q.quest_pages.is_some()
         || q.deterministic.is_some()
     {
         if !addr.ip().is_loopback() && st.cfg.api_key.is_none() {
@@ -3933,16 +3899,12 @@ async fn diag_handler(
     if let Some(t) = q.timing {
         LIVE_TIMING.store(t != 0, Ordering::Relaxed);
     }
-    if let Some(qp) = q.quest_pages {
-        unsafe { crate::ffi::mz_set_quest_pages(qp); }
-    }
     if let Some(det) = q.deterministic {
         unsafe { crate::ffi::mz_set_deterministic_w2(if det != 0 { 1 } else { 0 }); }
     }
     Json(json!({
         "profile": LIVE_PROFILE.load(Ordering::Relaxed),
         "timing": LIVE_TIMING.load(Ordering::Relaxed),
-        "quest_pages": unsafe { crate::ffi::mz_get_quest_pages() },
         "deterministic_w2": unsafe { crate::ffi::mz_get_deterministic_w2() != 0 },
         "watchdog": crate::watchdog::snapshot_json(),
     }))
@@ -3971,13 +3933,13 @@ fn scan_available_loras() -> Vec<Value> {
             continue;
         }
         let has_cfg = p.join("adapter_config.json").is_file();
-        let has_st = p.join("adapter_model.safetensors").is_file() || p.join("adapter.safetensors").is_file();
+        let has_st = p.join("adapter_model.safetensors").is_file();
         if has_cfg && has_st {
             let name = entry.file_name().to_string_lossy().to_string();
             let rank = std::fs::read_to_string(p.join("adapter_config.json"))
                 .ok()
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|v| v.get("r").or_else(|| v.get("rank")).and_then(|x| x.as_u64()));
+                .and_then(|v| v.get("r").and_then(|x| x.as_u64()));
             out.push(json!({
                 "name": name,
                 "path": p.to_string_lossy(),
@@ -4022,7 +3984,7 @@ async fn lora_list_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse
         "hotswap_supported": true,
         "max_rank": 32,
         "supported_targets": ["wq_a", "wkv", "wq_b", "wo_b", "shared_w2"],
-        "supported_modes": ["off", "think_only", "full"],
+        "supported_modes": ["off", "on"],
         "dynamic_lora_scale_range": [0.0, 2.55],
         "active": active,
         "available": scan_available_loras(),
@@ -4067,7 +4029,7 @@ async fn lora_load_handler(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             "missing_lora_target",
-            "Provide either 'name' (e.g. 'tiny-erc3', 'cyber-ablit', 'ablit') or 'path'".to_string(),
+            "Provide either 'name' (adapter subdirectory under MONAIZI_LORA_DIR) or 'path'".to_string(),
         );
     };
     let scale_mult = req.scale.unwrap_or(1.0);
@@ -4165,13 +4127,11 @@ async fn health_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     };
     Json(json!({
         "status": "ok",
-        "engine": "MoNaiZi v26.0 (Pure-Lossless Rust + CUDA sm_80 Super-Engine, Official 12/12 Abstention, Zero-Restart Hot-Swap Multi-LoRA + Dynamic Per-Row lora_scale + Vectorized BF162 LoRA Up-Kernel + 4-GPU Equi-Time Interleaved TP4 [8A/5B/5C/2D, 0-VRAM L20..39 Mirror] + TBO L20 Queue-Isolated P2P + Coalesced Pinned-DMA DDR4 KV Offload + Zero-SMEM Vectorized Block-32 INT8 P2P Ring + Zero-Spill W1/W3 Warp-Split Tail + 32-CTA Parallel MoE Align + L2-Clean Streaming mHC + Cool-First GPU3 324-CTA Wave-Aligned Chunking + Overlapped L1 Engram H2D + M=5184 64-Heur/32MB cublasLtMatmul + Bank-Conflict-Free XOR FlashAttn K32 + Hoisted-L2-Evict Direct-hmul2u 5-CTA W2, Exact Top-6 MoE & Exact DSpark, 1M 2-Tier Hybrid KV, 12-Path Watchdog)",
+        "engine": "MoNaiZi 1.0.0 (Pure-Lossless Rust + CUDA sm_80 Engine)",
         "model": st.cfg.model_name,
-        "overlay": st.cfg.overlay,
-        "overlay_tensors": st.overlay_tensors,
         "lora": lora_json,
         "gpus": 4,
-        "topology": "GA100 2-Stream TBO-Balanced Interleaved Equi-Time Pure TP4 (L0..19 Sum=[12544,12096,10720,10720], 40L Sum=[24320,19200,24320,24320], Explicit-BDF Bare HBM2e NDIV=[21/a1/c1=68, 22=64] Stock-REFRESH, True rank^3 Butterfly/Fused-Ring-mHC P2P, Adaptive BM8/BM16/BM32 MoE, Zero-VRAM 2-Stream TBO L0..L19 + L2-Hot Single-Launch mHC, 1M 2-Tier Hybrid KV [GPU 54/200MiB + 22.75GiB Shared Host UVA = 26.84M Toks], OnlineCostModel K=0,2,3,5 + T>0 Spec)",
+        "topology": "4x GA100 Asymmetric TP4 (2-Stream TBO, Exact-BF16 P2P Decode M<=192, Exact CSA2 1M 2-Tier Hybrid KV, Exact DSpark)",
         "dspark_enabled": st.has_dspark && st.cfg.enable_dspark,
         "engram_ddr4_warm": st.engram_warm.load(Ordering::Relaxed),
         "max_slots": st.max_slots,
@@ -4236,9 +4196,8 @@ fn build_model_card(st: &AppState) -> Value {
             "thinking_budget": "integer (0 disables thinking; >0 caps thinking tokens)",
             "thinking": "boolean | string | {type: 'enabled'|'disabled'|'adaptive', budget_tokens?: int, effort?: string}",
             "reasoning": "boolean | string | {enabled?: bool, effort?: string, max_tokens?: int}",
-            "lora_mode": ["off", "think_only", "full"],
-            "lora_scale": "float in [0.0, 2.55] (per-request runtime LoRA strength multiplier; default 1.0)",
-            "ultra": "boolean (shorthand for lora_mode='full' reasoning calibration)"
+            "lora": "boolean | 'off' | 'on' (per-request PEFT LoRA toggle; default 'off')",
+            "lora_scale": "float in [0.0, 2.55] (per-request runtime LoRA strength multiplier; default 1.0)"
         }
     })
 }
@@ -4421,12 +4380,7 @@ async fn chat_completions_handler(
         .unwrap_or(false);
 
     let has_lora_now = st.lora_info.read().unwrap().is_some();
-    let lora_mode = resolve_lora_mode(
-        has_lora_now,
-        req.lora_mode.as_deref(),
-        req.lora.as_ref(),
-        req.ultra,
-    );
+    let lora_mode = resolve_lora_mode(has_lora_now, req.lora.as_ref());
     let lora_scale_q8 = encode_lora_scale_q8(req.lora_scale);
     let lora_epoch = st.lora_epoch.load(Ordering::Acquire);
     let params = GenParams {
@@ -5162,12 +5116,7 @@ async fn anthropic_messages_handler(
         .unwrap_or(false);
 
     let has_lora_now = st.lora_info.read().unwrap().is_some();
-    let lora_mode = resolve_lora_mode(
-        has_lora_now,
-        req.lora_mode.as_deref(),
-        req.lora.as_ref(),
-        req.ultra,
-    );
+    let lora_mode = resolve_lora_mode(has_lora_now, req.lora.as_ref());
     let lora_scale_q8 = encode_lora_scale_q8(req.lora_scale);
     let lora_epoch = st.lora_epoch.load(Ordering::Acquire);
     let params = GenParams {
@@ -5809,7 +5758,6 @@ pub async fn run_http_server(engine: MoNaiZiEngine, cfg: ServerConfig) -> Result
     let bos_id = engine.cfg.bos_token_id;
     let eos_id = engine.cfg.eos_token_id as u32;
     let has_dspark = engine.has_dspark;
-    let overlay_tensors = engine.overlay_tensors;
     let lora_info = engine.lora_info.clone();
     let max_slots = engine.max_slots;
     let max_model_len = engine.max_comp_len;
@@ -5862,7 +5810,6 @@ pub async fn run_http_server(engine: MoNaiZiEngine, cfg: ServerConfig) -> Result
         prefix_insert_tx,
         engram_warm,
         has_dspark,
-        overlay_tensors,
         lora_info: lora_info_shared,
         lora_epoch: lora_epoch_shared,
         max_slots,
@@ -5921,7 +5868,7 @@ pub async fn run_http_server(engine: MoNaiZiEngine, cfg: ServerConfig) -> Result
     };
 
     eprintln!(
-        "[MoNaiZi v26.0] Pure-Lossless HTTP/SSE Super-Engine listening on http://{} (model={}, B=1..{}, max_len={}, DSpark={}, LoRA={} [hotswap=true])",
+        "[MoNaiZi 1.0.0] Pure-Lossless HTTP/SSE Engine listening on http://{} (model={}, B=1..{}, max_len={}, DSpark={}, LoRA={} [hotswap=true])",
         addr,
         cfg.model_name,
         max_slots,
@@ -5977,7 +5924,7 @@ mod tests {
         // Standalone thinking_budget > 0 auto-enables thinking!
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "thinking_budget": 384})), 1024), (true, 384));
 
-        // OpenAI/DeepSeek `thinking` object & OpenRouter `reasoning` object
+        // Thinking & reasoning object variants
         assert_eq!(
             resolve_openai_thinking(&mk(json!({"messages": [], "thinking": {"type": "enabled", "budget_tokens": 600}})), 2048),
             (true, 600)
@@ -6067,13 +6014,14 @@ mod tests {
 
     #[test]
     fn test_lora_mode_resolution() {
-        assert_eq!(resolve_lora_mode(false, Some("full"), None, Some(true)), LoraMode::Off);
-        assert_eq!(resolve_lora_mode(true, Some("think_only"), None, None), LoraMode::ThinkOnly);
-        assert_eq!(resolve_lora_mode(true, Some("lorazor"), None, None), LoraMode::ThinkOnly);
-        assert_eq!(resolve_lora_mode(true, None, Some(&json!(true)), None), LoraMode::Full);
-        assert_eq!(resolve_lora_mode(true, None, Some(&json!("think_only")), None), LoraMode::ThinkOnly);
-        assert_eq!(resolve_lora_mode(true, None, None, Some(true)), LoraMode::Full);
-        assert_eq!(resolve_lora_mode(true, Some("off"), None, Some(true)), LoraMode::Off);
+        assert_eq!(resolve_lora_mode(false, Some(&json!(true))), LoraMode::Off);
+        assert_eq!(resolve_lora_mode(true, Some(&json!(true))), LoraMode::Full);
+        assert_eq!(resolve_lora_mode(true, Some(&json!("on"))), LoraMode::Full);
+        assert_eq!(resolve_lora_mode(true, Some(&json!("full"))), LoraMode::Full);
+        assert_eq!(resolve_lora_mode(true, Some(&json!(false))), LoraMode::Off);
+        assert_eq!(resolve_lora_mode(true, Some(&json!("off"))), LoraMode::Off);
+        // Unknown aliases must fall back to default (Off)
+        assert_eq!(resolve_lora_mode(true, Some(&json!("unknown_mode"))), LoraMode::Off);
         assert_eq!(encode_lora_scale_q8(None), 100);
         assert_eq!(encode_lora_scale_q8(Some(0.0)), 0);
         assert_eq!(encode_lora_scale_q8(Some(-1.0)), 0);

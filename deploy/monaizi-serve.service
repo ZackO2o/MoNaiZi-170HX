@@ -9,12 +9,10 @@ User=root
 WorkingDirectory=/root/MoNaiZi
 Environment="LD_LIBRARY_PATH=/usr/local/cuda/lib64"
 Environment="CUDA_MODULE_LOADING=EAGER"
-Environment="RUST_LOG=info"
-# Preloads TinyERC3 in GPU VRAM with default_mode=off (100% pure official base by default;
-# per-request "ultra":true or "lora_mode":"full" activates TinyERC3, /v1/lora/load hot-swaps any pack in ~156ms).
+# Serves 100% pure lossless official DeepSeek-V4.1-Flash-1214 base weights by default.
+# Optional HuggingFace PEFT LoRA adapters can be mounted live via POST /v1/lora/load (~156 ms).
 ExecStart=/root/MoNaiZi/target/release/monaizi serve \
   --model-dir /data/models/DeepSeek-V4.1-Flash-1214 \
-  --lora /var/lib/monaizi/loras/tiny-erc3 \
   --host 0.0.0.0 \
   --port 8100 \
   --model-name DeepSeek-V4.1-Flash-1214-170HX \

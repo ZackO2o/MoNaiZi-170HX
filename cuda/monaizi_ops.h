@@ -10,10 +10,9 @@ extern "C" {
 
 // ---- Device / LUT / P2P / Weight Repack management ----
 int mz_init_luts_on_current_device(void);
-int mz_enable_l2_persist(void* base_ptr, size_t num_bytes, cudaStream_t stream);
 int mz_init_p2p(int num_gpus);
 
-// One-time GPU load-time repackers into 32-col x 32-k Marlin-style Tensor Core tiles (0 B extra VRAM!)
+// One-time GPU load-time repackers into 32-col x 32-k Tensor Core tiles (0 B extra VRAM)
 int mz_repack_mxfp4_tile32(
     const uint8_t* w_raw, const uint8_t* s_raw,
     void* w_tile, void* s_tile,
@@ -60,7 +59,7 @@ int mz_p2p_allreduce_v3_f32in_bf16(
     cudaStream_t stream
 );
 
-// MoNaiZi v12.0 Fused P2P INT6 UnidirRing + mHC Post-Combine + Next Pre-RMSNorm (M=25..192!)
+// Fused Exact-BF16 Butterfly (M=1..192) + mHC Post-Combine + Next Pre-RMSNorm
 int mz_p2p_allreduce_mhc_post_pre_bf16(
     int rank,
     const void* local_in_bf16,
@@ -115,9 +114,6 @@ int mz_p2p_embed_colshard_allgather_bf16(
     const int32_t* col_lens,
     cudaStream_t stream
 );
-
-// Convert FP32 [num_elems] -> BF16 [num_elems] (so FFN P2P sends half the bytes!)
-int mz_f32_to_bf16(const float* src_f32, void* dst_bf16, int num_elems, cudaStream_t stream);
 
 // ---- FP8 E4M3 + UE8M0 Block-[32,32] Tiled 1x-HBM lop3 Tensor Core Ops ----
 int mz_fp8_linear_bf16(
@@ -279,11 +275,6 @@ int mz_mhc_post_combine_pre_rmsnorm_sinkhorn_bf16(
     float* scratch_f32,
     float* out_next_pre, float* out_next_post, float* out_next_comb,
     int M, int H, float rms_eps, float hc_eps, int sink_iters, cudaStream_t stream
-);
-
-int mz_engram_gate_add_bf16(
-    void* h4_bf16, const void* kv_25600_bf16, const void* q_weight_bf16, const void* k_weight_bf16,
-    int M, int H, float eps, cudaStream_t stream
 );
 
 int mz_apply_rope_yarn_bf16(
@@ -565,9 +556,6 @@ int mz_top64_rows_f32(
     const float* logits, void* out_top64_pairs,
     int M, int V, int vocab_start, cudaStream_t stream
 );
-
-void mz_set_quest_pages(int pages);
-int mz_get_quest_pages(void);
 
 #ifdef __cplusplus
 }

@@ -31,8 +31,6 @@ enum Commands {
         #[arg(long, default_value = "/data/models/DeepSeek-V4.1-Flash-1214")]
         model_dir: PathBuf,
         #[arg(long)]
-        overlay: Option<PathBuf>,
-        #[arg(long)]
         lora: Option<PathBuf>,
         #[arg(long, default_value_t = 1.0)]
         lora_scale: f32,
@@ -63,8 +61,6 @@ enum Commands {
     Serve {
         #[arg(long, default_value = "/data/models/DeepSeek-V4.1-Flash-1214")]
         model_dir: PathBuf,
-        #[arg(long)]
-        overlay: Option<PathBuf>,
         #[arg(long)]
         lora: Option<PathBuf>,
         #[arg(long, default_value_t = 1.0)]
@@ -97,8 +93,8 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
-    // MoNaiZi v21.0: Force eager CUDA module loading BEFORE any thread or CUDA context starts!
-    // Eliminates CUDA 12 lazy cuLibraryGetModule() rwlock deadlocks during live multi-GPU P2P execution.
+    // Force eager CUDA module loading BEFORE any thread or CUDA context starts
+    // to prevent CUDA 12 lazy module-load lock contention during multi-GPU P2P execution.
     if std::env::var_os("CUDA_MODULE_LOADING").is_none() {
         std::env::set_var("CUDA_MODULE_LOADING", "EAGER");
     }
@@ -106,7 +102,6 @@ fn main() -> Result<()> {
     match cli.cmd {
         Commands::Bench {
             model_dir,
-            overlay,
             lora,
             lora_scale,
             max_chunk,
@@ -122,12 +117,6 @@ fn main() -> Result<()> {
             bench_prefill_len,
         } => {
             watchdog::install_worker_panic_hook();
-            let overlay = overlay.or_else(|| {
-                std::env::var("MONAIZI_OVERLAY")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-            });
             let lora = lora.or_else(|| {
                 std::env::var("MONAIZI_LORA")
                     .ok()
@@ -137,7 +126,6 @@ fn main() -> Result<()> {
             let load_dspark = dspark || verify_dspark;
             let mut eng = MoNaiZiEngine::load(
                 &model_dir,
-                overlay.as_deref(),
                 lora.as_deref(),
                 lora_scale,
                 max_chunk,
@@ -247,7 +235,6 @@ fn main() -> Result<()> {
         }
         Commands::Serve {
             model_dir,
-            overlay,
             lora,
             lora_scale,
             api_key,
@@ -264,12 +251,6 @@ fn main() -> Result<()> {
             exact_fp8_act,
         } => {
             watchdog::install_worker_panic_hook();
-            let overlay = overlay.or_else(|| {
-                std::env::var("MONAIZI_OVERLAY")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-            });
             let lora = lora.or_else(|| {
                 std::env::var("MONAIZI_LORA")
                     .ok()
@@ -278,7 +259,6 @@ fn main() -> Result<()> {
             });
             let eng = MoNaiZiEngine::load(
                 &model_dir,
-                overlay.as_deref(),
                 lora.as_deref(),
                 lora_scale,
                 max_chunk,
@@ -296,7 +276,6 @@ fn main() -> Result<()> {
             });
             let scfg = ServerConfig {
                 model_dir,
-                overlay: overlay.as_ref().map(|p| p.display().to_string()),
                 api_key,
                 host,
                 port,

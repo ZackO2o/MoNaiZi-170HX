@@ -39,9 +39,8 @@
 | **31K 冷启动 Prefill（`31,216 tok`, `cached=0`）— 峰值** | 纯无损官方原版 | **`20,145.7 tok/s`**（TTFT `1.55 s`） |
 | **31K 冷启动 Prefill（`31,216 tok`, `cached=0`）— 稳态** | 纯无损官方原版 | **`20,001 – 20,053 tok/s`** |
 | **8K 冷启动 Prefill（`7,842 tok`, `cached=0`）** | 纯无损官方原版 | **`17,542.4 tok/s`**（TTFT `0.447 s`） |
-| **单路推理 Decode（热插拔 LoRA）** | 官方基座 + TinyERC2（`scale=1.0`） | **`358.4 – 456.0 tok/s`** |
-| **单路推理 Decode（纯无损原版）** | 纯无损官方原版（`scale=0.0`） | **`276.5 – 300.8 tok/s`** |
-| **单路思考 Decode（LoRazor）** | 官方基座 + 动态 LoRA | **`231.5 – 275.0 tok/s`** |
+| **单路推理 Decode（热插拔 PEFT LoRA）** | 官方基座 + 标准 PEFT LoRA（`lora_scale=1.0`） | **`358.4 – 456.0 tok/s`** |
+| **单路推理 Decode（纯无损原版）** | 纯无损官方原版（`lora=false`） | **`276.5 – 300.8 tok/s`** |
 | **单路长文本 / 中文散文 Decode** | 纯无损官方原版 | **`188.1 – 230.5 tok/s`** |
 | **复杂代码 / SVG 生成** | 纯无损官方原版 | **`400.7 tok/s`**（`2,559 tok`） |
 | **C=8 高并发聚合 Decode** | 连续批处理（`1M` KV 池） | **`588.2 tok/s`**（最大 TTFT `0.157 s`） |
@@ -118,10 +117,10 @@ LD_LIBRARY_PATH=/usr/local/cuda/lib64 \
 | `GET` | `/debug/diag` | 调度槽位、延迟、P2P 与看门狗内部诊断 |
 
 ```bash
-# 热挂载 LoRA 适配器（~156 ms，不中断在线请求）
+# 热挂载标准 HuggingFace PEFT LoRA 适配器（~156 ms，不中断在线请求）
 curl -s -X POST http://127.0.0.1:8100/v1/lora/load \
   -H "Content-Type: application/json" \
-  -d '{"path": "/var/lib/monaizi/loras/tiny-erc2", "scale": 1.0}'
+  -d '{"path": "/var/lib/monaizi/loras/my-peft-adapter", "scale": 1.0}'
 
 # 单条请求自由切换纯原版 (0.0) 或 LoRA 增强 (1.0)
 curl -s http://127.0.0.1:8100/v1/chat/completions \

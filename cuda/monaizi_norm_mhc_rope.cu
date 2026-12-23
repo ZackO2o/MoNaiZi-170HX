@@ -1147,112 +1147,6 @@ mhc_v17_fused_bm16_c128_kernel(
     }
 }
 
-__global__ void mhc_v17_scale_rmsnorm_inplace_kernel(
-    __nv_bfloat16* __restrict__ x, const float* __restrict__ inv_rms, const __nv_bfloat16* __restrict__ nw, int M, int H
-) {
-    const int h8 = H >> 3;
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= M * h8) return;
-    const int m = idx / h8, d8 = idx - m * h8;
-    const float inv = __ldg(inv_rms + m);
-    const float4 xv = reinterpret_cast<const float4*>(x)[idx];
-    const float4 wv = __ldg(reinterpret_cast<const float4*>(nw) + d8);
-    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
-    __nv_bfloat162 o2[4];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        float2 xf = __bfloat1622float2(x2[j]), wf = __bfloat1622float2(w2[j]);
-        o2[j] = __floats2bfloat162_rn(xf.x * inv * wf.x, xf.y * inv * wf.y);
-    }
-    reinterpret_cast<float4*>(x)[idx] = *reinterpret_cast<const float4*>(o2);
-}
-
-// ============================================================================
-// 5. Engram Conditional Memory Gate + Residual Add (v7.6 Vectorized float4 + SMEM!)
-// ============================================================================
-__global__ void engram_gate_add_kernel(
-    __nv_bfloat16* __restrict__ h4,
-    const __nv_bfloat16* __restrict__ kv_25600,
-    const __nv_bfloat16* __restrict__ q_weight,
-    const __nv_bfloat16* __restrict__ k_weight,
-    int M, int H, float eps
-) {
-    const int s = blockIdx.x;
-    const int m = blockIdx.y;
-    if (m >= M || s >= 4) return;
-    const int tid = threadIdx.x; // 0..255 (8 warps)
-    const int h8 = H >> 3;       // 640 float4
-
-    __shared__ __align__(16) float4 s_h[640]; // 10 KB SMEM: eliminates 2nd HBM2e read of hs!
-    __shared__ float sm_h[8], sm_k[8], sm_d[8], s_gate;
-
-    float4* hs4        = reinterpret_cast<float4*>(h4 + (static_cast<size_t>(m) * 4 + s) * H);
-    const float4* ks4  = reinterpret_cast<const float4*>(kv_25600 + (static_cast<size_t>(m) * 5 + s) * H);
-    const float4* val4 = reinterpret_cast<const float4*>(kv_25600 + (static_cast<size_t>(m) * 5 + 4) * H);
-    const float4* qw4  = reinterpret_cast<const float4*>(q_weight + static_cast<size_t>(s) * H);
-    const float4* kw4  = reinterpret_cast<const float4*>(k_weight + static_cast<size_t>(s) * H);
-
-    float h_sq = 0.0f, k_sq = 0.0f, dot = 0.0f;
-    for (int d8 = tid; d8 < h8; d8 += 256) {
-        const float4 hv4 = __ldg(hs4 + d8);
-        const float4 kv4 = __ldg(ks4 + d8);
-        const float4 qv4 = __ldg(qw4 + d8);
-        const float4 wv4 = __ldg(kw4 + d8);
-        s_h[d8] = hv4;
-        const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hv4);
-        const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kv4);
-        const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv4);
-        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv4);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float2 hf = __bfloat1622float2(h2[j]);
-            float2 kf = __bfloat1622float2(k2[j]);
-            float2 qf = __bfloat1622float2(q2[j]);
-            float2 wf = __bfloat1622float2(w2[j]);
-            h_sq = fmaf(hf.x, hf.x, fmaf(hf.y, hf.y, h_sq));
-            k_sq = fmaf(kf.x, kf.x, fmaf(kf.y, kf.y, k_sq));
-            dot  = fmaf(hf.x * (qf.x * wf.x), kf.x, fmaf(hf.y * (qf.y * wf.y), kf.y, dot));
-        }
-    }
-
-    float wh = warp_reduce_sum(h_sq);
-    float wk = warp_reduce_sum(k_sq);
-    float wd = warp_reduce_sum(dot);
-    if ((tid & 31) == 0) {
-        int wid = tid >> 5;
-        sm_h[wid] = wh; sm_k[wid] = wk; sm_d[wid] = wd;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        double th = 0.0, tk = 0.0, td = 0.0;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) { th += sm_h[i]; tk += sm_k[i]; td += sm_d[i]; }
-        const double rstd = (1.0 / sqrt(th / static_cast<double>(H) + static_cast<double>(eps)))
-                          * (1.0 / sqrt(tk / static_cast<double>(H) + static_cast<double>(eps)));
-        const double d_scaled = td * rstd / sqrt(static_cast<double>(H));
-        const float mag = sqrtf(fmaxf(fabsf(static_cast<float>(d_scaled)), 1e-6f));
-        const float signed_mag = (d_scaled < 0.0) ? -mag : mag;
-        s_gate = 1.0f / (1.0f + expf(-signed_mag));
-    }
-    __syncthreads();
-    const float gate = s_gate;
-
-    for (int d8 = tid; d8 < h8; d8 += 256) {
-        const float4 hv4 = s_h[d8];
-        const float4 vv4 = __ldg(val4 + d8);
-        const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hv4);
-        const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vv4);
-        __nv_bfloat162 o2[4];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float2 hf = __bfloat1622float2(h2[j]);
-            float2 vf = __bfloat1622float2(v2[j]);
-            o2[j] = __floats2bfloat162_rn(fmaf(gate, vf.x, hf.x), fmaf(gate, vf.y, hf.y));
-        }
-        hs4[d8] = *reinterpret_cast<const float4*>(o2);
-    }
-}
 
 // ============================================================================
 // 5b. MoNaiZi v12.7 TP4 Key-Stream Sharded Engram Gate + Val Add + Fused h4_sqrsum!
@@ -1988,21 +1882,6 @@ int mz_mhc_post_combine_pre_rmsnorm_sinkhorn_bf16(
     );
 }
 
-int mz_engram_gate_add_bf16(
-    void* h4_bf16, const void* kv_25600_bf16, const void* q_weight_bf16, const void* k_weight_bf16,
-    int M, int H, float eps, cudaStream_t stream
-) {
-    if (M <= 0) return 0;
-    dim3 grid(4, M);
-    engram_gate_add_kernel<<<grid, 256, 0, stream>>>(
-        reinterpret_cast<__nv_bfloat16*>(h4_bf16),
-        reinterpret_cast<const __nv_bfloat16*>(kv_25600_bf16),
-        reinterpret_cast<const __nv_bfloat16*>(q_weight_bf16),
-        reinterpret_cast<const __nv_bfloat16*>(k_weight_bf16),
-        M, H, eps
-    );
-    return (int)cudaGetLastError();
-}
 
 int mz_apply_rope_yarn_bf16(
     void* x_bf16, const int32_t* positions, const float* inv_freqs,

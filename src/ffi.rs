@@ -20,6 +20,7 @@ pub const CUDA_EVENT_DISABLE_TIMING: libc::c_uint = 2;
 extern "C" {
     // ---- CUDA Runtime API ----
     pub fn cudaGetDeviceCount(count: *mut c_int) -> c_int;
+    pub fn cudaDeviceGetPCIBusId(pci_bus_id: *mut libc::c_char, len: c_int, device: c_int) -> c_int;
     pub fn cudaSetDevice(device: c_int) -> c_int;
     pub fn cudaDeviceSynchronize() -> c_int;
     pub fn cudaMalloc(dev_ptr: *mut *mut c_void, size: size_t) -> c_int;
@@ -63,7 +64,6 @@ extern "C" {
 
     // ---- MoNaiZi Custom sm_80 CUDA Kernels ----
     pub fn mz_init_luts_on_current_device() -> c_int;
-    pub fn mz_enable_l2_persist(base_ptr: *mut c_void, num_bytes: usize, stream: CudaStream) -> c_int;
     pub fn mz_init_p2p(num_gpus: c_int) -> c_int;
 
     pub fn mz_repack_mxfp4_tile32(
@@ -204,8 +204,6 @@ extern "C" {
         col_lens: *const i32,
         stream: CudaStream,
     ) -> c_int;
-
-    pub fn mz_f32_to_bf16(src_f32: *const f32, dst_bf16: *mut c_void, num_elems: c_int, stream: CudaStream) -> c_int;
 
     pub fn mz_fp8_linear_bf16(
         cublas: CublasHandle,
@@ -460,17 +458,6 @@ extern "C" {
         rms_eps: c_float,
         hc_eps: c_float,
         sink_iters: c_int,
-        stream: CudaStream,
-    ) -> c_int;
-
-    pub fn mz_engram_gate_add_bf16(
-        h4_bf16: *mut c_void,
-        kv_25600_bf16: *const c_void,
-        q_weight_bf16: *const c_void,
-        k_weight_bf16: *const c_void,
-        m: c_int,
-        h: c_int,
-        eps: c_float,
         stream: CudaStream,
     ) -> c_int;
 
@@ -935,8 +922,6 @@ extern "C" {
         stream: CudaStream,
     ) -> c_int;
 
-    pub fn mz_set_quest_pages(pages: c_int);
-    pub fn mz_get_quest_pages() -> c_int;
     pub fn mz_set_deterministic_w2(enabled: c_int);
     pub fn mz_get_deterministic_w2() -> c_int;
 }
@@ -994,10 +979,10 @@ pub fn align_up(v: usize, align: usize) -> usize {
     (v + align - 1) & !(align - 1)
 }
 
-/// nvdriver-inspired 2 MiB GPU MMU Big-Page Slab Allocator!
+/// 2 MiB GPU MMU Big-Page Slab Allocator.
 /// Packs weights, scales, and KV/scratch tensors into contiguous 2 MiB-aligned VRAM slabs
 /// so CUDA Driver backs 100% of allocations with 2 MiB GPU MMU leaf PTEs (zero 4 KiB/64 KiB
-/// small-page fragmentation & TLB thrash on sparse 384-expert MoE + CSA2 Top-512 KV reads!).
+/// small-page fragmentation & TLB thrash on sparse 384-expert MoE + CSA2 Top-512 KV reads).
 pub struct VramSlabArena {
     chunk_bytes: usize,
     slabs: Vec<*mut u8>,

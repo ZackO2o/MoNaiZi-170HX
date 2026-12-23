@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Structured 12-path fatal fault classification (inspired by NaiZi TP2 `FatalWatchdog`).
+/// Structured 12-path fatal fault classification and process self-healing watchdog.
 /// Any unrecoverable GPU/runtime fault records its fault counter and exits with code 2
 /// so `systemd` (`Restart=on-failure`) auto-heals the process instead of leaving Axum
 /// serving zombie HTTP 200 `/health` while GPU/scheduler threads are dead.

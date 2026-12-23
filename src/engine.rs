@@ -309,16 +309,44 @@ impl KvBlockPool {
     }
 }
 
-/// Pin current GPU worker thread to its local AMD EPYC NUMA socket
-/// (GPU 0,1 -> NUMA0 cores 0..32; GPU 2,3 -> NUMA1 cores 32..64)
+/// Pin current GPU worker thread to its actual PCIe-local NUMA CPU cores by querying
+/// `cudaDeviceGetPCIBusId` -> `/sys/bus/pci/devices/<bdf>/local_cpulist` (with safe fallback).
 fn pin_thread_to_gpu_numa(rank: usize) {
     #[cfg(target_os = "linux")]
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_ZERO(&mut set);
-        let (start_cpu, end_cpu) = if rank < 2 { (0, 32) } else { (32, 64) };
-        for cpu in start_cpu..end_cpu {
-            libc::CPU_SET(cpu, &mut set);
+        let mut added = 0usize;
+        let mut bdf_buf = [0i8; 32];
+        if cudaDeviceGetPCIBusId(bdf_buf.as_mut_ptr(), bdf_buf.len() as libc::c_int, rank as libc::c_int) == 0 {
+            if let Ok(raw) = std::ffi::CStr::from_ptr(bdf_buf.as_ptr()).to_str() {
+                let mut bdf = raw.trim().to_ascii_lowercase();
+                if bdf.starts_with("00000000:") {
+                    bdf = bdf[4..].to_string();
+                }
+                let path = format!("/sys/bus/pci/devices/{}/local_cpulist", bdf);
+                if let Ok(cpulist) = std::fs::read_to_string(&path) {
+                    // Use the first contiguous physical-core range to avoid SMT sibling contention.
+                    if let Some(first_seg) = cpulist.trim().split(',').next() {
+                        let mut parts = first_seg.split('-');
+                        if let (Some(a), Some(b)) = (parts.next().and_then(|s| s.parse::<usize>().ok()), parts.next().and_then(|s| s.parse::<usize>().ok())) {
+                            for cpu in a..=b {
+                                libc::CPU_SET(cpu, &mut set);
+                                added += 1;
+                            }
+                        } else if let Some(a) = first_seg.parse::<usize>().ok() {
+                            libc::CPU_SET(a, &mut set);
+                            added += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if added == 0 {
+            let (start_cpu, end_cpu) = if rank < 2 { (0, 32) } else { (32, 64) };
+            for cpu in start_cpu..end_cpu {
+                libc::CPU_SET(cpu, &mut set);
+            }
         }
         let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
     }
@@ -2987,8 +3015,8 @@ fn emit_40_layers_and_head(
             } else {
                 0
             };
-            // MoNaiZi v18.0: For M==128 (L20..39 fused tail!), d_deq_scratch only uses <=42 MB (< 64 MB),
-            // leaving [64..96 MB) (+32M u16) free to cache up to 32,768 comp_kv_bf16 vectors ONCE across all 20 decoder layers!
+            // MoNaiZi v18.0: For M==128 (L20..39 fused tail!), d_deq_scratch uses [0..27.21M) u16 (< 60 MB),
+            // leaving [60..96 MB) (+30M..48M u16 = 18M u16 >= 16.78M) free to cache up to 32,768 comp_kv_bf16 vectors ONCE across all 20 decoder layers!
             let persist_cap = if m <= 128 && start_lid >= 20 { 32768 } else { 17500 };
             let ctx_bucket = if !in_graph && m >= 128 && ratio > 0 && eff_single_slot >= 0 && single_c_len > 0 && single_c_len <= persist_cap {
                 let tag = if m <= 128 && start_lid >= 20 && single_c_len > 17500 { 0x400 } else { 0 };
@@ -4809,7 +4837,6 @@ pub struct MoNaiZiEngine {
     pub use_cuda_graph: bool,
     pub has_dspark: bool,
     pub has_vision: bool,
-    pub overlay_tensors: usize,
     pub lora_info: Option<LoraSummary>,
     pending_lora_rows: Vec<u8>,
     workers: Vec<thread::JoinHandle<()>>,
@@ -4819,7 +4846,6 @@ pub struct MoNaiZiEngine {
 impl MoNaiZiEngine {
     pub fn load(
         model_dir: &Path,
-        overlay_path: Option<&Path>,
         lora_path: Option<&Path>,
         lora_scale: f32,
         max_m: usize,
@@ -4843,8 +4869,7 @@ impl MoNaiZiEngine {
         }
 
         eprintln!("[MoNaiZi] Opening 48 safetensors shards from {}...", model_dir.display());
-        let store = Arc::new(SafetensorsStore::open(model_dir, overlay_path)?);
-        let overlay_tensors = store.overlay_tensors;
+        let store = Arc::new(SafetensorsStore::open(model_dir)?);
         let lora_bundle = match lora_path {
             Some(p) => Some(Arc::new(LoraHostBundle::load(p, lora_scale)?)),
             None => None,
@@ -4895,7 +4920,7 @@ impl MoNaiZiEngine {
         for g in 0..WORLD_SIZE {
             cuda_check(unsafe { cudaSetDevice(g as i32) }, "setDevice p2p");
             // s1_bufs_0/1: Exact 6-Hop Ring Block-32 INT8 DMA rx buffer (q_elems * 1.0625B -> saves 28 MiB/GPU!)
-            // s3_bufs_0: Fast-Ring UnidirRingZ 3-stage Flags-in-Data (9.216 MiB, 0xFF sentinel!)
+            // s3_bufs_0: 0-ULP Exact-BF16 2-Hop Butterfly 3-stage Flags-in-Data (M=1..192 -> 11.25 MiB, 0xFF sentinel!)
             // s3_bufs_1: Fast-Ring UnidirRing u4 M=1..16 3-stage Flags-in-Data (720 KiB, 0xFF sentinel!)
             s1_bufs_0[g] = cuda_alloc_zeroed::<u16>(q_packed_u16) as *mut c_void;
             s1_bufs_1[g] = cuda_alloc_zeroed::<u16>(q_packed_u16) as *mut c_void;
@@ -4903,8 +4928,8 @@ impl MoNaiZiEngine {
             // s2_bufs_1: 256 KiB (2 stages x 32,768 f32) for v12.7 OPT-5 4-rank TP4 Engram gate AllGather!
             s2_bufs_0[g] = cuda_alloc_filled_ff::<u16>(69632) as *mut c_void;
             s2_bufs_1[g] = cuda_alloc_zeroed::<u16>(131072) as *mut c_void;
-            s3_bufs_0[g] = cuda_alloc_filled_ff::<u32>(3 * 768_000) as *mut c_void;
-            s3_bufs_1[g] = cuda_alloc_filled_ff::<u32>(3 * 6 * 2560 * 4) as *mut c_void;
+            s3_bufs_0[g] = cuda_alloc_filled_ff::<u32>(3 * 983_040) as *mut c_void;
+            s3_bufs_1[g] = std::ptr::null_mut();
             f1_ptrs[g] = cuda_alloc_zeroed::<u32>(64);
             f2_ptrs[g] = cuda_alloc_zeroed::<u32>(64);
             f3_ptrs[g] = cuda_alloc_zeroed::<u32>(64);
@@ -5861,7 +5886,7 @@ impl MoNaiZiEngine {
                                 done_b.wait();
                             }
                             WorkerCommand::SwapLora { bundle, out_err } => {
-                                // MoNaiZi v26.0: Zero-restart GPU LoRA hot-swap!
+                                // Zero-restart GPU LoRA hot-swap
                                 // 1. Drain stream & destroy ONLY cached lora=true CUDA Graphs (keeps all lora=false graphs hot!)
                                 // 2. Release old standalone LoraGpuAlloc (cudaFree)
                                 // 3. Upload new LoRA tensors onto standalone RAII buffers (or stay unloaded on None)
@@ -5890,7 +5915,7 @@ impl MoNaiZiEngine {
                                             }
                                             if rank == 0 {
                                                 eprintln!(
-                                                    "[MoNaiZi v26.0] Hot-swapped LoRA '{}' on 4 GPUs ({:.2} MiB/GPU, L{}..L{}, r={}, scale={:.3})",
+                                                    "[MoNaiZi 1.0.0] Hot-swapped LoRA '{}' on 4 GPUs ({:.2} MiB/GPU, L{}..L{}, r={}, scale={:.3})",
                                                     lb.summary.path,
                                                     (alloc.bytes as f64) / (1024.0 * 1024.0),
                                                     lb.summary.min_layer,
@@ -5989,7 +6014,6 @@ impl MoNaiZiEngine {
             use_cuda_graph,
             has_dspark,
             has_vision,
-            overlay_tensors,
             lora_info,
             pending_lora_rows: Vec::new(),
             workers,
@@ -6070,7 +6094,7 @@ impl MoNaiZiEngine {
         self.dispatch(WorkerCommand::ResetSlot(slot));
     }
 
-    /// MoNaiZi v26.0: Atomically hot-swap or unload GPU LoRA across all 4 GPUs (~50 ms, zero restart!).
+    /// Atomically hot-swap or unload GPU LoRA across all 4 GPUs (~156 ms, zero restart).
     pub fn swap_lora(&mut self, bundle: Option<Arc<LoraHostBundle>>) -> Result<Option<LoraSummary>> {
         if let Some(ref b) = bundle {
             b.validate_for_model(&self.cfg)?;

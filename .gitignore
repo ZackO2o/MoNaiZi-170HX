@@ -15,7 +15,6 @@ overlays/
 *.bin
 *.pt
 *.pth
-*.gguf
 *.onnx
 
 # Internal scratch, micro-bench dumps, logs, and local reports

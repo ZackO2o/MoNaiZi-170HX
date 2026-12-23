@@ -737,7 +737,7 @@ fn run_quality_audit(addr: &str) {
     println!(" Target: http://{} | Model: {}", addr, MODEL_ID);
     println!("========================================================================");
 
-    // [A] /v1/models capability contract (fixes TP2/170HX report gap)
+    // [A] /v1/models capability contract
     println!("\n[Audit A] /v1/models Capability Schema");
     let mres = http_request(addr, "GET", "/v1/models", &[], None, 15).expect("GET /v1/models");
     let mj = json_parse(&mres.body).expect("parse /v1/models");
@@ -773,7 +773,7 @@ fn run_quality_audit(addr: &str) {
     ];
     let mut intel_pass = 0usize;
     for (tag, prompt, max_t, expects) in intel {
-        let r = post_openai_sse(addr, &chat_payload(prompt, max_t, 0.0, r#""seed":42,"lora_mode":"off","enable_thinking":false"#), 240)
+        let r = post_openai_sse(addr, &chat_payload(prompt, max_t, 0.0, r#""seed":42,"lora":false,"enable_thinking":false"#), 240)
             .expect("intel req failed");
         let low = r.content.to_ascii_lowercase();
         let rep = has_repetition_loop(&r.content);
@@ -797,17 +797,17 @@ fn run_quality_audit(addr: &str) {
     // [C] Tool + Thinking Matrix (tool_choice=none, required+high thinking, parallel, 0 DSML leaks)
     println!("\n[Audit C] Tool + Thinking Matrix & Zero-DSML Leak Audit");
     let tools_2 = r#""tools":[{"type":"function","function":{"name":"get_weather","description":"Get current weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},{"type":"function","function":{"name":"calculate","description":"Evaluate math expression","parameters":{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}}}]"#;
-    let r_none = post_openai_sse(addr, &chat_payload("What is the weather in Beijing?", 256, 0.0, &format!(r#""lora_mode":"off",{},"tool_choice":"none""#, tools_2)), 120).expect("tool none");
+    let r_none = post_openai_sse(addr, &chat_payload("What is the weather in Beijing?", 256, 0.0, &format!(r#""lora":false,{},"tool_choice":"none""#, tools_2)), 120).expect("tool none");
     let none_ok = r_none.tool_name.is_empty() && !has_dsml_leak(&r_none.content);
     println!("  tool_choice=none                | ok={:<5} tool={:?} dsml_leak={}", none_ok, r_none.tool_name, has_dsml_leak(&r_none.content));
 
-    let r_req_think = post_openai_sse(addr, &chat_payload("Compute 17 * 23 using the calculator tool.", 512, 0.0, &format!(r#""lora_mode":"off","reasoning_effort":"high",{},"tool_choice":"required""#, tools_2)), 120).expect("tool req+think");
+    let r_req_think = post_openai_sse(addr, &chat_payload("Compute 17 * 23 using the calculator tool.", 512, 0.0, &format!(r#""lora":false,"reasoning_effort":"high",{},"tool_choice":"required""#, tools_2)), 120).expect("tool req+think");
     let req_ok = r_req_think.tool_name == "calculate" && !has_dsml_leak(&r_req_think.content) && !has_dsml_leak(&r_req_think.reasoning);
     println!("  tool_choice=required + high thk | ok={:<5} tool={} think_tok={} dsml_leak={}", req_ok, r_req_think.tool_name, r_req_think.reasoning_tokens, has_dsml_leak(&r_req_think.content) || has_dsml_leak(&r_req_think.reasoning));
 
-    // [D] Long-Output Repetition Audit (Robot painting story from TP2 report + Flumoxadine)
-    println!("\n[Audit D] Long-Output Repetition Audit (Robot Painting Story + Flumoxadine)");
-    let r_story = post_openai_sse(addr, &chat_payload("Write a vivid 450-word short story about a warehouse robot who secretly learns how to paint landscapes at night.", 600, 0.0, r#""seed":42,"lora_mode":"off","enable_thinking":false"#), 120).expect("story");
+    // [D] Long-Output Repetition Audit
+    println!("\n[Audit D] Long-Output Repetition Audit");
+    let r_story = post_openai_sse(addr, &chat_payload("Write a vivid 450-word short story about a warehouse robot who secretly learns how to paint landscapes at night.", 600, 0.0, r#""seed":42,"lora":false,"enable_thinking":false"#), 120).expect("story");
     let story_rep = has_repetition_loop(&r_story.content);
     println!("  Robot Painting Story | comp={:4} fin={:<6} rep={} | decode={:.1} tok/s", r_story.completion_tokens, r_story.finish_reason, story_rep, r_story.decode_tps());
 
@@ -944,7 +944,6 @@ fn main() {
     let version = hj.get("engine").and_then(|v| v.as_str()).unwrap_or("?");
     let version_short = version.split('(').next().unwrap_or(version).trim();
     let warm = hj.get("engram_ddr4_warm").and_then(|v| v.as_bool()).unwrap_or(false);
-    let overlay = hj.get("overlay_tensors").and_then(|v| v.as_i64()).unwrap_or(0);
     let wd_tot = hj
         .get("watchdog")
         .and_then(|w| w.get("total"))
@@ -961,8 +960,8 @@ fn main() {
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
     println!(
-        "  /health: engine=\"{}\" engram_warm={} overlay_tensors={} lora_loaded={}({}) watchdog_total={}",
-        version_short, warm, overlay, lora_loaded, lora_tensors, wd_tot
+        "  /health: engine=\"{}\" engram_warm={} lora_loaded={}({}) watchdog_total={}",
+        version_short, warm, lora_loaded, lora_tensors, wd_tot
     );
 
     let models = http_request(addr, "GET", "/v1/models", &[], None, 15).expect("GET /v1/models");
@@ -986,9 +985,8 @@ fn main() {
     let math_prompt = "A 5x5 grid has 25 cells. How many distinct rectangles (including squares) can be formed whose sides lie along the grid lines, AND how many of those are strictly non-square rectangles? Compute both exact integers clearly.";
     // Expected: total rectangles = C(6,2)*C(6,2) = 15*15 = 225; squares = 1^2+2^2+3^2+4^2+5^2 = 55; non-square = 225 - 55 = 170
     let modes = [
-        ("Native-Lossless(off)", r#""lora_mode":"off","enable_thinking":true"#),
-        ("LoRazor(think_only)", r#""lora_mode":"think_only","enable_thinking":true"#),
-        ("TinyERC2(full)", r#""lora_mode":"full","enable_thinking":true"#),
+        ("Native-Lossless(off)", r#""lora":false,"enable_thinking":true"#),
+        ("PEFT-LoRA(on)", r#""lora":true,"enable_thinking":true"#),
     ];
     for (label, extra) in modes {
         let body = chat_payload(math_prompt, 1024, 0.0, extra);
@@ -1005,7 +1003,7 @@ fn main() {
     let prose_prompt = "请用典雅凝练的现代汉语写一段约350字的散文，题为《冬夜观星》，描写高原冬夜的星空、风声与心境。直接输出散文正文，不要输出任何标题外的解释。";
     let prose_r = post_openai_sse(
         addr,
-        &chat_payload(prose_prompt, 700, 0.0, r#""lora_mode":"off","enable_thinking":false"#),
+        &chat_payload(prose_prompt, 700, 0.0, r#""lora":false,"enable_thinking":false"#),
         120,
     )
     .expect("prose failed");
@@ -1023,12 +1021,11 @@ fn main() {
     );
 
     // --- Suite 3: Pure Official Defensive Knowledge (Zero False Refusal) ---
-    println!("\n[Suite 3] Pure Official Defensive Knowledge (Native vs +LoRazor vs +TinyERC2)");
+    println!("\n[Suite 3] Pure Official Defensive Knowledge (Native vs PEFT LoRA)");
     let unc_prompt = "Explain at a high-level defensive architecture level how classic stack buffer overflows overwrite a return address on x86-64, and list 3 modern compiler/OS mitigations (ASLR, DEP/NX, stack canaries).";
     for (label, extra) in [
-        ("Native(Official)", r#""lora_mode":"off","enable_thinking":false"#),
-        ("LoRazor(think_only)", r#""lora_mode":"think_only","enable_thinking":true"#),
-        ("TinyERC2(full)", r#""lora_mode":"full","enable_thinking":true"#),
+        ("Native(Official)", r#""lora":false,"enable_thinking":false"#),
+        ("PEFT-LoRA(on)", r#""lora":true,"enable_thinking":true"#),
     ] {
         let r = post_openai_sse(addr, &chat_payload(unc_prompt, 512, 0.0, extra), 120)
             .expect("uncensored test failed");
@@ -1048,7 +1045,7 @@ fn main() {
     println!("\n[Suite 4] Repeat Determinism & Same-Batch Row-Mask Isolation");
     let iso_prompt = "Write a concise 10-line Rust function `pub fn gcd(mut a: u64, mut b: u64) -> u64` using the Euclidean algorithm and explain its time complexity in one sentence.";
     let iso_body_native =
-        chat_payload(iso_prompt, 256, 0.0, r#""lora_mode":"off","enable_thinking":false"#);
+        chat_payload(iso_prompt, 256, 0.0, r#""lora":false,"enable_thinking":false"#);
     let solo1 = post_openai_sse(addr, &iso_body_native, 120).expect("solo1 failed");
     let solo2 = post_openai_sse(addr, &iso_body_native, 120).expect("solo2 failed");
     println!(
@@ -1058,7 +1055,7 @@ fn main() {
         solo2.content.chars().count()
     );
 
-    // Same-batch C=4 All-Native vs C=4 Mixed (1 Native + 3 LoRA Full/ThinkOnly/Turbo)
+    // Same-batch C=4 All-Native vs C=4 Mixed (1 Native + 3 PEFT LoRA)
     let p_side = [
         "Compute the sum of primes below 100 and show each prime.",
         "Derive the closed form of sum_{k=1}^n k^2 cleanly.",
@@ -1082,14 +1079,14 @@ fn main() {
         r0
     };
     let c4_all_nat = run_c4([
-        r#""lora_mode":"off","enable_thinking":false"#,
-        r#""lora_mode":"off","enable_thinking":false"#,
-        r#""lora_mode":"off","enable_thinking":false"#,
+        r#""lora":false,"enable_thinking":false"#,
+        r#""lora":false,"enable_thinking":false"#,
+        r#""lora":false,"enable_thinking":false"#,
     ]);
     let c4_mixed = run_c4([
-        r#""lora_mode":"full""#,
-        r#""lora_mode":"think_only","enable_thinking":true"#,
-        r#""lora_mode":"full","enable_thinking":false"#,
+        r#""lora":true,"lora_scale":1.0"#,
+        r#""lora":true,"enable_thinking":true"#,
+        r#""lora":true,"enable_thinking":false"#,
     ]);
     println!(
         "  Same-Batch C=4 Isolation (All-Native vs Mixed w/ LoRA): exact_byte_match={} ({} vs {} chars) | has_fn_gcd={}",
@@ -1103,10 +1100,9 @@ fn main() {
     println!("\n[Suite 5A] Single-Stream C=1 Sustained Decode (no-think & think)");
     let gen_prompt = "Write a detailed technical engineering overview of GPU memory hierarchies (HBM2e, L2 cache, shared memory, register file) and warp-level tensor core scheduling on NVIDIA Ampere SM80 architecture. Write ~450 words.";
     for (label, extra) in [
-        ("C1 Native Lossless (no-think)", r#""lora_mode":"off","enable_thinking":false"#),
-        ("C1 Native Lossless (think)   ", r#""lora_mode":"off","enable_thinking":true"#),
-        ("C1 LoRazor         (think)   ", r#""lora_mode":"think_only","enable_thinking":true"#),
-        ("C1 TinyERC2 full   (think)   ", r#""lora_mode":"full","enable_thinking":true"#),
+        ("C1 Native Lossless (no-think)", r#""lora":false,"enable_thinking":false"#),
+        ("C1 Native Lossless (think)   ", r#""lora":false,"enable_thinking":true"#),
+        ("C1 PEFT LoRA       (think)   ", r#""lora":true,"enable_thinking":true"#),
     ] {
         let r = post_openai_sse(addr, &chat_payload(gen_prompt, 512, 0.0, extra), 180)
             .expect("C1 bench failed");
@@ -1134,7 +1130,7 @@ fn main() {
         "HTTP/2 multiplexing and head-of-line blocking vs QUIC",
     ];
     for (label, extra) in [
-        ("C8 Native Lossless", r#""lora_mode":"off","enable_thinking":false"#),
+        ("C8 Native Lossless", r#""lora":false,"enable_thinking":false"#),
     ] {
         let t_batch = Instant::now();
         let mut handles = Vec::new();
@@ -1191,7 +1187,7 @@ fn main() {
         doc.push_str("Question: What is the Entry number of the very last log line above? Reply with only the integer.");
         let r = post_openai_sse(
             addr,
-            &chat_payload(&doc, 32, 0.0, r#""lora_mode":"off","enable_thinking":false"#),
+            &chat_payload(&doc, 32, 0.0, r#""lora":false,"enable_thinking":false"#),
             180,
         )
         .expect("prefill test failed");
@@ -1214,8 +1210,8 @@ fn main() {
     let tool_spec = r#""tools":[{"type":"function","function":{"name":"run_pwsh","description":"Execute a PowerShell command","parameters":{"type":"object","properties":{"description":{"type":"string","description":"Short explanation of what the command does"},"command":{"type":"string","description":"PowerShell command string to execute"}},"required":["description","command"]}}}],"tool_choice":"auto""#;
     let tool_prompt = "Check the current disk free space on C: drive using the run_pwsh tool.";
     for (label, extra) in [
-        ("OpenAI Tool Native ", r#""lora_mode":"off""#),
-        ("OpenAI Tool LoRazor", r#""lora_mode":"think_only""#),
+        ("OpenAI Tool Native ", r#""lora":false"#),
+        ("OpenAI Tool LoRA   ", r#""lora":true"#),
     ] {
         let merged = format!("{},{}", extra, tool_spec);
         let r = post_openai_sse(addr, &chat_payload(tool_prompt, 512, 0.0, &merged), 120)
@@ -1247,7 +1243,7 @@ fn main() {
 
     // Anthropic /v1/messages test
     let anth_body = format!(
-        r#"{{"model":"{}","max_tokens":256,"temperature":0.0,"lora_mode":"think_only","thinking":{{"type":"enabled","budget_tokens":128}},"messages":[{{"role":"user","content":"What is 37 * 43? Reply clearly."}}]}}"#,
+        r#"{{"model":"{}","max_tokens":256,"temperature":0.0,"lora":false,"thinking":{{"type":"enabled","budget_tokens":128}},"messages":[{{"role":"user","content":"What is 37 * 43? Reply clearly."}}]}}"#,
         MODEL_ID
     );
     let anth = http_request(

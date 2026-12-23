@@ -117,7 +117,7 @@ impl ModelConfig {
     /// MoNaiZi v22.0 Multi-CTA 250W-TDP Global-Optimum Asymmetric Pure TP4 (0 B extra weight VRAM!):
     ///   - L0..19:  [640 (NW=8+4, 2CTA+4CTA), 640 (NW=8+4, 2CTA+4CTA), 512 (NW=8, 2CTA), 512 (NW=8, 2CTA)]
     ///     Multi-CTA NW=8/8+4 eliminates 1-CTA/SM __syncthreads() bubbles (-19.5 ms/chk = -58.5 ms/31K!)
-    /// MoNaiZi v26.0: 4-GPU Interleaved Equi-Time Asymmetric TP4 Sharding (0 B extra weight VRAM!):
+    /// 4-GPU Interleaved Equi-Time Asymmetric TP4 Sharding (0 B extra weight VRAM):
     /// Silicon-calibrated on v25.3 Chunk 3 (GPU0=448.5, GPU1=444.7, GPU2=447.1, GPU3=449.1 ms):
     ///   Shifting 2 baseline D layers -> 1xA + 1xC gives (8xA, 5xB, 5xC, 2xD):
     ///   all 4 GPUs converge within 1.4 ms (446.4..447.8 ms/chunk) with exact 0-VRAM mirror on L20..39:
@@ -245,7 +245,7 @@ impl ModelConfig {
         self.text_config.engram_layer_ids.iter().position(|&l| l == layer_id)
     }
 
-    /// Compute YaRN inverse frequencies [rope_dim / 2] matching golden_teacher_1214.py:465-486!
+    /// Compute YaRN inverse frequencies [rope_dim / 2] for DeepSeek-V4.1-Flash CSA2 RoPE.
     pub fn compute_rope_inv_freqs(&self, compressed: bool) -> Vec<f32> {
         let tc = &self.text_config;
         let dim = tc.qk_rope_head_dim;

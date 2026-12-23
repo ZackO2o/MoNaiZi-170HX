@@ -808,7 +808,7 @@ mod tests {
             "Checking now.\n",
             "<｜DSML｜ calls>\n",
             "<｜DSML｜ invoke name=\"pwsh\">\n",
-            "<｜DSML｜ parameter name=\"command\" string=\"true\">ssh 192.168.1.132 uptime</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">ssh 198.51.100.10 uptime</｜DSML｜ parameter>\n",
             "</｜DSML｜ invoke>\n",
             "</｜DSML｜ calls>"
         );
@@ -816,7 +816,7 @@ mod tests {
         assert_eq!(clean, "Checking now.");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "pwsh");
-        assert_eq!(calls[0].arguments_obj["command"], "ssh 192.168.1.132 uptime");
+        assert_eq!(calls[0].arguments_obj["command"], "ssh 198.51.100.10 uptime");
     }
 
     #[test]
@@ -881,7 +881,6 @@ mod tests {
 
     #[test]
     fn test_unwrap_double_stringified_pwsh_variant() {
-        // Exact live capture pattern from chatcmpl-mz-1669
         let s = "<tool_call>pwsh</tool_call>\n{\"arguments\":\"{\\\"description\\\":\\\"Inspect Python\\\",\\\"command\\\":\\\"python --version\\\"}\"}";
         let (clean, calls) = parse_all_tool_calls(s, 1669);
         assert!(clean.is_empty());
@@ -894,7 +893,6 @@ mod tests {
 
     #[test]
     fn test_unwrap_nested_object_terminal_variant() {
-        // Exact live capture pattern from chatcmpl-mz-1670
         let s = "<tool_call>terminal</tool_call>\n{\"arguments\":{\"command\":\"crontab -l\",\"timeout\":120}}";
         let (clean, calls) = parse_all_tool_calls(s, 1670);
         assert!(clean.is_empty());
