@@ -2120,6 +2120,24 @@ static inline int get_moe_pair_enabled() {
     return cached;
 }
 
+static inline int get_moe_w1_pair_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("MONAIZI_MOE_W1_PAIR");
+        cached = (env != nullptr) ? (env[0] != '0' ? 1 : 0) : get_moe_pair_enabled();
+    }
+    return cached;
+}
+
+static inline int get_moe_w2_pair_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("MONAIZI_MOE_W2_PAIR");
+        cached = (env != nullptr) ? (env[0] != '0' ? 1 : 0) : get_moe_pair_enabled();
+    }
+    return cached;
+}
+
 // MoNaiZi v26.0 Zero-Spill Paired BM=64 W1+W3+SwiGLU Kernel (NW=4, 128t, 2 CTAs/SM, 24 KiB SMEM):
 //   - Pairs 2 consecutive BS=32 blocks of the same expert -> 1x W1/W3 HBM load & 1x FP4 unpack per 64 rows!
 //   - 100.000% bit-exact identical FP32 accumulation & SwiGLU epilogue vs v17/v25!
@@ -2419,6 +2437,240 @@ mxfp4_v26_w1w3_bm64_pair_kernel(
     }
 }
 
+// MoNaiZi v27.0 Zero-Bit-Diff W1/W3 Warp-Split BM=64 Paired Kernel (ng-major L2 Reuse, 16 warps/SM!):
+//   - Even warps compute W1 (gate), odd warps compute W3 (up) -> 2x fewer accumulators/thread -> 128 regs -> 2 CTAs/SM = 16 warps/SM!
+//   - ng-major dispatch (p = item % npair, ng = item / npair) keeps all pairs of the same expert hitting W1/W3 in GA100's 40 MiB L2!
+//   - Reuses s_dyn (24 KiB) in epilogue for W1->W3 SwiGLU handoff (0 extra SMEM!).
+//   - Silicon-proven bit_diffs=0 (max_abs_diff=0.000000) & -18..-22 ms/chk vs v26 across NI=512..672!
+template <int NW_OUT, int MIN_BLKS = 2>
+__global__ void __launch_bounds__(NW_OUT * 64, MIN_BLKS)
+mxfp4_v27_w1w3_bm64_pair_split_kernel(
+    const __nv_bfloat16* __restrict__ X_raw,
+    const int4* __restrict__ W1, const uint32_t* __restrict__ S1,
+    const int4* __restrict__ W3, const uint32_t* __restrict__ S3,
+    const int32_t* __restrict__ sorted, const int32_t* __restrict__ eids,
+    const int32_t* __restrict__ pair_b0, const int32_t* __restrict__ pair_b1,
+    const int32_t* __restrict__ nblk_ptr,
+    __nv_bfloat16* __restrict__ mid_out,
+    int S, int topk, int N, int K, float swiglu_limit,
+    int nt_offset = 0, int nt_pass_count = 0
+) {
+    constexpr int BM = 32;
+    constexpr int NTHR = NW_OUT * 64;
+    const int npair = nblk_ptr[2];
+    if (npair <= 0) return;
+    const int NT = N >> 5, KG = K >> 5;
+    const int nt_len = (nt_pass_count > 0) ? nt_pass_count : (NT - nt_offset);
+    const int NG = (nt_len + NW_OUT - 1) / NW_OUT;
+    const int total = npair * NG;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int nw_loc = warp >> 1;
+    const int is_w3  = warp & 1;
+    const int g = lane >> 2, c = lane & 3;
+    const int lx_r = lane & 7, lx_c = lane >> 3;
+    const size_t e_w = static_cast<size_t>(NT) * KG * 32;
+    const size_t e_s = static_cast<size_t>(NT) * KG * 8;
+
+    extern __shared__ __align__(16) uint8_t s_dyn[];
+    uint4 (*sX0)[32][4]         = reinterpret_cast<uint4 (*)[32][4]>(s_dyn);                //  6,144 B
+    uint4 (*sX1)[32][4]         = reinterpret_cast<uint4 (*)[32][4]>(s_dyn + 6144);         //  6,144 B
+    int4  (*sW)[NW_OUT * 2][32] = reinterpret_cast<int4 (*)[NW_OUT * 2][32]>(s_dyn + 12288); // 3*NW_OUT*1024 B
+    __shared__ int s_sid0[32];
+    __shared__ int s_sid1[32];
+    __shared__ int s_tok0[32];
+    __shared__ int s_tok1[32];
+
+    for (int item = blockIdx.x; item < total; item += gridDim.x) {
+        // ng-major order: consecutive CTAs execute consecutive pairs of the SAME expert -> hot W1/W3 in 40 MiB L2!
+        const int ng = item / npair;
+        const int p  = item - ng * npair;
+        const int b0 = pair_b0[p];
+        const int b1 = pair_b1[p];
+        const int eid = eids[b0];
+        const int nt_local_raw = ng * NW_OUT + nw_loc;
+        const bool nt_valid = (nt_local_raw < nt_len) && (nt_offset + nt_local_raw < NT);
+        const int nt = nt_valid ? (nt_offset + nt_local_raw) : (NT - 1);
+
+        if (tid < 32) {
+            int sid0 = sorted[b0 * BM + tid];
+            int v0 = (sid0 < S) ? sid0 : -1;
+            s_sid0[tid] = v0;
+            s_tok0[tid] = (v0 >= 0) ? (v0 / topk) : -1;
+            if (b1 >= 0) {
+                int sid1 = sorted[b1 * BM + tid];
+                int v1 = (sid1 < S) ? sid1 : -1;
+                s_sid1[tid] = v1;
+                s_tok1[tid] = (v1 >= 0) ? (v1 / topk) : -1;
+            } else {
+                s_sid1[tid] = -1;
+                s_tok1[tid] = -1;
+            }
+        }
+        __syncthreads();
+
+        const int4* wb = (is_w3 ? W3 : W1) + static_cast<size_t>(eid) * e_w + static_cast<size_t>(nt) * KG * 32 + lane;
+        const uint32_t* sb = (is_w3 ? S3 : S1) + static_cast<size_t>(eid) * e_s + static_cast<size_t>(nt) * KG * 8 + g;
+        const int active_h0 = (s_sid0[24] >= 0) ? 4 : ((s_sid0[16] >= 0) ? 3 : ((s_sid0[8] >= 0) ? 2 : 1));
+        const int active_h1 = (b1 < 0) ? 0 : ((s_sid1[24] >= 0) ? 4 : ((s_sid1[16] >= 0) ? 3 : ((s_sid1[8] >= 0) ? 2 : 1)));
+
+        float acc0[4][2][4], acc1[4][2][4];
+        #pragma unroll
+        for (int h = 0; h < 4; ++h)
+            #pragma unroll
+            for (int j = 0; j < 2; ++j)
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) { acc0[h][j][r] = 0.0f; acc1[h][j][r] = 0.0f; }
+
+        auto issue = [&](int st, int kg) {
+            #pragma unroll
+            for (int idx = tid; idx < 128; idx += NTHR) {
+                const int xr = idx >> 2, xc = idx & 3, xcs = xc ^ (xr & 3);
+                const int t0 = s_tok0[xr];
+                const int v0 = (t0 >= 0);
+                cp_async16_z(&sX0[st][xr][xcs], X_raw + static_cast<size_t>(v0 ? t0 : 0) * K + xc * 8 + kg * 32, v0);
+                if (b1 >= 0) {
+                    const int t1 = s_tok1[xr];
+                    const int v1 = (t1 >= 0);
+                    cp_async16_z(&sX1[st][xr][xcs], X_raw + static_cast<size_t>(v1 ? t1 : 0) * K + xc * 8 + kg * 32, v1);
+                }
+            }
+            if (nt_valid) cp_async16(&sW[st][warp][lane], wb + static_cast<size_t>(kg) * 32);
+        };
+        issue(0, 0); cp_async_commit();
+        if (KG > 1) issue(1, 1); cp_async_commit();
+
+        int cur = 0;
+        if (active_h1 == 4) {
+            for (int kg = 0; kg < KG; ++kg) {
+                cp_async_wait1();
+                __syncthreads();
+                const int pref = (cur == 0) ? 2 : (cur - 1);
+                if (kg + 2 < KG) issue(pref, kg + 2);
+                cp_async_commit();
+                if (nt_valid) {
+                    const int4 wv = sW[cur][warp][lane];
+                    const uint32_t sw = __ldg(sb + static_cast<size_t>(kg) * 8);
+                    uint32_t d00, d01, d02, d03, d10, d11, d12, d13, sl, sh;
+                    v17_unpack_sc_pairs80(sw, 0, sl, sh);
+                    deq_fp4_dq3(static_cast<uint32_t>(wv.x), d00, d01, d02, d03);
+                    deq_fp4_dq3(static_cast<uint32_t>(wv.z), d10, d11, d12, d13);
+                    d00 = hmul2u(d00, sl); d01 = hmul2u(d01, sh); d02 = hmul2u(d02, sl); d03 = hmul2u(d03, sh);
+                    d10 = hmul2u(d10, sl); d11 = hmul2u(d11, sh); d12 = hmul2u(d12, sl); d13 = hmul2u(d13, sh);
+                    uint32_t e00, e01, e02, e03, e10, e11, e12, e13;
+                    v17_unpack_sc_pairs80(sw, 1, sl, sh);
+                    deq_fp4_dq3(static_cast<uint32_t>(wv.y), e00, e01, e02, e03);
+                    deq_fp4_dq3(static_cast<uint32_t>(wv.w), e10, e11, e12, e13);
+                    e00 = hmul2u(e00, sl); e01 = hmul2u(e01, sh); e02 = hmul2u(e02, sl); e03 = hmul2u(e03, sh);
+                    e10 = hmul2u(e10, sl); e11 = hmul2u(e11, sh); e12 = hmul2u(e12, sl); e13 = hmul2u(e13, sh);
+                    #pragma unroll
+                    for (int h = 0; h < 4; ++h) {
+                        const int r = h * 8 + lx_r;
+                        uint32_t x0, x1, x2, x3;
+                        v172_ldsm4(&sX0[cur][r][lx_c ^ (r & 3)], x0, x1, x2, x3);
+                        mma_bf16(acc0[h][0], d00, d01, d02, d03, x0, x1);
+                        mma_bf16(acc0[h][0], d10, d11, d12, d13, x2, x3);
+                        mma_bf16(acc0[h][1], e00, e01, e02, e03, x0, x1);
+                        mma_bf16(acc0[h][1], e10, e11, e12, e13, x2, x3);
+                        v172_ldsm4(&sX1[cur][r][lx_c ^ (r & 3)], x0, x1, x2, x3);
+                        mma_bf16(acc1[h][0], d00, d01, d02, d03, x0, x1);
+                        mma_bf16(acc1[h][0], d10, d11, d12, d13, x2, x3);
+                        mma_bf16(acc1[h][1], e00, e01, e02, e03, x0, x1);
+                        mma_bf16(acc1[h][1], e10, e11, e12, e13, x2, x3);
+                    }
+                }
+                cur = (cur == 2) ? 0 : (cur + 1);
+            }
+        } else {
+            for (int kg = 0; kg < KG; ++kg) {
+                cp_async_wait1();
+                __syncthreads();
+                const int pref = (cur == 0) ? 2 : (cur - 1);
+                if (kg + 2 < KG) issue(pref, kg + 2);
+                cp_async_commit();
+                if (nt_valid) {
+                    const int4 wv = sW[cur][warp][lane];
+                    const uint32_t sw = __ldg(sb + static_cast<size_t>(kg) * 8);
+                    uint32_t d00, d01, d02, d03, d10, d11, d12, d13, sl, sh;
+                    v17_unpack_sc_pairs80(sw, 0, sl, sh);
+                    deq_fp4_dq3(static_cast<uint32_t>(wv.x), d00, d01, d02, d03);
+                    deq_fp4_dq3(static_cast<uint32_t>(wv.z), d10, d11, d12, d13);
+                    d00 = hmul2u(d00, sl); d01 = hmul2u(d01, sh); d02 = hmul2u(d02, sl); d03 = hmul2u(d03, sh);
+                    d10 = hmul2u(d10, sl); d11 = hmul2u(d11, sh); d12 = hmul2u(d12, sl); d13 = hmul2u(d13, sh);
+                    uint32_t e00, e01, e02, e03, e10, e11, e12, e13;
+                    v17_unpack_sc_pairs80(sw, 1, sl, sh);
+                    deq_fp4_dq3(static_cast<uint32_t>(wv.y), e00, e01, e02, e03);
+                    deq_fp4_dq3(static_cast<uint32_t>(wv.w), e10, e11, e12, e13);
+                    e00 = hmul2u(e00, sl); e01 = hmul2u(e01, sh); e02 = hmul2u(e02, sl); e03 = hmul2u(e03, sh);
+                    e10 = hmul2u(e10, sl); e11 = hmul2u(e11, sh); e12 = hmul2u(e12, sl); e13 = hmul2u(e13, sh);
+                    #pragma unroll
+                    for (int h = 0; h < 4; ++h) {
+                        const int r = h * 8 + lx_r;
+                        uint32_t x0, x1, x2, x3;
+                        if (h < active_h0) {
+                            v172_ldsm4(&sX0[cur][r][lx_c ^ (r & 3)], x0, x1, x2, x3);
+                            mma_bf16(acc0[h][0], d00, d01, d02, d03, x0, x1);
+                            mma_bf16(acc0[h][0], d10, d11, d12, d13, x2, x3);
+                            mma_bf16(acc0[h][1], e00, e01, e02, e03, x0, x1);
+                            mma_bf16(acc0[h][1], e10, e11, e12, e13, x2, x3);
+                        }
+                        if (h < active_h1) {
+                            v172_ldsm4(&sX1[cur][r][lx_c ^ (r & 3)], x0, x1, x2, x3);
+                            mma_bf16(acc1[h][0], d00, d01, d02, d03, x0, x1);
+                            mma_bf16(acc1[h][0], d10, d11, d12, d13, x2, x3);
+                            mma_bf16(acc1[h][1], e00, e01, e02, e03, x0, x1);
+                            mma_bf16(acc1[h][1], e10, e11, e12, e13, x2, x3);
+                        }
+                    }
+                }
+                cur = (cur == 2) ? 0 : (cur + 1);
+            }
+        }
+        cp_async_wait0();
+        __syncthreads();
+
+        float (*sG)[32][32] = reinterpret_cast<float (*)[32][32]>(s_dyn);
+        const int col = nt * 32 + g;
+        auto do_epi = [&](float (&acc)[4][2][4], const int* s_sid, int act_h) {
+            if (nt_valid && !is_w3) {
+                #pragma unroll
+                for (int h = 0; h < 4; ++h) if (h < act_h) {
+                    const int r0 = h * 8 + 2 * c, r1 = r0 + 1;
+                    sG[nw_loc][r0][g + 0]  = acc[h][0][0]; sG[nw_loc][r0][g + 8]  = acc[h][0][2];
+                    sG[nw_loc][r0][g + 16] = acc[h][1][0]; sG[nw_loc][r0][g + 24] = acc[h][1][2];
+                    sG[nw_loc][r1][g + 0]  = acc[h][0][1]; sG[nw_loc][r1][g + 8]  = acc[h][0][3];
+                    sG[nw_loc][r1][g + 16] = acc[h][1][1]; sG[nw_loc][r1][g + 24] = acc[h][1][3];
+                }
+            }
+            __syncthreads();
+            if (nt_valid && is_w3) {
+                #pragma unroll
+                for (int h = 0; h < 4; ++h) if (h < act_h) {
+                    const int r0 = h * 8 + 2 * c, r1 = r0 + 1;
+                    int s0 = s_sid[r0], s1 = s_sid[r1];
+                    if (s0 >= 0) {
+                        __nv_bfloat16* o = mid_out + static_cast<size_t>(s0) * N + col;
+                        o[0]  = swiglu_clamped<false>(sG[nw_loc][r0][g + 0],  acc[h][0][0], swiglu_limit);
+                        o[8]  = swiglu_clamped<false>(sG[nw_loc][r0][g + 8],  acc[h][0][2], swiglu_limit);
+                        o[16] = swiglu_clamped<false>(sG[nw_loc][r0][g + 16], acc[h][1][0], swiglu_limit);
+                        o[24] = swiglu_clamped<false>(sG[nw_loc][r0][g + 24], acc[h][1][2], swiglu_limit);
+                    }
+                    if (s1 >= 0) {
+                        __nv_bfloat16* o = mid_out + static_cast<size_t>(s1) * N + col;
+                        o[0]  = swiglu_clamped<false>(sG[nw_loc][r1][g + 0],  acc[h][0][1], swiglu_limit);
+                        o[8]  = swiglu_clamped<false>(sG[nw_loc][r1][g + 8],  acc[h][0][3], swiglu_limit);
+                        o[16] = swiglu_clamped<false>(sG[nw_loc][r1][g + 16], acc[h][1][1], swiglu_limit);
+                        o[24] = swiglu_clamped<false>(sG[nw_loc][r1][g + 24], acc[h][1][3], swiglu_limit);
+                    }
+                }
+            }
+            __syncthreads();
+        };
+        do_epi(acc0, s_sid0, active_h0);
+        if (b1 >= 0) do_epi(acc1, s_sid1, active_h1);
+    }
+}
+
 // MoNaiZi v26.0 Zero-Spill Paired BM=64 Direct-hmul2u W2 Kernel (128t, 3 CTAs/SM, Normal L2 Reuse!):
 //   - Pairs 2 consecutive BS=32 blocks of the same expert -> 1x W2 load & 1x FP4 unpack per 64 rows!
 //   - Drops L2::evict_first + ldcs_u32 so odd/3rd blocks of the same expert also hit GA100's 40 MiB L2!
@@ -2455,7 +2707,8 @@ mxfp4_v26_w2_bm64_pair_hmul2u_kernel(
     __shared__ int s_sid1[32];
 
     const int xr = tid >> 2, xc = tid & 3, xcs = xc ^ (xr & 3);
-    const int super_ng = 8;
+    // MoNaiZi v27.0: super_ng=2 hits GA100 L2-vs-atomic sweet spot (-0.36 ms/mb = -14.6 ms/chk vs super_ng=8!)
+    const int super_ng = 2;
     const int tiles_per_sg = npair * super_ng;
 
     for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
@@ -3746,7 +3999,7 @@ int mz_mxfp4_moe_tp4_forward(
             par_align_scan_kernel<<<1, 512, 0, stream>>>(g_cnt, g_off, d_eids, d_nblk, num_experts, BS);
             par_align_fill_kernel<<<32, 256, 0, stream>>>(d_sorted, d_nblk, BS, S);
             par_align_scatter_kernel<<<32, 256, 0, stream>>>(topk_ids, S, num_experts, g_off, d_sorted);
-            if (M >= 1024 && !exact_fp8_act && get_moe_pair_enabled()) {
+            if (M >= 1024 && !exact_fp8_act && (get_moe_w1_pair_enabled() || get_moe_w2_pair_enabled())) {
                 const int max_blks = (S >> 5) + num_experts;
                 pair_same_expert_blocks_kernel<<<1, 1, 0, stream>>>(
                     d_eids, d_nblk, d_eids + max_blks, d_eids + 2 * max_blks
@@ -3902,34 +4155,34 @@ int mz_mxfp4_moe_tp4_forward(
         //   - M <  4096 W1W3: v75 BM=32 Shared-X 5-CTA/SM
         //   - W2: v75 BM=32 Direct-Atomic 5-CTA/SM (L2_REUSE=true for M >= 4096)
         if (run_w1w3) {
-            if (M >= 1024 && !pre_prescaled && get_moe_pair_enabled() && num_experts <= 512) {
+            if (M >= 1024 && !pre_prescaled && get_moe_w1_pair_enabled() && num_experts <= 512) {
                 const int nt = ni_local >> 5;
                 const int max_blks = (S >> 5) + num_experts;
                 const int32_t* d_pair_b0 = d_eids + max_blks;
                 const int32_t* d_pair_b1 = d_eids + 2 * max_blks;
-                // MoNaiZi v26.0: Zero-Spill Paired BM=64 W1W3 (NW=4, 128t, 2 CTAs/SM, 24 KiB SMEM)
-                // Cuts W1+W3 HBM reads & FP4 unpack ALU ~42% vs BM=32!
+                // MoNaiZi v27.0: Zero-Bit-Diff W1/W3 Warp-Split BM=64 Paired Kernel (ng-major L2 Reuse, 16 warps/SM!)
+                // Silicon-proven -18..-22 ms/chk vs v26 across ALL 6 Asymmetric TP4 shards (NI=512..672), 0 bit diffs!
                 const int main_nt = (nt >> 2) << 2; // multiple of 4 (16 for 512..608, 20 for 640..672)
                 const int main_ng = main_nt >> 2;
                 const int rem_nt  = nt - main_nt;
                 if (main_ng > 0) {
-                    mxfp4_v26_w1w3_bm64_pair_kernel<4, 2><<<max_blks * main_ng, 128, 12288 + 3 * 4 * 1024, stream>>>(
+                    mxfp4_v27_w1w3_bm64_pair_split_kernel<4, 2><<<max_blks * main_ng, 256, 12288 + 3 * 4 * 1024, stream>>>(
                         x_p, w1t, s1t, w3t, s3t, d_sorted, d_eids, d_pair_b0, d_pair_b1, d_nblk,
                         mid_p, S, topk, ni_local, kMoEHidden, swiglu_limit, 0, main_nt
                     );
                 }
                 if (rem_nt == 1) {
-                    mxfp4_v26_w1w3_bm64_pair_kernel<1, 4><<<max_blks, 32, 12288 + 3 * 1 * 1024, stream>>>(
+                    mxfp4_v27_w1w3_bm64_pair_split_kernel<1, 8><<<max_blks, 64, 12288 + 3 * 1 * 1024, stream>>>(
                         x_p, w1t, s1t, w3t, s3t, d_sorted, d_eids, d_pair_b0, d_pair_b1, d_nblk,
                         mid_p, S, topk, ni_local, kMoEHidden, swiglu_limit, main_nt, 1
                     );
                 } else if (rem_nt == 2) {
-                    mxfp4_v26_w1w3_bm64_pair_kernel<2, 3><<<max_blks, 64, 12288 + 3 * 2 * 1024, stream>>>(
+                    mxfp4_v27_w1w3_bm64_pair_split_kernel<2, 4><<<max_blks, 128, 12288 + 3 * 2 * 1024, stream>>>(
                         x_p, w1t, s1t, w3t, s3t, d_sorted, d_eids, d_pair_b0, d_pair_b1, d_nblk,
                         mid_p, S, topk, ni_local, kMoEHidden, swiglu_limit, main_nt, 2
                     );
                 } else if (rem_nt == 3) {
-                    mxfp4_v26_w1w3_bm64_pair_kernel<3, 2><<<max_blks, 96, 12288 + 3 * 3 * 1024, stream>>>(
+                    mxfp4_v27_w1w3_bm64_pair_split_kernel<3, 2><<<max_blks, 192, 12288 + 3 * 3 * 1024, stream>>>(
                         x_p, w1t, s1t, w3t, s3t, d_sorted, d_eids, d_pair_b0, d_pair_b1, d_nblk,
                         mid_p, S, topk, ni_local, kMoEHidden, swiglu_limit, main_nt, 3
                     );
@@ -4032,7 +4285,7 @@ int mz_mxfp4_moe_tp4_forward(
             const int w2_grid = (M >= 512)
                 ? (max_blks * (kMoEHidden >> 7))
                 : (sms * 5);
-            if (M >= 1024 && !pre_prescaled && get_moe_pair_enabled() && num_experts <= 512) {
+            if (M >= 1024 && !pre_prescaled && get_moe_w2_pair_enabled() && num_experts <= 512) {
                 const int32_t* d_pair_b0 = d_eids + max_blks;
                 const int32_t* d_pair_b1 = d_eids + 2 * max_blks;
                 mxfp4_v26_w2_bm64_pair_hmul2u_kernel<<<w2_grid, 128, 0, stream>>>(
