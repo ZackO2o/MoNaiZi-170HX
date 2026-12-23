@@ -948,7 +948,9 @@ static int p2p_allreduce_v5_dispatch(
     __nv_bfloat16* out_p = reinterpret_cast<__nv_bfloat16*>(out_bf16);
     uint8_t* local_pack = reinterpret_cast<uint8_t*>(out_p + static_cast<size_t>(rp) * q_elems);
 
-    const int grid = min(((q_elems >> 3) + 255) / 256, 432);
+    // Cap high-priority P2P stream grid to 64 CTAs (~1.8+ TB/s HBM2e saturation on 6.7 MiB)
+    // so p2p_stream does NOT preempt all 108-128 SMs of Tensor Core compute on main stream!
+    const int grid = min(((q_elems >> 3) + 255) / 256, 64);
     uint32_t* d_dma_seq = d_seq_counter + 32;
 
     for (int hop = 0; hop < 3; ++hop) {

@@ -172,6 +172,16 @@ static void init_fp8_lt_autotune_current_device() {
     cudaStreamDestroy(st); cublasDestroy(cb);
 }
 
+struct LtDescCacheEntry {
+    int N, M, K, G, out_f32;
+    cublasLtMatrixLayout_t aDesc, bDesc, cDesc;
+    bool valid;
+};
+static constexpr int kMaxLtDescCache = 32;
+static cublasLtMatmulDesc_t g_lt_op_desc[kMaxLtDev] = {};
+static LtDescCacheEntry g_lt_desc_cache[kMaxLtDev][kMaxLtDescCache] = {};
+static int g_lt_desc_next[kMaxLtDev] = {};
+
 static bool try_fp8_lt_gemm(
     const void* a_bf16, const void* b_bf16, void* c_out,
     void* ws_ptr, size_t ws_avail,
@@ -195,35 +205,53 @@ static bool try_fp8_lt_gemm(
     if (hit == nullptr || !hit->use_lt || hit->ws_bytes > ws_avail) return false;
 
     const float alpha = 1.0f;
-    cudaDataType_t ctype = out_f32 ? CUDA_R_32F : CUDA_R_16BF;
-    cublasLtMatmulDesc_t opDesc;
-    cublasLtMatrixLayout_t aDesc, bDesc, cDesc;
-    if (cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
-    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-    cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_16BF, K, N, K);
-    cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_16BF, K, M, G * K);
-    cublasLtMatrixLayoutCreate(&cDesc, ctype,       N, M, G * N);
-    if (G > 1) {
-        int32_t bc = G;
-        int64_t sa = (int64_t)N * K, sb = (int64_t)K, sc = (int64_t)N;
-        cublasLtMatrixLayoutSetAttribute(aDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
-        cublasLtMatrixLayoutSetAttribute(bDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
-        cublasLtMatrixLayoutSetAttribute(cDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
-        cublasLtMatrixLayoutSetAttribute(aDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sa, sizeof(sa));
-        cublasLtMatrixLayoutSetAttribute(bDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sb, sizeof(sb));
-        cublasLtMatrixLayoutSetAttribute(cDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sc, sizeof(sc));
+    if (g_lt_op_desc[dev] == nullptr) {
+        cublasLtMatmulDesc_t opDesc;
+        if (cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
+        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+        g_lt_op_desc[dev] = opDesc;
+    }
+    LtDescCacheEntry* dc = nullptr;
+    for (int i = 0; i < kMaxLtDescCache; ++i) {
+        auto& e = g_lt_desc_cache[dev][i];
+        if (e.valid && e.N == N && e.M == M && e.K == K && e.G == G && e.out_f32 == out_f32) {
+            dc = &e;
+            break;
+        }
+    }
+    if (dc == nullptr) {
+        int slot = g_lt_desc_next[dev]++ % kMaxLtDescCache;
+        auto& e = g_lt_desc_cache[dev][slot];
+        if (e.valid) {
+            cublasLtMatrixLayoutDestroy(e.aDesc);
+            cublasLtMatrixLayoutDestroy(e.bDesc);
+            cublasLtMatrixLayoutDestroy(e.cDesc);
+            e.valid = false;
+        }
+        cudaDataType_t ctype = out_f32 ? CUDA_R_32F : CUDA_R_16BF;
+        cublasLtMatrixLayoutCreate(&e.aDesc, CUDA_R_16BF, K, N, K);
+        cublasLtMatrixLayoutCreate(&e.bDesc, CUDA_R_16BF, K, M, G * K);
+        cublasLtMatrixLayoutCreate(&e.cDesc, ctype,       N, M, G * N);
+        if (G > 1) {
+            int32_t bc = G;
+            int64_t sa = (int64_t)N * K, sb = (int64_t)K, sc = (int64_t)N;
+            cublasLtMatrixLayoutSetAttribute(e.aDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
+            cublasLtMatrixLayoutSetAttribute(e.bDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
+            cublasLtMatrixLayoutSetAttribute(e.cDesc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
+            cublasLtMatrixLayoutSetAttribute(e.aDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sa, sizeof(sa));
+            cublasLtMatrixLayoutSetAttribute(e.bDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sb, sizeof(sb));
+            cublasLtMatrixLayoutSetAttribute(e.cDesc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sc, sizeof(sc));
+        }
+        e.N = N; e.M = M; e.K = K; e.G = G; e.out_f32 = out_f32; e.valid = true;
+        dc = &e;
     }
     cublasStatus_t st = cublasLtMatmul(
-        lt, opDesc, &alpha, a_bf16, aDesc, b_bf16, bDesc, &beta,
-        c_out, cDesc, c_out, cDesc, &hit->algo,
+        lt, g_lt_op_desc[dev], &alpha, a_bf16, dc->aDesc, b_bf16, dc->bDesc, &beta,
+        c_out, dc->cDesc, c_out, dc->cDesc, &hit->algo,
         (hit->ws_bytes > 0) ? ws_ptr : nullptr, hit->ws_bytes, stream
     );
-    cublasLtMatrixLayoutDestroy(aDesc);
-    cublasLtMatrixLayoutDestroy(bDesc);
-    cublasLtMatrixLayoutDestroy(cDesc);
-    cublasLtMatmulDescDestroy(opDesc);
     return (st == CUBLAS_STATUS_SUCCESS);
 }
 

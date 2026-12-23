@@ -1483,16 +1483,32 @@ unsafe fn emit_yoco_tbo_layers(
         } else {
             (std::ptr::null(), 0)
         };
-        // Persistent comp_kv_bf16 cache in upper d_deq_scratch (+39M u16 = 78..96 MB) for <= 35K ctx.
-        let attn_ctx_bucket = if ratio > 0 && single_slot >= 0 && single_c_len > 0 && single_c_len <= 17500 {
+        // Persistent comp_kv_bf16 cache:
+        //   - c_len <= 17,500 (<= 35K ctx): upper d_deq_scratch (+39M u16 = 78..96 MB)
+        //   - 17,500 < c_len <= cand_bf16_cap (35K..168K ctx on L2..L19!): idle d_cand_blocks (~82 MiB, 0 extra VRAM!)
+        //     Eliminates 17x redundant comp_kv dequants & Host-UVA PCIe reads per chunk at 64K-128K!
+        let cand_bf16_cap = ((s.max_m * tc.candidate_topk_blocks.max(1) * 4) / (head_dim_u * 2)) as i32;
+        let use_cand_bf16_persist = lid < tc.candidate_source_layer_id
+            && !use_persist_stage
+            && ratio > 0
+            && single_slot >= 0
+            && single_c_len > 17500
+            && single_c_len <= cand_bf16_cap.min(93_184);
+        let (p_stage_ptr, p_stage_cap) = if use_cand_bf16_persist {
+            (s.d_cand_blocks as *const c_void, 0)
+        } else {
+            (p_stage_ptr, p_stage_cap)
+        };
+        let attn_ctx_bucket = if ratio > 0 && single_slot >= 0 && single_c_len > 0 && (single_c_len <= 17500 || use_cand_bf16_persist) {
+            let base_tag = if use_cand_bf16_persist { 2 | 0x800 } else { 2 };
             if is_kv_src {
                 *c_kv_src = if k == 1 { kv_src_idx } else { -1 };
-                2 | 0x200
+                base_tag | 0x200
             } else if *c_kv_src == kv_src_idx {
-                2 | 0x100
+                base_tag | 0x100
             } else {
                 *c_kv_src = kv_src_idx;
-                2 | 0x200
+                base_tag | 0x200
             }
         } else {
             2

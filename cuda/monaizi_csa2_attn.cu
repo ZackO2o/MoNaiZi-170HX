@@ -3894,8 +3894,15 @@ csa2_flash_attn_v16_bf16cache_k32_kernel(
         float y0 = o_acc[nt][2] * inv8, y1 = o_acc[nt][3] * inv8;
         if (wid == 7) {
             const int p = (d0 - 448) >> 1;
-            double sd, cd; sincos(static_cast<double>(fpos) * static_cast<double>(__ldg(inv_freqs + p)), &sd, &cd);
-            float s = static_cast<float>(sd), cs = static_cast<float>(cd);
+            float s = 0.0f, cs = 1.0f;
+            if (g == 0) {
+                double sd, cd;
+                sincos(static_cast<double>(fpos) * static_cast<double>(__ldg(inv_freqs + p)), &sd, &cd);
+                s = static_cast<float>(sd);
+                cs = static_cast<float>(cd);
+            }
+            s  = __shfl_sync(0xFFFFFFFFu, s,  c);
+            cs = __shfl_sync(0xFFFFFFFFu, cs, c);
             float rx0 = x0 * cs + x1 * s, rx1 = -x0 * s + x1 * cs;
             float ry0 = y0 * cs + y1 * s, ry1 = -y0 * s + y1 * cs;
             x0 = rx0; x1 = rx1; y0 = ry0; y1 = ry1;
@@ -4675,7 +4682,7 @@ int mz_csa2_indexer_topk_bf16(
     //   - 100.000% bit-exact full-history Top-512 & L20 Top-2048!
     const bool use_slab_prefill = (!use_cand_mask)
         && (M >= 16)
-        && (eff_stride > 8192)
+        && (eff_stride > 1024)
         && (index_topk == 512)
         && (!is_cand_src || (cand_block_size == 8 && cand_topk_blocks <= 2048));
 
@@ -4942,7 +4949,7 @@ int mz_csa2_flash_attn_bf16(
     //   - ctx_bucket == 0 (pos < 256): total_keys <= 256 (<=16 tiles) -> single-kernel WMMA for M>=24, num_splits=4 for M<=12!
     //   - ctx_bucket == 1 (256..511):  single-kernel for M>=48 or (ratio==0 && M>=24), num_splits=8/4!
     //   - ctx_bucket >= 2 (>=512..1M): full Split-KV FlashDecoding (16/12/8/4/3) for M<80, single-kernel for M>=80 or (ratio==0 && M>=24)!
-    const int cache_flags = ctx_bucket & 0x700;
+    const int cache_flags = ctx_bucket & 0xF00;
     const int ctx_b = ctx_bucket & 0xFF;
     const bool prefer_single =
         (ctx_b == 0 && M >= 24)
@@ -5007,13 +5014,16 @@ int mz_csa2_flash_attn_bf16(
                 //   - Standard TBO: +39M u16 (78..96 MB) for c_len_eff <= 17,500 (39M + 8.96M = 47.96M <= 48M u16)
                 //   - L20..39 M<=128 tail (0x400): +30M u16 (60..96 MB) for c_len_eff <= 32,768 (30M + 16.78M = 46.78M <= 48M u16;
                 //     main_stream uses [0..20M) and side_stream shared_w1w3 uses [20M..27.21M) -> 100% disjoint with 2.44 MB headroom!)
-                const bool use_l20_tail_cache = ((cache_flags & 0x400) != 0) && (c_len_eff <= 32768);
-                const bool use_upper_cache = use_l20_tail_cache || ((cache_flags != 0) && (c_len_eff <= 17500));
-                __nv_bfloat16* bf16_cache = use_l20_tail_cache
-                    ? (reinterpret_cast<__nv_bfloat16*>(split_scratch) + 30000000ULL)
-                    : (use_upper_cache
-                        ? (reinterpret_cast<__nv_bfloat16*>(split_scratch) + 39000000ULL)
-                        : reinterpret_cast<__nv_bfloat16*>(split_scratch));
+                const bool use_cand_bf16_cache = ((cache_flags & 0x800) != 0) && (persist_stage != nullptr);
+                const bool use_l20_tail_cache = (!use_cand_bf16_cache) && ((cache_flags & 0x400) != 0) && (c_len_eff <= 32768);
+                const bool use_upper_cache = use_cand_bf16_cache || use_l20_tail_cache || ((cache_flags != 0) && (c_len_eff <= 17500));
+                __nv_bfloat16* bf16_cache = use_cand_bf16_cache
+                    ? const_cast<__nv_bfloat16*>(reinterpret_cast<const __nv_bfloat16*>(persist_stage))
+                    : (use_l20_tail_cache
+                        ? (reinterpret_cast<__nv_bfloat16*>(split_scratch) + 30000000ULL)
+                        : (use_upper_cache
+                            ? (reinterpret_cast<__nv_bfloat16*>(split_scratch) + 39000000ULL)
+                            : reinterpret_cast<__nv_bfloat16*>(split_scratch)));
                 const bool skip_deq = use_upper_cache && ((cache_flags & 0x100) != 0);
                 if (!skip_deq) {
                     csa2_dequant_comp_kv_to_bf16_cache_kernel<<<(c_len_eff + 7) / 8, 256, 0, stream>>>(
