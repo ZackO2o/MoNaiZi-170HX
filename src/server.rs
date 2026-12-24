@@ -303,7 +303,7 @@ impl OnlineCostModel {
 
     fn prior_ms(c: usize, k: usize) -> f64 {
         const C_GRID: [f64; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
-        // MoNaiZi 1.0.0 live-calibrated 0-ULP Exact-BF16 Unidir-Ring prior (ms/step) on 4x CMP 170HX
+        // MoNaiZi live-calibrated 0-ULP Exact-BF16 Unidir-Ring prior (ms/step) on 4x CMP 170HX
         const T_MS: [[f64; 6]; 6] = [
             [ 9.20, 10.20, 11.00, 11.80, 13.00, 14.30], // c=1
             [10.20, 12.00, 13.40, 14.80, 16.20, 17.60], // c=2
@@ -4579,7 +4579,7 @@ async fn health_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     };
     Json(json!({
         "status": "ok",
-        "engine": "MoNaiZi 1.0.0 (Pure-Lossless Rust + CUDA sm_80 Engine)",
+        "engine": concat!("MoNaiZi ", env!("CARGO_PKG_VERSION"), " (Pure-Lossless Rust + CUDA sm_80 Engine)"),
         "model": st.cfg.model_name,
         "models": models_list,
         "lora": lora_json,
@@ -6649,7 +6649,8 @@ pub async fn run_http_server(engine: MoNaiZiEngine, cfg: ServerConfig) -> Result
     };
 
     eprintln!(
-        "[MoNaiZi 1.0.0] Pure-Lossless HTTP/SSE Engine listening on http://{} (model={}, B=1..{}, max_len={}, DSpark={}, LoRA={} [hotswap=true])",
+        "[MoNaiZi {}] Pure-Lossless HTTP/SSE Engine listening on http://{} (model={}, B=1..{}, max_len={}, DSpark={}, LoRA={} [hotswap=true])",
+        env!("CARGO_PKG_VERSION"),
         addr,
         cfg.model_name,
         max_slots,

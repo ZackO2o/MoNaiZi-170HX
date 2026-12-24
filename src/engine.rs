@@ -21,7 +21,7 @@ const WORLD_SIZE: usize = 4;
 const MAX_HEAD_ROWS: usize = 192;
 const MAX_SNAP_SLOTS: usize = 8;
 pub const KV_BLOCK_SIZE: usize = 256;
-// MoNaiZi 1.0.0 2-Tier Hybrid Paged KV Pool (GPU HBM2e Hot Tier + 1x Shared Pinned Host DDR4 UVA Tier):
+// MoNaiZi 2-Tier Hybrid Paged KV Pool (GPU HBM2e Hot Tier + 1x Shared Pinned Host DDR4 UVA Tier):
 //   GPU comp_kv:     768 blocks x 256 x 288 B =  54.0 MiB/GPU (78.6K tokens 100% HBM2e hot!)
 //   GPU index_k:    4096 blocks x 256 x  80 B =  80.0 MiB/GPU (400K+ tokens HBM2e hot + seamless UVA to 1M+!)
 //   GPU ik_bbox:    4096 blocks x   8 x 512 B =  16.0 MiB/GPU (exact 32-key page bounds + 1.0 GiB Host UVA!)
@@ -58,7 +58,8 @@ impl SharedHostKvPool {
         cuda_check(unsafe { cudaHostAlloc(&mut valid_ptr, valid_bytes, flags) }, "cudaHostAlloc ik_bbox_valid_host");
         unsafe { std::ptr::write_bytes(valid_ptr as *mut u8, 0, valid_bytes); }
         eprintln!(
-            "[MoNaiZi 1.0.0] Allocated 1x Shared Portable Pinned Host UVA KV Pool: {:.2} GiB comp_kv + {:.2} GiB index_k + {:.2} GiB ik_bbox = {:.2} GiB ({} total blocks -> 26.84M active tokens!)",
+            "[MoNaiZi {}] Allocated 1x Shared Portable Pinned Host UVA KV Pool: {:.2} GiB comp_kv + {:.2} GiB index_k + {:.2} GiB ik_bbox = {:.2} GiB ({} total blocks -> 26.84M active tokens!)",
+            env!("CARGO_PKG_VERSION"),
             comp_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             ik_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             (bbox_bytes + valid_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -7059,7 +7060,8 @@ impl MoNaiZiEngine {
                                             }
                                             if rank == 0 {
                                                 eprintln!(
-                                                    "[MoNaiZi 1.0.0] Hot-swapped LoRA '{}' on 4 GPUs ({:.2} MiB/GPU, L{}..L{}, r={}, scale={:.3})",
+                                                    "[MoNaiZi {}] Hot-swapped LoRA '{}' on 4 GPUs ({:.2} MiB/GPU, L{}..L{}, r={}, scale={:.3})",
+                                                    env!("CARGO_PKG_VERSION"),
                                                     lb.summary.path,
                                                     (alloc.bytes as f64) / (1024.0 * 1024.0),
                                                     lb.summary.min_layer,

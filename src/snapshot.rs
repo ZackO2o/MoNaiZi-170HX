@@ -1,4 +1,4 @@
-//! MoNaiZi 1.0.0 — Persistent NVMe CoW KV Snapshot Store + Sub-Millisecond `/v1/state/fork`
+//! MoNaiZi — Persistent NVMe CoW KV Snapshot Store + Sub-Millisecond `/v1/state/fork`
 //!
 //! Architecture for DeepSeek-V4.1-Flash NVFP4 CSA2 1M KV:
 //! In-memory CoW entries hold refcounted `Arc<Ddr4KvBlob>` so `/v1/state/fork` clones only

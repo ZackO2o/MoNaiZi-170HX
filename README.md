@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v1.0.0-10B981?style=flat-square" alt="Release v1.0.0" />
+  <img src="https://img.shields.io/badge/Release-v1.1.0-10B981?style=flat-square" alt="Release v1.1.0" />
   <img src="https://img.shields.io/badge/Stack-100%25%20Rust%20%2B%20CUDA%20sm__80-06B6D4?style=flat-square" alt="Rust + CUDA sm_80" />
   <img src="https://img.shields.io/badge/Python-0%20Files-0F172A?style=flat-square" alt="Zero Python" />
   <img src="https://img.shields.io/badge/Precision-100%25%20Pure%20Lossless%20(NLL%200.55536)-22C55E?style=flat-square" alt="Pure Lossless" />
@@ -32,7 +32,7 @@
 ---
 
 <p align="center">
-  <img src="assets/benchmark_overview.png" alt="MoNaiZi 1.0.0 Real-Silicon Benchmark Overview" width="100%" />
+  <img src="assets/benchmark_overview.png" alt="MoNaiZi 1.1.0 Real-Silicon Benchmark Overview" width="100%" />
 </p>
 
 ## Benchmark Results
