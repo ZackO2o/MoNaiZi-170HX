@@ -430,97 +430,230 @@ impl EngramEngine {
     /// Eliminates 25M scalar CPU bf16::from_f32 conversions and halves PCIe Gen4 H2D traffic (dequant on GPU in 0.03 ms).
     pub fn gather_batch_raw_fp8(&self, engram_idx: usize, ctx4_batch: &[[i32; 4]], out_w: &mut [u8], out_s: &mut [u8]) {
         let tbl = &self.tables[engram_idx];
-        let head_dim = tbl.head_dim; // 256
-        let sc_cols = tbl.scale_cols; // 8
-        let w_row_stride = 24 * head_dim; // 6144
-        let s_row_stride = 24 * sc_cols;  // 192
-        debug_assert_eq!(out_w.len(), ctx4_batch.len() * w_row_stride);
-        debug_assert_eq!(out_s.len(), ctx4_batch.len() * s_row_stride);
-
-        let w_base = tbl.w_ptr as usize;
-        let s_base = tbl.s_ptr as usize;
-        let num_rows = tbl.num_rows;
-
-        let process_tok = |(m, (dst_w, dst_s)): (usize, (&mut [u8], &mut [u8]))| {
-            let row_ids = self.hash_4gram(engram_idx, ctx4_batch[m]);
-            // Software DDR4 Prefetch: prefetch 6 heads ahead for higher MLP on dual-socket DDR4!
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                for pf in 0..6usize {
-                    let r_pf = row_ids[pf];
-                    if r_pf < num_rows {
-                        let wp = (w_base + r_pf * head_dim) as *const i8;
-                        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(wp);
-                        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(wp.add(64));
-                        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(wp.add(128));
-                        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(wp.add(192));
-                        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>((s_base + r_pf * sc_cols) as *const i8);
-                    }
-                }
-            }
-            for h in 0..24 {
-                #[cfg(target_arch = "x86_64")]
-                if h + 6 < 24 {
-                    let r_pf = row_ids[h + 6];
-                    if r_pf < num_rows {
-                        unsafe {
-                            let wp = (w_base + r_pf * head_dim) as *const i8;
-                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(wp);
-                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(wp.add(64));
-                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(wp.add(128));
-                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(wp.add(192));
-                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>((s_base + r_pf * sc_cols) as *const i8);
-                        }
-                    }
-                }
-                let r = row_ids[h];
-                let dw = &mut dst_w[h * head_dim..(h + 1) * head_dim];
-                let ds = &mut dst_s[h * sc_cols..(h + 1) * sc_cols];
-                if r >= num_rows {
-                    dw.fill(0);
-                    ds.fill(0);
-                    continue;
-                }
-                unsafe {
-                    std::ptr::copy_nonoverlapping((w_base + r * head_dim) as *const u8, dw.as_mut_ptr(), head_dim);
-                    std::ptr::copy_nonoverlapping((s_base + r * sc_cols) as *const u8, ds.as_mut_ptr(), sc_cols);
-                }
-            }
-        };
-
-        if ctx4_batch.len() >= 16 {
-            // Strictly socket-local 32-thread NUMA pool (L1->Node0, L14->Node1 -> ZERO xGMI cross-NUMA reads!)
-            self.pool_numa[engram_idx].install(|| {
-                out_w
-                    .par_chunks_mut(w_row_stride)
-                    .zip(out_s.par_chunks_mut(s_row_stride))
-                    .enumerate()
-                    .for_each(process_tok);
-            });
-        } else {
-            out_w
-                .chunks_mut(w_row_stride)
-                .zip(out_s.chunks_mut(s_row_stride))
-                .enumerate()
-                .for_each(process_tok);
-        }
+        gather_raw_fp8_parallel(
+            &self.pool_numa[engram_idx],
+            tbl.w_ptr as usize,
+            tbl.s_ptr as usize,
+            tbl.num_rows,
+            tbl.head_dim,
+            tbl.scale_cols,
+            ctx4_batch.len(),
+            |m| self.hash_4gram(engram_idx, ctx4_batch[m]),
+            out_w,
+            out_s,
+        );
     }
 
     /// Dual-Socket Concurrent L1 (NUMA 0) + L14 (NUMA 1) Gather with ZERO cross-NUMA traffic!
+    /// Always runs L1 (Node 0) and L14 (Node 1) concurrently for ALL batch sizes (M >= 1) so
+    /// demand-paged Optane/NVMe decode (C=1..8) achieves high parallel QD instead of serializing L1->L14.
     pub fn gather_both_raw_fp8(
         &self,
         ctx4_batch: &[[i32; 4]],
         w0: &mut [u8], s0: &mut [u8],
         w1: &mut [u8], s1: &mut [u8],
     ) {
-        if ctx4_batch.len() >= 64 {
-            std::thread::scope(|sc| {
-                sc.spawn(|| self.gather_batch_raw_fp8(0, ctx4_batch, w0, s0));
-                sc.spawn(|| self.gather_batch_raw_fp8(1, ctx4_batch, w1, s1));
-            });
-        } else {
+        if ctx4_batch.is_empty() {
+            return;
+        }
+        std::thread::scope(|sc| {
+            sc.spawn(|| self.gather_batch_raw_fp8(1, ctx4_batch, w1, s1));
             self.gather_batch_raw_fp8(0, ctx4_batch, w0, s0);
-            self.gather_batch_raw_fp8(1, ctx4_batch, w1, s1);
+        });
+    }
+}
+
+#[inline]
+fn prefetch_engram_row(w_base: usize, s_base: usize, r_pf: usize, num_rows: usize, head_dim: usize, sc_cols: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if r_pf < num_rows {
+        unsafe {
+            let wp = (w_base + r_pf * head_dim) as *const i8;
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(wp);
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(wp.add(64));
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(wp.add(128));
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(wp.add(192));
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>((s_base + r_pf * sc_cols) as *const i8);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (w_base, s_base, r_pf, num_rows, head_dim, sc_cols);
+}
+
+/// Socket-local parallel raw FP8 + UE8M0 gather.
+/// - For small decode batches (`m_len < 16`, e.g. C=1 M=6, C=2 M=12): splits each token into 3 cache-line-aligned
+///   8-head chunks (`8 * 256 B = 2048 B` in `out_w`, `8 * 8 B = 64 B` exact cache line in `out_s` -> ZERO false
+///   sharing!) giving `M * 3` parallel tasks per socket (`36` concurrent readers at C=1 M=6 across L1+L14).
+/// - For `m_len >= 16`: parallelizes across tokens (`24` heads = `6144 B` / `192 B` = 3 cache lines per task).
+fn gather_raw_fp8_parallel<F>(
+    pool: &rayon::ThreadPool,
+    w_base: usize,
+    s_base: usize,
+    num_rows: usize,
+    head_dim: usize,
+    sc_cols: usize,
+    m_len: usize,
+    row_ids_fn: F,
+    out_w: &mut [u8],
+    out_s: &mut [u8],
+) where
+    F: Fn(usize) -> [usize; 24] + Sync,
+{
+    if m_len == 0 {
+        return;
+    }
+    let w_row_stride = 24 * head_dim; // 6144
+    let s_row_stride = 24 * sc_cols;  // 192
+    debug_assert_eq!(out_w.len(), m_len * w_row_stride);
+    debug_assert_eq!(out_s.len(), m_len * s_row_stride);
+
+    if m_len < 16 {
+        const GROUP_HEADS: usize = 8;
+        const GROUPS_PER_TOK: usize = 24 / GROUP_HEADS; // 3 exact 64B cache-line groups in out_s
+        let all_row_ids: Vec<[usize; 24]> = (0..m_len).map(&row_ids_fn).collect();
+        let w_grp_stride = GROUP_HEADS * head_dim; // 2048 B
+        let s_grp_stride = GROUP_HEADS * sc_cols;  // 64 B (exact x86 cache line)
+
+        pool.install(|| {
+            out_w
+                .par_chunks_mut(w_grp_stride)
+                .zip(out_s.par_chunks_mut(s_grp_stride))
+                .enumerate()
+                .for_each(|(chunk_idx, (dst_w, dst_s))| {
+                    let m = chunk_idx / GROUPS_PER_TOK;
+                    let h0 = (chunk_idx % GROUPS_PER_TOK) * GROUP_HEADS;
+                    let row_ids = &all_row_ids[m][h0..h0 + GROUP_HEADS];
+                    for pf in 0..4usize {
+                        prefetch_engram_row(w_base, s_base, row_ids[pf], num_rows, head_dim, sc_cols);
+                    }
+                    for lh in 0..GROUP_HEADS {
+                        if lh + 4 < GROUP_HEADS {
+                            prefetch_engram_row(w_base, s_base, row_ids[lh + 4], num_rows, head_dim, sc_cols);
+                        }
+                        let r = row_ids[lh];
+                        let dw = &mut dst_w[lh * head_dim..(lh + 1) * head_dim];
+                        let ds = &mut dst_s[lh * sc_cols..(lh + 1) * sc_cols];
+                        if r >= num_rows {
+                            dw.fill(0);
+                            ds.fill(0);
+                            continue;
+                        }
+                        unsafe {
+                            std::ptr::copy_nonoverlapping((w_base + r * head_dim) as *const u8, dw.as_mut_ptr(), head_dim);
+                            std::ptr::copy_nonoverlapping((s_base + r * sc_cols) as *const u8, ds.as_mut_ptr(), sc_cols);
+                        }
+                    }
+                });
+        });
+    } else {
+        // Strictly socket-local NUMA pool (L1->Node0, L14->Node1 -> ZERO xGMI cross-NUMA reads!)
+        pool.install(|| {
+            out_w
+                .par_chunks_mut(w_row_stride)
+                .zip(out_s.par_chunks_mut(s_row_stride))
+                .enumerate()
+                .for_each(|(m, (dst_w, dst_s))| {
+                    let row_ids = row_ids_fn(m);
+                    for pf in 0..6usize {
+                        prefetch_engram_row(w_base, s_base, row_ids[pf], num_rows, head_dim, sc_cols);
+                    }
+                    for h in 0..24 {
+                        if h + 6 < 24 {
+                            prefetch_engram_row(w_base, s_base, row_ids[h + 6], num_rows, head_dim, sc_cols);
+                        }
+                        let r = row_ids[h];
+                        let dw = &mut dst_w[h * head_dim..(h + 1) * head_dim];
+                        let ds = &mut dst_s[h * sc_cols..(h + 1) * sc_cols];
+                        if r >= num_rows {
+                            dw.fill(0);
+                            ds.fill(0);
+                            continue;
+                        }
+                        unsafe {
+                            std::ptr::copy_nonoverlapping((w_base + r * head_dim) as *const u8, dw.as_mut_ptr(), head_dim);
+                            std::ptr::copy_nonoverlapping((s_base + r * sc_cols) as *const u8, ds.as_mut_ptr(), sc_cols);
+                        }
+                    }
+                });
+        });
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+
+    #[test]
+    fn test_gather_raw_fp8_parallel_matches_sequential() {
+        let num_rows = 256usize;
+        let head_dim = 256usize;
+        let sc_cols = 8usize;
+        let mut table_w = vec![0u8; num_rows * head_dim];
+        let mut table_s = vec![0u8; num_rows * sc_cols];
+        for (i, b) in table_w.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8;
+        }
+        for (i, b) in table_s.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37) ^ 0x5A) & 0xFF) as u8;
+        }
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .expect("test thread pool");
+
+        for &m_len in &[1usize, 6, 12, 48] {
+            let row_ids_fn = |m: usize| -> [usize; 24] {
+                let mut ids = [0usize; 24];
+                for h in 0..24 {
+                    if (m + h) % 19 == 0 {
+                        ids[h] = num_rows + (h % 5);
+                    } else {
+                        ids[h] = (m * 29 + h * 17 + 3) % num_rows;
+                    }
+                }
+                ids
+            };
+
+            let w_len = m_len * 24 * head_dim;
+            let s_len = m_len * 24 * sc_cols;
+            let mut out_w_par = vec![0xAAu8; w_len];
+            let mut out_s_par = vec![0x55u8; s_len];
+            gather_raw_fp8_parallel(
+                &pool,
+                table_w.as_ptr() as usize,
+                table_s.as_ptr() as usize,
+                num_rows,
+                head_dim,
+                sc_cols,
+                m_len,
+                row_ids_fn,
+                &mut out_w_par,
+                &mut out_s_par,
+            );
+
+            let mut out_w_seq = vec![0xAAu8; w_len];
+            let mut out_s_seq = vec![0x55u8; s_len];
+            for m in 0..m_len {
+                let ids = row_ids_fn(m);
+                for h in 0..24 {
+                    let r = ids[h];
+                    let w_off = (m * 24 + h) * head_dim;
+                    let s_off = (m * 24 + h) * sc_cols;
+                    if r >= num_rows {
+                        out_w_seq[w_off..w_off + head_dim].fill(0);
+                        out_s_seq[s_off..s_off + sc_cols].fill(0);
+                    } else {
+                        out_w_seq[w_off..w_off + head_dim]
+                            .copy_from_slice(&table_w[r * head_dim..(r + 1) * head_dim]);
+                        out_s_seq[s_off..s_off + sc_cols]
+                            .copy_from_slice(&table_s[r * sc_cols..(r + 1) * sc_cols]);
+                    }
+                }
+            }
+
+            assert_eq!(out_w_par, out_w_seq, "weight mismatch for M={}", m_len);
+            assert_eq!(out_s_par, out_s_seq, "scale mismatch for M={}", m_len);
         }
     }
 }

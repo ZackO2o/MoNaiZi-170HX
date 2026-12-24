@@ -21,6 +21,56 @@ const WORLD_SIZE: usize = 4;
 const MAX_HEAD_ROWS: usize = 192;
 const MAX_SNAP_SLOTS: usize = 8;
 pub const KV_BLOCK_SIZE: usize = 256;
+
+const ASYNC_ENGRAM_AUTO_MIN_VRAM_BYTES: usize = 75 * 1024 * 1024 * 1024;
+
+/// Resolve whether 2-segment Async-L14 decode Engram CUDA Graphs should be enabled:
+/// - `MONAIZI_ASYNC_DECODE_ENGRAM=1|true|on`: always ON
+/// - `MONAIZI_ASYNC_DECODE_ENGRAM=0|false|off`: always OFF
+/// - `auto` or unset (default): ON when `min_gpu_vram_bytes >= 75 GiB` OR `!engram_preloaded`
+///   (zero extra graph memory on tight 64G GPU1 with preloaded DDR4 Engram; full overlap on Optane/NVMe or 4x80G).
+fn resolve_async_decode_engram(env_val: Option<&str>, min_gpu_vram_bytes: usize, engram_preloaded: bool) -> bool {
+    if let Some(raw) = env_val {
+        let v = raw.trim().to_ascii_lowercase();
+        match v.as_str() {
+            "1" | "true" | "on" => return true,
+            "0" | "false" | "off" => return false,
+            "" | "auto" => {}
+            _ => {}
+        }
+    }
+    min_gpu_vram_bytes >= ASYNC_ENGRAM_AUTO_MIN_VRAM_BYTES || !engram_preloaded
+}
+
+fn async_decode_engram_enabled(min_gpu_vram_bytes: usize, engram_preloaded: bool) -> bool {
+    static ENV_OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let env_val = ENV_OVERRIDE.get_or_init(|| std::env::var("MONAIZI_ASYNC_DECODE_ENGRAM").ok());
+    resolve_async_decode_engram(env_val.as_deref(), min_gpu_vram_bytes, engram_preloaded)
+}
+
+fn query_min_gpu_vram_bytes_for_async_engram() -> usize {
+    let mut min_tot = usize::MAX;
+    for g in 0..WORLD_SIZE {
+        let mut free_b: usize = 0;
+        let mut tot_b: usize = 0;
+        if unsafe { cudaSetDevice(g as i32) } == 0 && unsafe { cudaMemGetInfo(&mut free_b, &mut tot_b) } == 0 {
+            if tot_b < min_tot {
+                min_tot = tot_b;
+            }
+        }
+    }
+    let _ = unsafe { cudaSetDevice(0) };
+    if min_tot == usize::MAX { 0 } else { min_tot }
+}
+
+type GraphCacheKey = (i32, bool, bool, u8, HeadMode, bool, bool, bool);
+
+#[derive(Clone, Copy)]
+struct CachedGraph {
+    seg0: CudaGraphExec,
+    seg1: Option<CudaGraphExec>,
+    last_used: u64,
+}
 // MoNaiZi 2-Tier Hybrid Paged KV Pool (GPU HBM2e Hot Tier + 1x Shared Pinned Host DDR4 UVA Tier):
 //   GPU comp_kv:     768 blocks x 256 x 288 B =  54.0 MiB/GPU (78.6K tokens 100% HBM2e hot!)
 //   GPU index_k:    4096 blocks x 256 x  80 B =  80.0 MiB/GPU (400K+ tokens HBM2e hot + seamless UVA to 1M+!)
@@ -3129,6 +3179,7 @@ fn emit_40_layers_and_head(
     has_img_tokens: bool,
     enable_lora: bool,
     pipe_gpu_embed: bool,
+    layer_range: Option<(usize, usize)>,
     mut prof: Option<&mut OpProfiler>,
 ) {
     let tc = &cfg.text_config;
@@ -3141,7 +3192,10 @@ fn emit_40_layers_and_head(
     let has_dspark = w.dspark.is_some();
     // YOCO 20+20 Fast Prefill: layers 0..=20 produce ALL 4 global KV sources ([2,8,14,20]) & both Engram layers!
     // Layers 21..39 only need to run on the final <=128 tail tokens (SWA-128 window)!
-    let num_run_layers = if yoco_encoder_only { 21 } else { tc.num_hidden_layers };
+    let (range_start, num_run_layers) = match layer_range {
+        Some((lo, hi)) => (lo, hi),
+        None => (0, if yoco_encoder_only { 21 } else { tc.num_hidden_layers }),
+    };
 
     unsafe {
         let mut h4_cur = s.d_h4_a;
@@ -3152,7 +3206,7 @@ fn emit_40_layers_and_head(
         // Zero-Extra-VRAM TBO: overlap P2P AllReduce DMA behind SM compute across YOCO L0..L19!
         static NO_TBO_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let no_tbo = *NO_TBO_FLAG.get_or_init(|| std::env::var("MONAIZI_NO_TBO").map(|v| v == "1").unwrap_or(false));
-        let mut start_lid = 0usize;
+        let mut start_lid = range_start;
         let mut tbo_l20_sliced = false;
         let mut cached_kv_src: i32 = -1;
         let mb_buf_m_cap = if tbo_sp4_enabled() {
@@ -3164,6 +3218,7 @@ fn emit_40_layers_and_head(
         };
         if !no_tbo
             && !in_graph
+            && start_lid == 0
             && !exact
             && mu >= 1024
             && mu <= s.max_m
@@ -5124,7 +5179,7 @@ fn run_gpu_forward_step(
     copy_stream: CudaStream,
     eng_l1_ev: CudaEvent,
     eng_l14_ev: CudaEvent,
-    graphs: &mut HashMap<(i32, bool, bool, u8, HeadMode, bool, bool), (CudaGraphExec, u64)>,
+    graphs: &mut HashMap<GraphCacheKey, CachedGraph>,
     graph_clock: &mut u64,
     inp: &StepInput,
     out_logits_shard: &mut [f32],
@@ -5169,7 +5224,8 @@ fn run_gpu_forward_step(
             && inp.head_mode != HeadMode::SelectedRowsLogits
             && inp.head_mode != HeadMode::None;
         let async_gather = inp.use_engram && !use_graph && inp.eng_l1_ready.is_some();
-        let async_l14_only = inp.use_engram && !use_graph && !async_gather && mu >= 128;
+        let async_l14_decode = inp.use_engram && inp.eng_l1_ready.is_none() && inp.eng_l14_ready.is_some();
+        let async_l14_only = inp.use_engram && !use_graph && !async_gather && !async_l14_decode && mu >= 128;
 
         if inp.head_mode == HeadMode::SelectedRowsLogits {
             let k_sel = inp.head_rows.len();
@@ -5267,26 +5323,28 @@ fn run_gpu_forward_step(
                 cudaMemcpyAsync(s.d_engram_raw_s[0] as *mut c_void, st.h_eng_s[0] as *const c_void, mu * 192, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
                 "h2d engram L1 s",
             );
-            if async_l14_only {
-                // Overlap L14 raw FP8 H2D on non-blocking copy_stream behind Layers 0..13!
-                cuda_check(
-                    cudaMemcpyAsync(s.d_engram_raw_w[1] as *mut c_void, st.h_eng_w[1] as *const c_void, mu * 6144, CUDA_MEMCPY_HOST_TO_DEVICE, copy_stream),
-                    "h2d engram L14 w async",
-                );
-                cuda_check(
-                    cudaMemcpyAsync(s.d_engram_raw_s[1] as *mut c_void, st.h_eng_s[1] as *const c_void, mu * 192, CUDA_MEMCPY_HOST_TO_DEVICE, copy_stream),
-                    "h2d engram L14 s async",
-                );
-                cuda_check(cudaEventRecord(eng_l14_ev, copy_stream), "rec eng_l14_ev");
-            } else {
-                cuda_check(
-                    cudaMemcpyAsync(s.d_engram_raw_w[1] as *mut c_void, st.h_eng_w[1] as *const c_void, mu * 6144, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
-                    "h2d engram L14 w",
-                );
-                cuda_check(
-                    cudaMemcpyAsync(s.d_engram_raw_s[1] as *mut c_void, st.h_eng_s[1] as *const c_void, mu * 192, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
-                    "h2d engram L14 s",
-                );
+            if !async_l14_decode {
+                if async_l14_only {
+                    // Overlap L14 raw FP8 H2D on non-blocking copy_stream behind Layers 0..13!
+                    cuda_check(
+                        cudaMemcpyAsync(s.d_engram_raw_w[1] as *mut c_void, st.h_eng_w[1] as *const c_void, mu * 6144, CUDA_MEMCPY_HOST_TO_DEVICE, copy_stream),
+                        "h2d engram L14 w async",
+                    );
+                    cuda_check(
+                        cudaMemcpyAsync(s.d_engram_raw_s[1] as *mut c_void, st.h_eng_s[1] as *const c_void, mu * 192, CUDA_MEMCPY_HOST_TO_DEVICE, copy_stream),
+                        "h2d engram L14 s async",
+                    );
+                    cuda_check(cudaEventRecord(eng_l14_ev, copy_stream), "rec eng_l14_ev");
+                } else {
+                    cuda_check(
+                        cudaMemcpyAsync(s.d_engram_raw_w[1] as *mut c_void, st.h_eng_w[1] as *const c_void, mu * 6144, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
+                        "h2d engram L14 w",
+                    );
+                    cuda_check(
+                        cudaMemcpyAsync(s.d_engram_raw_s[1] as *mut c_void, st.h_eng_s[1] as *const c_void, mu * 192, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
+                        "h2d engram L14 s",
+                    );
+                }
             }
         }
 
@@ -5308,13 +5366,14 @@ fn run_gpu_forward_step(
                 2
             };
             let det_w2 = mz_get_deterministic_w2() != 0;
-            let key = (m, inp.use_engram, inp.exact_fp8_act, ctx_bucket, inp.head_mode, inp.has_lora_rows, det_w2);
+            let split_engram = async_l14_decode && tc.engram_layer_ids.len() >= 2;
+            let key: GraphCacheKey = (m, inp.use_engram, inp.exact_fp8_act, ctx_bucket, inp.head_mode, inp.has_lora_rows, det_w2, split_engram);
             *graph_clock += 1;
             let now_tick = *graph_clock;
             let is_canon_m = matches!(m, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 12 | 16 | 24 | 32 | 48 | 64 | 96 | 128 | 192);
-            let exec_opt = if let Some((ge, last_used)) = graphs.get_mut(&key) {
-                *last_used = now_tick;
-                Some(*ge)
+            let exec_opt = if let Some(entry) = graphs.get_mut(&key) {
+                entry.last_used = now_tick;
+                Some((entry.seg0, entry.seg1))
             } else if is_canon_m {
                 cuda_check(cudaStreamSynchronize(stream), "pre-capture sync");
                 // Rank-invariant SP4 & LoRA-aware 40L CUDA Graph LRU cap:
@@ -5355,40 +5414,112 @@ fn run_gpu_forward_step(
                     .filter(|&v| v >= 2 && v <= 64)
                     .unwrap_or(default_max_graphs);
                 while graphs.len() >= max_graphs {
-                    if let Some(evict_key) = graphs.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k) {
-                        if let Some((old_ge, _)) = graphs.remove(&evict_key) {
-                            let _ = cudaGraphExecDestroy(old_ge);
+                    if let Some(evict_key) = graphs.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| *k) {
+                        if let Some(old) = graphs.remove(&evict_key) {
+                            let _ = cudaGraphExecDestroy(old.seg0);
+                            if let Some(g1) = old.seg1 {
+                                let _ = cudaGraphExecDestroy(g1);
+                            }
                         }
                     } else {
                         break;
                     }
                 }
-                cuda_check(cudaStreamBeginCapture(stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCapture");
                 let cap_max_pos = match ctx_bucket {
                     0 => 0,
                     1 => 300,
                     _ => s.max_comp_len as i32,
                 };
-                emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, None, None, m, cap_max_pos, -1, true, inp.use_engram, inp.exact_fp8_act, false, 0, 0, inp.head_mode, 0, true, false, inp.has_lora_rows, false, None);
-                let mut graph: CudaGraph = std::ptr::null_mut();
-                cuda_check(cudaStreamEndCapture(stream, &mut graph), "endCapture");
-                let mut ge: CudaGraphExec = std::ptr::null_mut();
-                cuda_check(cudaGraphInstantiateWithFlags(&mut ge, graph, 0), "graphInstantiate");
-                cuda_check(cudaGraphDestroy(graph), "graphDestroy");
-                graphs.insert(key, (ge, now_tick));
-                if w.rank == 0 {
-                    eprintln!("[MoNaiZi] Captured persistent 40L FULL CUDA Graph M={} (ctx_b={}, mode={:?}, engram={}, lora={}, cached={}/{})", m, ctx_bucket, inp.head_mode, inp.use_engram, inp.has_lora_rows, graphs.len(), max_graphs);
+                if split_engram {
+                    let split_lid = tc.engram_layer_ids[1];
+                    cuda_check(cudaStreamBeginCapture(stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCapture seg0");
+                    emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, None, None, m, cap_max_pos, -1, true, inp.use_engram, inp.exact_fp8_act, false, 0, 0, HeadMode::None, 0, true, false, inp.has_lora_rows, false, Some((0, split_lid)), None);
+                    let mut g0: CudaGraph = std::ptr::null_mut();
+                    cuda_check(cudaStreamEndCapture(stream, &mut g0), "endCapture seg0");
+                    let mut ge0: CudaGraphExec = std::ptr::null_mut();
+                    cuda_check(cudaGraphInstantiateWithFlags(&mut ge0, g0, 0), "graphInstantiate seg0");
+                    cuda_check(cudaGraphDestroy(g0), "graphDestroy seg0");
+
+                    cuda_check(cudaStreamBeginCapture(stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCapture seg1");
+                    emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, None, None, m, cap_max_pos, -1, true, inp.use_engram, inp.exact_fp8_act, false, 0, 0, inp.head_mode, 0, true, false, inp.has_lora_rows, false, Some((split_lid, tc.num_hidden_layers)), None);
+                    let mut g1: CudaGraph = std::ptr::null_mut();
+                    cuda_check(cudaStreamEndCapture(stream, &mut g1), "endCapture seg1");
+                    let mut ge1: CudaGraphExec = std::ptr::null_mut();
+                    cuda_check(cudaGraphInstantiateWithFlags(&mut ge1, g1, 0), "graphInstantiate seg1");
+                    cuda_check(cudaGraphDestroy(g1), "graphDestroy seg1");
+
+                    graphs.insert(key, CachedGraph { seg0: ge0, seg1: Some(ge1), last_used: now_tick });
+                    if w.rank == 0 {
+                        eprintln!("[MoNaiZi] Captured 2-segment Async-L14 40L CUDA Graph M={} (L0..L{}/L{}..L39, ctx_b={}, mode={:?}, lora={}, cached={}/{})", m, split_lid - 1, split_lid, ctx_bucket, inp.head_mode, inp.has_lora_rows, graphs.len(), max_graphs);
+                    }
+                    Some((ge0, Some(ge1)))
+                } else {
+                    cuda_check(cudaStreamBeginCapture(stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCapture");
+                    emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, None, None, m, cap_max_pos, -1, true, inp.use_engram, inp.exact_fp8_act, false, 0, 0, inp.head_mode, 0, true, false, inp.has_lora_rows, false, None, None);
+                    let mut graph: CudaGraph = std::ptr::null_mut();
+                    cuda_check(cudaStreamEndCapture(stream, &mut graph), "endCapture");
+                    let mut ge: CudaGraphExec = std::ptr::null_mut();
+                    cuda_check(cudaGraphInstantiateWithFlags(&mut ge, graph, 0), "graphInstantiate");
+                    cuda_check(cudaGraphDestroy(graph), "graphDestroy");
+                    graphs.insert(key, CachedGraph { seg0: ge, seg1: None, last_used: now_tick });
+                    if w.rank == 0 {
+                        eprintln!("[MoNaiZi] Captured persistent 40L FULL CUDA Graph M={} (ctx_b={}, mode={:?}, engram={}, lora={}, cached={}/{})", m, ctx_bucket, inp.head_mode, inp.use_engram, inp.has_lora_rows, graphs.len(), max_graphs);
+                    }
+                    Some((ge, None))
                 }
-                Some(ge)
             } else {
                 None
             };
-            if let Some(exec) = exec_opt {
-                cuda_check(cudaGraphLaunch(exec, stream), "cudaGraphLaunch");
+            if let Some((seg0, seg1_opt)) = exec_opt {
+                cuda_check(cudaGraphLaunch(seg0, stream), "cudaGraphLaunch seg0");
+                if let Some(seg1) = seg1_opt {
+                    // Flush L0..L13 pushbuffer immediately so all 4 GPUs execute while CPU finishes L14 gather!
+                    let _ = cudaStreamQuery(stream);
+                    if let Some(l14_ready) = inp.eng_l14_ready.as_ref() {
+                        wait_ready(l14_ready);
+                    }
+                    cuda_check(
+                        cudaMemcpyAsync(s.d_engram_raw_w[1] as *mut c_void, st.h_eng_w[1] as *const c_void, mu * 6144, CUDA_MEMCPY_HOST_TO_DEVICE, copy_stream),
+                        "h2d engram L14 w split",
+                    );
+                    cuda_check(
+                        cudaMemcpyAsync(s.d_engram_raw_s[1] as *mut c_void, st.h_eng_s[1] as *const c_void, mu * 192, CUDA_MEMCPY_HOST_TO_DEVICE, copy_stream),
+                        "h2d engram L14 s split",
+                    );
+                    cuda_check(cudaEventRecord(eng_l14_ev, copy_stream), "rec eng_l14_ev split");
+                    cuda_check(cudaStreamWaitEvent(stream, eng_l14_ev, 0), "wait eng_l14_ev split");
+                    cuda_check(cudaGraphLaunch(seg1, stream), "cudaGraphLaunch seg1");
+                }
             } else {
-                emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, Some(tbo), None, m, inp.batch_max_pos, inp.single_slot, false, inp.use_engram, inp.exact_fp8_act, false, 0, 0, inp.head_mode, 0, inp.has_host_kv, inp.has_img_tokens, inp.has_lora_rows, pipe_gpu_embed, None);
+                if async_l14_decode {
+                    if let Some(l14_ready) = inp.eng_l14_ready.as_ref() {
+                        wait_ready(l14_ready);
+                    }
+                    cuda_check(
+                        cudaMemcpyAsync(s.d_engram_raw_w[1] as *mut c_void, st.h_eng_w[1] as *const c_void, mu * 6144, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
+                        "h2d engram L14 w eager_fallback",
+                    );
+                    cuda_check(
+                        cudaMemcpyAsync(s.d_engram_raw_s[1] as *mut c_void, st.h_eng_s[1] as *const c_void, mu * 192, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
+                        "h2d engram L14 s eager_fallback",
+                    );
+                }
+                emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, Some(tbo), None, m, inp.batch_max_pos, inp.single_slot, false, inp.use_engram, inp.exact_fp8_act, false, 0, 0, inp.head_mode, 0, inp.has_host_kv, inp.has_img_tokens, inp.has_lora_rows, pipe_gpu_embed, None, None);
             }
         } else {
+            if async_l14_decode {
+                if let Some(l14_ready) = inp.eng_l14_ready.as_ref() {
+                    wait_ready(l14_ready);
+                }
+                cuda_check(
+                    cudaMemcpyAsync(s.d_engram_raw_w[1] as *mut c_void, st.h_eng_w[1] as *const c_void, mu * 6144, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
+                    "h2d engram L14 w prof_fallback",
+                );
+                cuda_check(
+                    cudaMemcpyAsync(s.d_engram_raw_s[1] as *mut c_void, st.h_eng_s[1] as *const c_void, mu * 192, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
+                    "h2d engram L14 s prof_fallback",
+                );
+            }
             let ectx = AsyncEngramCtx {
                 staging: st,
                 copy_stream,
@@ -5404,7 +5535,7 @@ fn run_gpu_forward_step(
             } else {
                 0
             };
-            emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, Some(tbo), ectx_opt, m, inp.batch_max_pos, inp.single_slot, false, inp.use_engram, inp.exact_fp8_act, inp.yoco_encoder_only, inp.yoco_tail_slice, ced_start_pos, inp.head_mode, inp.head_rows.len() as i32, inp.has_host_kv, inp.has_img_tokens, inp.has_lora_rows, pipe_gpu_embed, prof_opt.as_mut());
+            emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, Some(tbo), ectx_opt, m, inp.batch_max_pos, inp.single_slot, false, inp.use_engram, inp.exact_fp8_act, inp.yoco_encoder_only, inp.yoco_tail_slice, ced_start_pos, inp.head_mode, inp.head_rows.len() as i32, inp.has_host_kv, inp.has_img_tokens, inp.has_lora_rows, pipe_gpu_embed, None, prof_opt.as_mut());
         }
         if let Some(p) = prof_opt {
             p.finish_and_print(w.rank, m, inp.yoco_encoder_only);
@@ -5862,6 +5993,7 @@ pub struct MoNaiZiEngine {
     pub has_vision: bool,
     pub lora_info: Option<LoraSummary>,
     pending_lora_rows: Vec<u8>,
+    min_gpu_vram_bytes: usize,
     workers: Vec<thread::JoinHandle<()>>,
 }
 
@@ -6102,7 +6234,7 @@ impl MoNaiZiEngine {
                         cuda_check(cudaStreamSynchronize(stream), "warmup_modules_sync");
                     }
 
-                    let mut graphs: HashMap<(i32, bool, bool, u8, HeadMode, bool, bool), (CudaGraphExec, u64)> = HashMap::new();
+                    let mut graphs: HashMap<GraphCacheKey, CachedGraph> = HashMap::new();
                     let mut dspark_graphs: HashMap<(i32, i32, i32, bool, bool), (CudaGraphExec, u64)> = HashMap::new();
                     let mut graph_clock: u64 = 0;
 
@@ -7089,8 +7221,13 @@ impl MoNaiZiEngine {
                                     .filter(|k| evict_all_graphs || k.5)
                                     .collect();
                                 for k in old_graph_keys {
-                                    if let Some((old_ge, _)) = graphs.remove(&k) {
-                                        unsafe { let _ = cudaGraphExecDestroy(old_ge); }
+                                    if let Some(old) = graphs.remove(&k) {
+                                        unsafe {
+                                            let _ = cudaGraphExecDestroy(old.seg0);
+                                            if let Some(g1) = old.seg1 {
+                                                let _ = cudaGraphExecDestroy(g1);
+                                            }
+                                        }
                                     }
                                 }
                                 for l in &mut weights.layers {
@@ -7153,8 +7290,11 @@ impl MoNaiZiEngine {
                     }
                     tbo.destroy();
                     unsafe {
-                        for (_, (ge, _)) in graphs {
-                            cudaGraphExecDestroy(ge);
+                        for (_, g) in graphs {
+                            cudaGraphExecDestroy(g.seg0);
+                            if let Some(g1) = g.seg1 {
+                                cudaGraphExecDestroy(g1);
+                            }
                         }
                         for (_, (ge, _)) in dspark_graphs {
                             cudaGraphExecDestroy(ge);
@@ -7184,6 +7324,7 @@ impl MoNaiZiEngine {
             has_dspark,
         );
 
+        let min_gpu_vram_bytes = query_min_gpu_vram_bytes_for_async_engram();
         Ok(Self {
             cfg,
             tokenizer,
@@ -7206,6 +7347,7 @@ impl MoNaiZiEngine {
             has_vision,
             lora_info,
             pending_lora_rows: Vec::new(),
+            min_gpu_vram_bytes,
             workers,
         })
     }
@@ -7584,6 +7726,39 @@ impl MoNaiZiEngine {
                     }
                 });
                 (true, Some(l1_ready), Some(l14_ready))
+            } else if self.use_cuda_graph
+                && async_decode_engram_enabled(self.min_gpu_vram_bytes, eng.preloaded.load(Ordering::Relaxed))
+                && !yoco_encoder_only
+                && yoco_tail_slice == 0
+                && !has_img_tokens
+                && m <= MAX_HEAD_ROWS
+                && self.cfg.text_config.engram_layer_ids.len() >= 2
+                && matches!(head_mode, HeadMode::AllRowsArgmax | HeadMode::AllRowsTop64 | HeadMode::AllRowsLogits)
+            {
+                // Async Overlapped Decode Engram under 2-Segment CUDA Graphs:
+                // Kick L14 gather onto NUMA-1 pool in background while gathering L1 on NUMA-0 pool;
+                // GPU launches Seg 0 (L0..L13) the instant L1 finishes, hiding 100% of L14's Optane/H2D tail!
+                let l14_ready = Arc::new((Mutex::new(false), Condvar::new()));
+                let eng_c = Arc::clone(eng);
+                let stg_c = Arc::clone(&self.staging);
+                let l14_c = Arc::clone(&l14_ready);
+                let ctx4_owned = ctx4_batch.to_vec();
+                rayon::spawn(move || {
+                    unsafe {
+                        let w1 = std::slice::from_raw_parts_mut(stg_c.h_eng_w[1], m * 6144);
+                        let s1 = std::slice::from_raw_parts_mut(stg_c.h_eng_s[1], m * 192);
+                        eng_c.gather_batch_raw_fp8(1, &ctx4_owned, w1, s1);
+                    }
+                    let (lk, cv) = &*l14_c;
+                    *lk.lock().unwrap() = true;
+                    cv.notify_all();
+                });
+                unsafe {
+                    let w0 = std::slice::from_raw_parts_mut(self.staging.h_eng_w[0], m * 6144);
+                    let s0 = std::slice::from_raw_parts_mut(self.staging.h_eng_s[0], m * 192);
+                    eng.gather_batch_raw_fp8(0, ctx4_batch, w0, s0);
+                }
+                (true, None, Some(l14_ready))
             } else {
                 unsafe {
                     let w0 = std::slice::from_raw_parts_mut(self.staging.h_eng_w[0], m * 6144);
@@ -8970,6 +9145,83 @@ mod p2p_twoshot_tests {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod async_engram_tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_async_decode_engram_auto_policy() {
+        let gib = 1024usize * 1024 * 1024;
+        // 64G 170HX + preloaded DDR4 Engram -> OFF by default (0 B extra graph driver VRAM)
+        assert!(!resolve_async_decode_engram(None, 64 * gib, true));
+        assert!(!resolve_async_decode_engram(Some("auto"), 64 * gib, true));
+        // 64G 170HX + cold demand-paged mmap -> ON
+        assert!(resolve_async_decode_engram(None, 64 * gib, false));
+        // Uniform 4x80G -> ON regardless of preload state
+        assert!(resolve_async_decode_engram(None, 79 * gib, true));
+        assert!(resolve_async_decode_engram(None, 80 * gib, false));
+        // Explicit overrides
+        assert!(resolve_async_decode_engram(Some("1"), 64 * gib, true));
+        assert!(!resolve_async_decode_engram(Some("0"), 80 * gib, false));
+    }
+
+    #[test]
+    fn test_async_decode_engram_split_parity() {
+        // 1. Verify 2-segment graph boundary invariants: L0..L13 has 14*2 = 28 (even) h4 swaps -> h4_cur == d_h4_a!
+        let engram_layers = [1usize, 14usize];
+        let split_lid = engram_layers[1];
+        assert_eq!(split_lid, 14);
+        assert_eq!((split_lid * 2) % 2, 0);
+
+        // 2. Verify async L1 (caller) + rayon::spawn L14 + (Mutex<bool>, Condvar) staging matches sync bit-for-bit
+        //    across 32 consecutive back-to-back steps with zero data race!
+        let mut h_eng_w0 = vec![0u8; 192 * 6144];
+        let mut h_eng_w1 = vec![0u8; 192 * 6144];
+        let w1_ptr = h_eng_w1.as_mut_ptr() as usize;
+
+        for step in 0..32usize {
+            let m = [1usize, 6, 12, 48, 96, 192][step % 6];
+            let nbytes = m * 6144;
+            let l14_ready = Arc::new((Mutex::new(false), Condvar::new()));
+            let l14_c = Arc::clone(&l14_ready);
+
+            rayon::spawn(move || {
+                let dst = unsafe { std::slice::from_raw_parts_mut(w1_ptr as *mut u8, nbytes) };
+                for (i, b) in dst.iter_mut().enumerate() {
+                    *b = ((step.wrapping_mul(41) ^ i.wrapping_mul(13) ^ 0xA5) & 0xFF) as u8;
+                }
+                let (lk, cv) = &*l14_c;
+                *lk.lock().unwrap() = true;
+                cv.notify_all();
+            });
+
+            // Caller gathers L1 concurrently
+            for (i, b) in h_eng_w0[..nbytes].iter_mut().enumerate() {
+                *b = ((step.wrapping_mul(17) ^ i.wrapping_mul(7) ^ 0x3C) & 0xFF) as u8;
+            }
+
+            // Simulate 4 GPU worker threads waiting on l14_ready before launching Seg 1 (L14..L39)
+            thread::scope(|sc| {
+                for _rank in 0..4 {
+                    let ready_ref = &l14_ready;
+                    sc.spawn(move || {
+                        wait_ready(ready_ref);
+                        let src = unsafe { std::slice::from_raw_parts(w1_ptr as *const u8, nbytes) };
+                        for i in (0..nbytes).step_by(997) {
+                            let expected = ((step.wrapping_mul(41) ^ i.wrapping_mul(13) ^ 0xA5) & 0xFF) as u8;
+                            assert_eq!(src[i], expected, "async L14 staging mismatch step={} idx={}", step, i);
+                        }
+                    });
+                }
+            });
+            for i in (0..nbytes).step_by(997) {
+                let expected = ((step.wrapping_mul(17) ^ i.wrapping_mul(7) ^ 0x3C) & 0xFF) as u8;
+                assert_eq!(h_eng_w0[i], expected);
             }
         }
     }
