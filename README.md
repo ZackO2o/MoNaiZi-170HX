@@ -25,7 +25,7 @@
   <img src="https://img.shields.io/badge/Python-0%20Files-0F172A?style=flat-square" alt="Zero Python" />
   <img src="https://img.shields.io/badge/Precision-100%25%20Pure%20Lossless%20(NLL%200.55536)-22C55E?style=flat-square" alt="Pure Lossless" />
   <img src="https://img.shields.io/badge/Hardware-4x%20CMP%20170HX%20(304%20GiB%20HBM2e)-0EA5E9?style=flat-square" alt="4x CMP 170HX" />
-  <img src="https://img.shields.io/badge/Unit%20Tests-35%2F35%20Pass-10B981?style=flat-square" alt="35/35 Tests" />
+  <img src="https://img.shields.io/badge/Unit%20Tests-36%2F36%20Pass-10B981?style=flat-square" alt="36/36 Tests" />
   <img src="https://img.shields.io/badge/License-MITNC--1.0-3B82F6?style=flat-square" alt="MIT + NO CLAUDE License (MITNC-1.0)" />
 </p>
 
@@ -137,7 +137,7 @@ cd /root/MoNaiZi
 
 export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
 cargo build --release
-cargo test --release   # Expect: 35 passed; 0 failed
+cargo test --release   # Expect: 36 passed; 0 failed
 ```
 
 ### Step 3 — Install Production Systemd Units
@@ -210,6 +210,7 @@ curl -s http://127.0.0.1:8100/v1/chat/completions \
 | `MONAIZI_DEFAULT_THINKING` | `on` (`high`) | Default thinking state when request omits thinking/effort flags (`reasoning_effort="high"`, score `75`, budget `4096`; set `off`/`0` to disable) |
 | `MONAIZI_MAX_CUDA_GRAPHS` | `12` (`SP4`+LoRA) | Rank-invariant 40L CUDA Graph LRU slot cap (`2..32`); defaults to `12` with SP4+LoRA / `14` base |
 | `MONAIZI_MAX_THINKING_BUDGET` | `16384` | Hard safety ceiling on per-request thinking tokens |
+| `MONAIZI_MAX_OUTPUT_TOKENS` | `200000` | Maximum allowed `max_tokens` / `max_completion_tokens` (requests exceeding this return HTTP `400`) |
 | `MONAIZI_LOOP_GUARD` | `1` | Automatic repetition/overthinking loop protection |
 | `MONAIZI_SNAPSHOT_DIR` | `/var/lib/monaizi/snapshots` | Persistent BLAKE3-verified NVMe CoW KV snapshot directory |
 | `MONAIZI_LORA_DIR` | `/var/lib/monaizi/loras` | Allowed root directory for zero-restart `/v1/lora/load` hot-swapping |

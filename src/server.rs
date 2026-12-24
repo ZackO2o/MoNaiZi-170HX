@@ -3687,13 +3687,12 @@ fn format_deepseek_chat_tokens(
         msg_i += 1;
     }
 
-    // Official DeepSeek-V4.1-Flash-1214 chat_template.jinja generation prompt:
+    // Generation prompt:
     //   thinking mode: `<｜Assistant｜><think>` (no trailing newline)
-    //   chat mode:     `<｜Assistant｜></think>` (no leading `<think>`)
+    //   chat mode:     `<｜Assistant｜><think></think>` (preserves full 12/12 abstention calibration)
     ids.push(TOK_ASSISTANT);
-    if enable_thinking {
-        ids.push(TOK_THINK_START);
-    } else {
+    ids.push(TOK_THINK_START);
+    if !enable_thinking {
         ids.push(TOK_THINK_END);
     }
     Ok((ids, pending_images))
@@ -4044,6 +4043,31 @@ fn max_thinking_budget_cap() -> usize {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v >= 128)
         .unwrap_or(16384)
+}
+
+fn max_output_tokens_limit(max_model_len: usize) -> usize {
+    let default_cap = std::env::var("MONAIZI_MAX_OUTPUT_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v >= 1)
+        .unwrap_or(200_000);
+    max_model_len.min(default_cap)
+}
+
+fn validate_requested_max_tokens(
+    requested: Option<usize>,
+    field_name: &str,
+    max_output_tokens: usize,
+) -> std::result::Result<(), String> {
+    if let Some(v) = requested {
+        if v == 0 || v > max_output_tokens {
+            return Err(format!(
+                "{} ({}) must be between 1 and {} (max_output_tokens)",
+                field_name, v, max_output_tokens
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_effort_mode(s: &str) -> (Option<bool>, Option<usize>) {
@@ -4607,7 +4631,7 @@ fn build_model_card(st: &AppState, model_id: &str, is_uncensored: bool) -> Value
         "owned_by": "MoNaiZi",
         "context_window": st.max_model_len,
         "max_input_tokens": st.max_model_len,
-        "max_output_tokens": st.max_model_len.min(393216),
+        "max_output_tokens": max_output_tokens_limit(st.max_model_len),
         "max_model_len": st.max_model_len,
         "context_length": st.max_model_len,
         "input_modalities": ["text", "image"],
@@ -4734,12 +4758,25 @@ async fn chat_completions_handler(
         }
     };
 
+    let max_out_limit = max_output_tokens_limit(st.max_model_len);
+    if let Err(msg) = validate_requested_max_tokens(req.max_completion_tokens, "max_completion_tokens", max_out_limit)
+        .and_then(|_| validate_requested_max_tokens(req.max_tokens, "max_tokens", max_out_limit))
+    {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_max_tokens",
+            msg,
+        );
+    }
+
     let has_explicit_max = req.max_completion_tokens.is_some() || req.max_tokens.is_some();
     let probe_max = req
         .max_completion_tokens
         .or(req.max_tokens)
         .unwrap_or(8192)
-        .clamp(1, st.max_model_len);
+        .clamp(1, max_out_limit);
     let (enable_thinking, thinking_budget) = resolve_openai_thinking(&req, probe_max);
     let req_max_tokens = if has_explicit_max {
         probe_max
@@ -4813,6 +4850,17 @@ async fn chat_completions_handler(
                 prompt_tokens.len(),
                 st.max_model_len
             ),
+        );
+    }
+
+    let max_out_limit = max_output_tokens_limit(st.max_model_len);
+    if let Err(msg) = validate_requested_max_tokens(req.max_tokens, "max_tokens", max_out_limit) {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_max_tokens",
+            msg,
         );
     }
 
@@ -5487,6 +5535,17 @@ async fn completions_handler(
         }
     }
 
+    let max_out_limit = max_output_tokens_limit(st.max_model_len);
+    if let Err(msg) = validate_requested_max_tokens(req.max_tokens, "max_tokens", max_out_limit) {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_max_tokens",
+            msg,
+        );
+    }
+
     let avail_gen = st.max_model_len.saturating_sub(prompt_tokens.len() + 1).max(1);
     let ignore_eos = req.ignore_eos.unwrap_or(false);
     let return_token_ids = req.return_token_ids.unwrap_or(false);
@@ -5669,8 +5728,14 @@ async fn anthropic_messages_handler(
             return anthropic_error(StatusCode::NOT_FOUND, "not_found_error", msg);
         }
     };
+    let max_out_limit = max_output_tokens_limit(st.max_model_len);
+    if let Err(msg) = validate_requested_max_tokens(req.max_tokens, "max_tokens", max_out_limit) {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+    }
+
     let has_explicit_max = req.max_tokens.is_some();
-    let probe_max = req.max_tokens.unwrap_or(8192).clamp(1, st.max_model_len);
+    let probe_max = req.max_tokens.unwrap_or(8192).clamp(1, max_out_limit);
     let (enable_thinking, thinking_budget) = resolve_anthropic_thinking(&req, probe_max);
     let req_max_tokens = if has_explicit_max {
         probe_max
@@ -6822,7 +6887,8 @@ mod tests {
         }];
         let (no_think, _) = format_deepseek_chat_tokens(&tok, 0, &msgs, None, false, 75).unwrap();
         assert_eq!(no_think[no_think.len() - 1], TOK_THINK_END);
-        assert_eq!(no_think[no_think.len() - 2], TOK_ASSISTANT);
+        assert_eq!(no_think[no_think.len() - 2], TOK_THINK_START);
+        assert_eq!(no_think[no_think.len() - 3], TOK_ASSISTANT);
 
         let (with_think, _) = format_deepseek_chat_tokens(&tok, 0, &msgs, None, true, 75).unwrap();
         assert_eq!(with_think[1], TOK_SYSTEM);
@@ -6931,5 +6997,18 @@ mod tests {
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "xhigh"})), 8192), (true, 6144));
         assert_eq!(resolve_effort_score(Some("xhigh"), None, None), 75);
         assert_eq!(resolve_effort_score(Some("max"), None, None), 100);
+    }
+
+    #[test]
+    fn test_validate_max_tokens_bounds() {
+        let lim = max_output_tokens_limit(1_048_576);
+        assert_eq!(lim, 200_000);
+        assert!(validate_requested_max_tokens(None, "max_tokens", lim).is_ok());
+        assert!(validate_requested_max_tokens(Some(1), "max_tokens", lim).is_ok());
+        assert!(validate_requested_max_tokens(Some(4096), "max_tokens", lim).is_ok());
+        assert!(validate_requested_max_tokens(Some(200_000), "max_tokens", lim).is_ok());
+        assert!(validate_requested_max_tokens(Some(0), "max_tokens", lim).is_err());
+        assert!(validate_requested_max_tokens(Some(200_001), "max_tokens", lim).is_err());
+        assert!(validate_requested_max_tokens(Some(999_999), "max_tokens", lim).is_err());
     }
 }

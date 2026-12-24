@@ -25,7 +25,7 @@
   <img src="https://img.shields.io/badge/Python-0%20Files-0F172A?style=flat-square" alt="零 Python" />
   <img src="https://img.shields.io/badge/Precision-100%25%20纯无损%20(NLL%200.55536)-22C55E?style=flat-square" alt="纯无损精度" />
   <img src="https://img.shields.io/badge/Hardware-4x%20CMP%20170HX%20(304%20GiB%20HBM2e)-0EA5E9?style=flat-square" alt="4x CMP 170HX" />
-  <img src="https://img.shields.io/badge/Unit%20Tests-35%2F35%20Pass-10B981?style=flat-square" alt="35/35 单元测试" />
+  <img src="https://img.shields.io/badge/Unit%20Tests-36%2F36%20Pass-10B981?style=flat-square" alt="36/36 单元测试" />
   <img src="https://img.shields.io/badge/License-MITNC--1.0-3B82F6?style=flat-square" alt="MIT + NO CLAUDE License (MITNC-1.0)" />
 </p>
 
@@ -137,7 +137,7 @@ cd /root/MoNaiZi
 
 export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
 cargo build --release
-cargo test --release   # 预期输出：35 passed; 0 failed
+cargo test --release   # 预期输出：36 passed; 0 failed
 ```
 
 ### 第 3 步 — 安装并启动 Systemd 硬件调优与推理服务
@@ -210,6 +210,7 @@ curl -s http://127.0.0.1:8100/v1/chat/completions \
 | `MONAIZI_DEFAULT_THINKING` | `on`（`high`） | 请求未指定思考参数时的默认思考模式（默认开启 `reasoning_effort="high"`，官方分值 `75`，预算 `4096`；设 `off`/`0` 可默认关闭） |
 | `MONAIZI_MAX_CUDA_GRAPHS` | `12`（`SP4`+LoRA） | 四卡一致的 40L CUDA Graph LRU 缓存槽数上限（`2..32`）；SP4+LoRA 默认 `12`，纯基座默认 `14` |
 | `MONAIZI_MAX_THINKING_BUDGET` | `16384` | 单次请求思考 Token 硬上限保护 |
+| `MONAIZI_MAX_OUTPUT_TOKENS` | `200000` | 单次请求 `max_tokens` / `max_completion_tokens` 上限校验（越界直接返回 HTTP `400`） |
 | `MONAIZI_LOOP_GUARD` | `1` | 复读 / 雷霆大思考循环自动检测与熔断保护 |
 | `MONAIZI_SNAPSHOT_DIR` | `/var/lib/monaizi/snapshots` | BLAKE3 校验 NVMe CoW KV 快照存储目录 |
 | `MONAIZI_LORA_DIR` | `/var/lib/monaizi/loras` | `/v1/lora/load` 零重启热插拔允许加载的根目录 |
