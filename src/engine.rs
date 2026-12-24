@@ -9617,6 +9617,7 @@ mod mxfp4_s3_tests {
             (24, false, "zipf"),
             (48, false, "zipf"),
             (96, false, "zipf"),
+            (128, false, "zipf"),
             (192, false, "zipf"),
             (192, true, "conc"),
         ];
@@ -9743,10 +9744,12 @@ mod mxfp4_s3_tests {
             let us_s3 = bench_us(1, 0);
             let w1_s2 = bench_us(0, 16);
             let w1_s3 = bench_us(1, 16);
+            let w2_s2 = bench_us(0, 32);
+            let w2_s3 = bench_us(1, 32);
             eprintln!(
-                "[Stage3 MoE Bench] NI=576 M={:3} ({:4}): tot S2={:6.1}us vs S3={:6.1}us ({:.2}x, 39L={:+.2}ms) | W1W3 S2={:5.1} vs S3={:5.1}us | max_abs={:.2e}, rel_l2={:.2e}",
+                "[Stage5 MoE Bench] NI=576 M={:3} ({:4}): tot old={:6.1}us vs new={:6.1}us ({:.2}x, 39L={:+.2}ms) | W1W3 {:5.1}->{:5.1}us | W2 {:5.1}->{:5.1}us | max_abs={:.2e}, rel_l2={:.2e}",
                 m, label, us_s2, us_s3, us_s2 / us_s3.max(0.1), (us_s3 - us_s2) * 39.0 / 1000.0,
-                w1_s2, w1_s3, worst_abs, worst_rel
+                w1_s2, w1_s3, w2_s2, w2_s3, worst_abs, worst_rel
             );
             assert!(
                 worst_abs <= 5e-3 && worst_rel <= 5e-4,
@@ -9755,10 +9758,10 @@ mod mxfp4_s3_tests {
             );
         }
 
-        // 2. Asymmetric 170HX odd-NT NI=608 (% 64 == 32 != 0): must cleanly bypass S3 onto upstream v10/v75
+        // 2. Asymmetric 170HX odd-NT NI=608 (% 64 == 32 != 0): must cleanly bypass S3/S5 onto upstream v10/v75
         let ni_170hx_odd = 608usize;
         populate_experts(ni_170hx_odd);
-        for &(m, concentrated, label) in &[(48usize, false, "zipf"), (192usize, true, "conc")] {
+        for &(m, concentrated, label) in &[(6usize, false, "zipf"), (24usize, false, "zipf"), (48usize, false, "zipf"), (192usize, true, "conc")] {
             let s = m * TOPK;
             let mut h_ids = vec![0i32; s];
             let mut h_wts = vec![0.0f32; s];
