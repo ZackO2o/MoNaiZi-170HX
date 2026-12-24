@@ -977,7 +977,7 @@ impl ActiveSlot {
             };
 
             if !piece_str.ends_with('\u{fffd}') && !piece_str.is_empty() {
-                if !self.params.stop.is_empty() {
+                if !self.in_thinking && !self.params.stop.is_empty() {
                     let (safe_emit, matched) =
                         push_stop_holdback(&mut self.stop_holdback, piece_str, &self.params.stop);
                     step_delta.push_str(&safe_emit);
@@ -3989,15 +3989,15 @@ fn resolve_lora_mode(
     resolve_lora_mode_for_model(has_lora_loaded, false, lora)
 }
 
-fn default_openai_thinking_enabled() -> bool {
+fn default_thinking_enabled() -> bool {
     match std::env::var("MONAIZI_DEFAULT_THINKING")
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase()
         .as_str()
     {
-        "on" | "true" | "1" | "enabled" | "high" => true,
-        _ => false,
+        "off" | "false" | "0" | "disabled" | "none" | "nothink" => false,
+        _ => true,
     }
 }
 
@@ -4158,9 +4158,9 @@ fn resolve_openai_thinking(req: &ChatCompletionReq, max_tokens: usize) -> (bool,
         return (false, 0);
     }
 
-    // Default to official DeepSeek-V4.1-Flash-1214 thinking mode when no explicit thinking flag is sent,
+    // Default to official DeepSeek-V4.1-Flash-1214 high-effort thinking mode when no explicit thinking flag is sent,
     // except for ultra-short max_tokens <= 32 connectivity/label probes (so 1-token "OK" checks stay instant).
-    let default_en = default_openai_thinking_enabled() && max_tokens > 32;
+    let default_en = default_thinking_enabled() && max_tokens > 32;
     let enable = req
         .enable_thinking
         .or(think_en)
@@ -4172,7 +4172,7 @@ fn resolve_openai_thinking(req: &ChatCompletionReq, max_tokens: usize) -> (bool,
     if !enable {
         return (false, 0);
     }
-    let raw = explicit_budget.unwrap_or(3072);
+    let raw = explicit_budget.unwrap_or(4096);
     (true, clamp_thinking_budget(raw, max_tokens))
 }
 
@@ -4203,15 +4203,16 @@ fn resolve_anthropic_thinking(req: &AnthropicReq, max_tokens: usize) -> (bool, u
         return (false, 0);
     }
 
+    let default_en = default_thinking_enabled() && max_tokens > 32;
     let enable = think_en
         .or(req.enable_thinking)
         .or(eff_en)
         .or_else(|| explicit_budget.map(|b| b > 0))
-        .unwrap_or(false);
+        .unwrap_or(default_en);
     if !enable {
         return (false, 0);
     }
-    let raw = explicit_budget.unwrap_or(2048);
+    let raw = explicit_budget.unwrap_or(4096);
     (true, clamp_thinking_budget(raw, max_tokens))
 }
 
@@ -4548,6 +4549,8 @@ async fn health_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "gpus": 4,
         "topology": "4x GA100 Asymmetric TP4 (2-Stream TBO, Exact-BF16 P2P Decode M<=192, Exact CSA2 1M 2-Tier Hybrid KV, Exact DSpark)",
         "dspark_enabled": st.has_dspark && st.cfg.enable_dspark,
+        "default_thinking": default_thinking_enabled(),
+        "default_reasoning_effort": if default_thinking_enabled() { "high" } else { "off" },
         "engram_ddr4_warm": st.engram_warm.load(Ordering::Relaxed),
         "max_slots": st.max_slots,
         "max_model_len": st.max_model_len,
@@ -4610,6 +4613,7 @@ fn build_model_card(st: &AppState, model_id: &str, is_uncensored: bool) -> Value
         "input_modalities": ["text", "image"],
         "modalities": ["text", "image"],
         "default_lora_mode": if is_uncensored { "on" } else { "off" },
+        "default_reasoning_effort": if default_thinking_enabled() { "high" } else { "off" },
         "capabilities": {
             "tools": true,
             "tool_choice": true,
@@ -5665,8 +5669,16 @@ async fn anthropic_messages_handler(
             return anthropic_error(StatusCode::NOT_FOUND, "not_found_error", msg);
         }
     };
-    let req_max_tokens = req.max_tokens.unwrap_or(2048).clamp(1, st.max_model_len);
-    let (enable_thinking, thinking_budget) = resolve_anthropic_thinking(&req, req_max_tokens);
+    let has_explicit_max = req.max_tokens.is_some();
+    let probe_max = req.max_tokens.unwrap_or(8192).clamp(1, st.max_model_len);
+    let (enable_thinking, thinking_budget) = resolve_anthropic_thinking(&req, probe_max);
+    let req_max_tokens = if has_explicit_max {
+        probe_max
+    } else if enable_thinking {
+        8192usize.min(st.max_model_len)
+    } else {
+        2048usize.min(st.max_model_len)
+    };
 
     let mut all_msgs = Vec::with_capacity(req.messages.len() + 1);
     if let Some(sys) = req.system {
@@ -5724,10 +5736,9 @@ async fn anthropic_messages_handler(
 
     if prompt_tokens.is_empty() {
         st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
-        return openai_error(
+        return anthropic_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "empty_prompt",
             "Prompt must tokenize to at least 1 token".to_string(),
         );
     }
@@ -6142,7 +6153,7 @@ async fn anthropic_count_tokens_handler(
     if let Err(msg) = resolve_model_target(req.model.as_deref(), &st.cfg.model_name, has_lora_now) {
         return anthropic_error(StatusCode::NOT_FOUND, "not_found_error", msg);
     }
-    let (enable_thinking, _) = resolve_anthropic_thinking(&req, req.max_tokens.unwrap_or(2048));
+    let (enable_thinking, _) = resolve_anthropic_thinking(&req, req.max_tokens.unwrap_or(8192));
     let mut all_msgs = Vec::with_capacity(req.messages.len() + 1);
     if let Some(sys) = req.system {
         all_msgs.push(ChatMessage {
@@ -6206,6 +6217,8 @@ struct StateSnapshotReq {
     prompt: Option<String>,
     #[serde(default)]
     thinking: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 async fn state_snapshot_handler(
@@ -6214,20 +6227,28 @@ async fn state_snapshot_handler(
 ) -> Response {
     let t0 = std::time::Instant::now();
     let has_lora_now = st.lora_info.read().unwrap().is_some();
-    if let Err(msg) = resolve_model_target(req.model.as_deref(), &st.cfg.model_name, has_lora_now) {
-        return openai_error(StatusCode::NOT_FOUND, "invalid_request_error", "model_not_found", msg);
-    }
+    let (_resolved_model, is_uncensored_model) = match resolve_model_target(req.model.as_deref(), &st.cfg.model_name, has_lora_now) {
+        Ok(m) => m,
+        Err(msg) => return openai_error(StatusCode::NOT_FOUND, "invalid_request_error", "model_not_found", msg),
+    };
     let prompt_tokens = if let Some(msgs) = req.messages {
         if msgs.is_empty() {
             return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "invalid_messages", "messages must not be empty".to_string());
         }
+        let enable_thinking = req.thinking.unwrap_or_else(|| {
+            req.reasoning_effort
+                .as_deref()
+                .and_then(|s| parse_effort_mode(s).0)
+                .unwrap_or_else(default_thinking_enabled)
+        });
+        let effort_score = resolve_effort_score(req.reasoning_effort.as_deref(), None, None);
         match format_deepseek_chat_tokens_async(
             Arc::clone(&st.tokenizer),
             st.bos_id,
             msgs,
             None,
-            req.thinking.unwrap_or(false),
-            75,
+            enable_thinking,
+            effort_score,
         )
         .await
         {
@@ -6258,6 +6279,9 @@ async fn state_snapshot_handler(
         return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "context_length_exceeded", "prompt exceeds max_model_len".to_string());
     }
 
+    let lora_mode = resolve_lora_mode_for_model(has_lora_now, is_uncensored_model, None);
+    let lora_scale_q8 = encode_lora_scale_q8(None);
+    let lora_epoch = st.lora_epoch.load(Ordering::Acquire);
     let params = GenParams {
         max_tokens: 1,
         thinking_budget: 0,
@@ -6269,9 +6293,9 @@ async fn state_snapshot_handler(
         ignore_eos: false,
         return_token_ids: false,
         enable_loop_guard: false,
-        lora_mode: LoraMode::Off,
-        lora_scale_q8: 0,
-        lora_epoch: 0,
+        lora_mode,
+        lora_scale_q8,
+        lora_epoch,
         cache_salt_hash: 0,
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -6588,9 +6612,11 @@ mod tests {
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "nothink"})), 512), (false, 0));
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "thinking_budget": 0})), 512), (false, 0));
 
-        // Default (no thinking flags): chat mode off by default (set MONAIZI_DEFAULT_THINKING=on to invert)
+        // Default (no thinking flags): reasoning_effort="high" (budget 4096, score 75),
+        // except ultra-short max_tokens <= 32 connectivity probes (set MONAIZI_DEFAULT_THINKING=off to disable).
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 16), (false, 0));
-        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 4096), (false, 0));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 8192), (true, 4096));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 4096), (true, 3072));
         assert_eq!(resolve_effort_score(Some("low"), None, None), 50);
         assert_eq!(resolve_effort_score(Some("high"), None, None), 75);
         assert_eq!(resolve_effort_score(Some("max"), None, None), 100);
@@ -6677,7 +6703,9 @@ mod tests {
     #[test]
     fn test_anthropic_thinking_params() {
         let mk = |v: Value| -> AnthropicReq { serde_json::from_value(v).unwrap() };
-        assert_eq!(resolve_anthropic_thinking(&mk(json!({"messages": []})), 2048), (false, 0));
+        assert_eq!(resolve_anthropic_thinking(&mk(json!({"messages": []})), 16), (false, 0));
+        assert_eq!(resolve_anthropic_thinking(&mk(json!({"messages": []})), 8192), (true, 4096));
+        assert_eq!(resolve_anthropic_thinking(&mk(json!({"messages": []})), 2048), (true, 1536));
         assert_eq!(
             resolve_anthropic_thinking(&mk(json!({"messages": [], "thinking": {"type": "disabled"}})), 2048),
             (false, 0)

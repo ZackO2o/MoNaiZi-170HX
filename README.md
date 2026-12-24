@@ -207,7 +207,8 @@ curl -s http://127.0.0.1:8100/v1/chat/completions \
 | `MONAIZI_L2_DISCARD` | `1` | Ampere `discard.global.L2` on dead prefill temporaries to eliminate HBM2e writeback waste |
 | `MONAIZI_MOE_PAIR` | `0` | `0` selects zero-spill `v17/v25 + v21` MoE kernels (fastest on CMP 170HX); `1` enables paired `v27/v26` |
 | `MONAIZI_DEFAULT_LORA_MODE` | `off` | Default LoRA state on base model (`off` = pure base; `-Uncensored` model always defaults `on`) |
-| `MONAIZI_DEFAULT_THINKING` | `0` | Default thinking state when request omits thinking/effort flags (`1` enables by default) |
+| `MONAIZI_DEFAULT_THINKING` | `on` (`high`) | Default thinking state when request omits thinking/effort flags (`reasoning_effort="high"`, score `75`, budget `4096`; set `off`/`0` to disable) |
+| `MONAIZI_MAX_CUDA_GRAPHS` | `12` (`SP4`+LoRA) | Rank-invariant 40L CUDA Graph LRU slot cap (`2..32`); defaults to `12` with SP4+LoRA / `14` base |
 | `MONAIZI_MAX_THINKING_BUDGET` | `16384` | Hard safety ceiling on per-request thinking tokens |
 | `MONAIZI_LOOP_GUARD` | `1` | Automatic repetition/overthinking loop protection |
 | `MONAIZI_SNAPSHOT_DIR` | `/var/lib/monaizi/snapshots` | Persistent BLAKE3-verified NVMe CoW KV snapshot directory |

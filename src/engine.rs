@@ -5302,10 +5302,10 @@ fn run_gpu_forward_step(
                 Some(*ge)
             } else if is_canon_m {
                 cuda_check(cudaStreamSynchronize(stream), "pre-capture sync");
-                // Rank-invariant LoRA-aware 40L CUDA Graph LRU cap:
-                // Each 40L graph consumes ~12-14 MiB driver VRAM on 64G GPU1 (~184 MiB post-boot headroom).
-                // Keep 8 graphs for base/small LoRAs (r<=2), 5 for medium LoRAs, and 3 for full-depth r=32 LoRAs (~70 MiB/GPU)
-                // so cudaGraphLaunch never hits OOM on GPU1 even with 290 MB PEFT adapters loaded.
+                // Rank-invariant SP4 & LoRA-aware 40L CUDA Graph LRU cap:
+                // Each 40L graph consumes ~12-14 MiB driver VRAM on 64G GPU1. With SP4 enabled, GPU1 has ~415+ MiB
+                // free even with full-depth r=32 LoRAs loaded, so 12 graphs cover the entire C=1..32 active verify
+                // working set ({6,8,12,16,24,32,48,64,96,128,192}) without LRU thrashing while keeping >=250 MiB free.
                 let lora_rank_sum: usize = w
                     .layers
                     .iter()
@@ -5319,13 +5319,24 @@ fn run_gpu_forward_step(
                             + ll.shared_w2.map(|x| x.r as usize).unwrap_or(0)
                     })
                     .sum();
-                let max_graphs: usize = if lora_rank_sum >= 2048 {
-                    3
+                let default_max_graphs: usize = if tbo_sp4_enabled() {
+                    if lora_rank_sum >= 2048 {
+                        12
+                    } else {
+                        14
+                    }
+                } else if lora_rank_sum >= 2048 {
+                    6
                 } else if lora_rank_sum >= 512 {
-                    5
-                } else {
                     8
+                } else {
+                    10
                 };
+                let max_graphs: usize = std::env::var("MONAIZI_MAX_CUDA_GRAPHS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&v| v >= 2 && v <= 32)
+                    .unwrap_or(default_max_graphs);
                 while graphs.len() >= max_graphs {
                     if let Some(evict_key) = graphs.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k) {
                         if let Some((old_ge, _)) = graphs.remove(&evict_key) {
@@ -5733,7 +5744,8 @@ fn run_gpu_dspark_draft(
                 Some(*ge)
             } else if is_canon_b {
                 cuda_check(cudaStreamSynchronize(stream), "pre-cap dspark");
-                if dspark_graphs.len() >= 8 {
+                let max_dspark_graphs: usize = 16;
+                if dspark_graphs.len() >= max_dspark_graphs {
                     if let Some(evict_key) = dspark_graphs.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k) {
                         if let Some((old_ge, _)) = dspark_graphs.remove(&evict_key) {
                             let _ = cudaGraphExecDestroy(old_ge);
@@ -5749,7 +5761,7 @@ fn run_gpu_dspark_draft(
                 cuda_check(cudaGraphDestroy(graph), "destCap dspark");
                 dspark_graphs.insert(key, (ge, now_tick));
                 if w.rank == 0 {
-                    eprintln!("[MoNaiZi] Captured 3L DSpark + Markov-256 P2P CUDA Graph (B={}, K={}, cached={}/8)", b, inp.k, dspark_graphs.len());
+                    eprintln!("[MoNaiZi] Captured 3L DSpark + Markov-256 P2P CUDA Graph (B={}, K={}, cached={}/{})", b, inp.k, dspark_graphs.len(), max_dspark_graphs);
                 }
                 Some(ge)
             } else {
