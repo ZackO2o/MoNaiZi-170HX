@@ -1,15 +1,21 @@
 #include "monaizi_ops.h"
 #include <cuda_bf16.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 // ============================================================================
-// MoNaiZi 1.0.0 4-GPU PCIe Gen4 P2P Collective Library
-//   1. M = 1..12:    0-ULP Exact-BF16 Burst-Pipelined 2-Hop Butterfly + Fused mHC
-//      (1 CTA/row, 640 threads, 10 KiB contiguous PCIe bursts, zero 2nd HBM load)
-//   2. M = 13..192:  0-ULP Exact-BF16 6-Hop Unidirectional Fast-Ring (0->3->2->1->0)
-//      (1.5N unidirectional, zero dual-socket NBIO stall, 4 KiB tile bursts,
-//       0-ULP bit-identical TP4 rank parity, 0 B extra VRAM on 11.25 MiB s3_bufs_0)
+// MoNaiZi 1.0.0 4-GPU PCIe Gen4 / NVLink P2P Collective Library
+//   0. M = 1..192 (NV8-First TwoShot, auto-enabled ONLY on NVLink-paired topologies
+//      where nativeAtomic(0,1)&(2,3)>0 and perfRank(0,1)<(0,2) & (2,3)<(1,3); override MONAIZI_P2P_NV8_TWOSHOT=0|1):
+//      0-ULP Exact-BF16 Hierarchical TwoShot (NV8 RS 0.5N -> Cross-RC NODE 0.5N -> NV8 AG 0.5N)
+//      + Single-Launch Fused mHC Post-Combine & Next Pre-RMSNorm for ALL M=1..192!
+//      Cuts Cross-RC PCIe bytes 3x vs Ring (0.5N vs 1.5N) and 2x vs Butterfly (0.5N vs 1.0N),
+//      0 B extra VRAM on 11.25 MiB 3-stage s3_bufs_0 (3 * 61,440 = 184,320 <= 245,760 uint4).
+//   1. M = 1..12 (default on pure PCIe 4x CMP 170HX; MONAIZI_P2P_RING_MIN_M=13):
+//      0-ULP Exact-BF16 Burst-Pipelined 2-Hop Butterfly + Fused mHC
+//   2. M = 13..192 (default on pure PCIe 4x CMP 170HX):
+//      0-ULP Exact-BF16 6-Hop Unidirectional Fast-Ring (0->3->2->1->0)
 //   3. M > 192:      Unidirectional 4-GPU Fast-Ring (0->3->2->1->0) Copy-Engine DMA
 //   4. Fused FP32-in -> BF16 across all regimes
 //   5. On-device 4-GPU Butterfly Argmax + Col-Shard Embedding & F32/u16 AllGather
@@ -123,9 +129,10 @@ AFD uint4 add_local_and_rx(const void* local_in, int pack_idx, uint4 rx) {
 //         Total 6 * 30,720 = 184,320 uint4 <= 245,760 uint4 stage capacity!
 //     100% CUDA Graph safe, 0-ULP bit-identical across all 4 TP4 ranks.
 // ============================================================================
-static constexpr int kBf2MaxPacks   = 122880; // M <= 192 @ H=5120 -> 983,040 bf16 -> 122,880 uint4
-static constexpr int kBf2StagePacks = 2 * kBf2MaxPacks; // 245,760 uint4 per stage (3 stages = 11.25 MiB)
-static constexpr int kRingMaxQ      = 30720;  // kBf2MaxPacks / 4 (6 * 30,720 = 184,320 <= 245,760)
+static constexpr int kBf2MaxPacks    = 122880; // M <= 192 @ H=5120 -> 983,040 bf16 -> 122,880 uint4
+static constexpr int kBf2StagePacks  = 2 * kBf2MaxPacks; // 245,760 uint4 per stage (3 stages = 11.25 MiB)
+static constexpr int kRingMaxQ       = 30720;  // kBf2MaxPacks / 4 (6 * 30,720 = 184,320 <= 245,760)
+static constexpr int kTwoShotMaxHalf = kBf2MaxPacks / 2; // 61,440 uint4 (3 * 61,440 = 184,320 <= 245,760)
 
 AFD float p2p_warp_reduce_sum(float v) {
     #pragma unroll
@@ -146,7 +153,7 @@ AFD void p2p_clean_dirty_stage(
             db[i] = sent;
             db[kBf2MaxPacks + i] = sent;
         }
-    } else {
+    } else if (dirty_mode == 1) {
         for (int i = tid; i < dirty_packs; i += stride) {
             db[0 * kRingMaxQ + i] = sent;
             db[1 * kRingMaxQ + i] = sent;
@@ -154,6 +161,12 @@ AFD void p2p_clean_dirty_stage(
             db[3 * kRingMaxQ + i] = sent;
             db[4 * kRingMaxQ + i] = sent;
             db[5 * kRingMaxQ + i] = sent;
+        }
+    } else {
+        for (int i = tid; i < dirty_packs; i += stride) {
+            db[0 * kTwoShotMaxHalf + i] = sent;
+            db[1 * kTwoShotMaxHalf + i] = sent;
+            db[2 * kTwoShotMaxHalf + i] = sent;
         }
     }
 }
@@ -537,13 +550,355 @@ p2p_unidir_ring_bf16_exact_kernel(
     }
 }
 
+// ============================================================================
+// Mode 2A: Hierarchical NV8-First TwoShot Exact-BF16 AllReduce (unfused, M = 1..192)
+//   NV8 pairs (0<->1, 2<->3, rank^1) @ 168 GB/s; Cross-RC NODE pairs (0<->2, 1<->3, rank^2) @ 23.5 GB/s
+//   Hop 0 (NV8 RS, 0.5N):        rank sends peer's half to rank^1 [slot 0], computes pair_sum on own half
+//   Hop 1 (Cross-RC NODE, 0.5N): 0<->2 (lower half) & 1<->3 (upper half) exchange pair_sum [slot 1] in parallel
+//   Hop 2 (NV8 AG, 0.5N):        rank broadcasts exact BF16 total verbatim to rank^1 [slot 2]
+//   0-ULP bit-identical across all 4 TP4 ranks! 3x less PCIe bytes vs Ring, 2x less vs Butterfly!
+// ============================================================================
+template <bool F32_IN>
+__global__ void __launch_bounds__(256, 2)
+p2p_nv8_twoshot_u4_kernel(
+    P2pPtrs4 bufs,
+    const void* __restrict__ local_in,
+    uint4* __restrict__ out,
+    P2pEpoch* ep, int rank, int half_packs
+) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    volatile uint32_t* ew = ep->w;
+    const int stage       = static_cast<int>(ew[0]);
+    const int dirty_stage = (stage + 2) % 3;
+    const int dirty_packs = static_cast<int>(ew[2 + dirty_stage]);
+    const int dirty_mode  = static_cast<int>(ew[5 + dirty_stage]);
+    __syncthreads();
+    if (threadIdx.x == 0) atomicAdd(&ep->w[1], 1u);
+
+    const int own_half = rank & 1;   // even ranks (0,2) own lower half; odd ranks (1,3) own upper half
+    const int nv_peer  = rank ^ 1;   // NV8 NVLink pair (0<->1, 2<->3)
+    const int rc_peer  = rank ^ 2;   // Cross-RC NODE pair (0<->2, 1<->3)
+    const int own_off  = own_half ? half_packs : 0;
+    const int peer_off = own_half ? 0 : half_packs;
+
+    uint4* my_base = reinterpret_cast<uint4*>(bufs.p[rank]);
+    uint4* my_s = my_base + stage * kBf2StagePacks;
+    uint4* nv_s = reinterpret_cast<uint4*>(bufs.p[nv_peer]) + stage * kBf2StagePacks;
+    uint4* rc_s = reinterpret_cast<uint4*>(bufs.p[rc_peer]) + stage * kBf2StagePacks;
+
+    p2p_clean_dirty_stage(my_base, dirty_stage, dirty_packs, dirty_mode, tid, stride);
+
+    const int num_tiles = (half_packs + 255) >> 8;
+    for (int t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const int p = (t << 8) + threadIdx.x;
+        if (p < half_packs) {
+            // Hop 0 (NV8 RS, 0.5N @ 168 GB/s): push peer half -> rank^1 slot 0
+            uint4 lv_peer = load_pack_in<F32_IN>(local_in, peer_off + p);
+            st_relaxed_sys16(nv_s + 0 * kTwoShotMaxHalf + p, lv_peer);
+            uint4 got_nv = ld_volatile16(my_s + 0 * kTwoShotMaxHalf + p);
+            while (dirty_pack(got_nv)) { __nanosleep(64); got_nv = ld_volatile16(my_s + 0 * kTwoShotMaxHalf + p); }
+
+            uint4 pair_sum = add_local_and_rx<F32_IN>(local_in, own_off + p, got_nv);
+
+            // Hop 1 (Cross-RC NODE, ONLY 0.5N @ 23.5 GB/s): exchange pair_sum with rank^2 slot 1
+            st_relaxed_sys16(rc_s + 1 * kTwoShotMaxHalf + p, pair_sum);
+            uint4 got_rc = ld_volatile16(my_s + 1 * kTwoShotMaxHalf + p);
+            while (dirty_pack(got_rc)) { __nanosleep(64); got_rc = ld_volatile16(my_s + 1 * kTwoShotMaxHalf + p); }
+
+            // IEEE-754 float add is strictly commutative -> pair01 + pair23 == pair23 + pair01 bit-for-bit!
+            uint4 total_own = add_bf16_u4_exact(pair_sum, got_rc);
+            out[own_off + p] = total_own;
+
+            // Hop 2 (NV8 AG, 0.5N @ 168 GB/s): broadcast exact total verbatim -> rank^1 slot 2
+            st_relaxed_sys16(nv_s + 2 * kTwoShotMaxHalf + p, total_own);
+            uint4 got_ag = ld_volatile16(my_s + 2 * kTwoShotMaxHalf + p);
+            while (dirty_pack(got_ag)) { __nanosleep(64); got_ag = ld_volatile16(my_s + 2 * kTwoShotMaxHalf + p); }
+            out[peer_off + p] = got_ag;
+        }
+    }
+
+    if (tid == 0) {
+        volatile uint32_t* arrived = &ep->w[1];
+        while (*arrived < static_cast<uint32_t>(gridDim.x)) { __nanosleep(32); }
+        ew[2 + stage] = static_cast<uint32_t>(half_packs);
+        ew[5 + stage] = 2u;
+        ew[1] = 0u;
+        ew[0] = static_cast<uint32_t>((stage + 1) % 3);
+    }
+}
+
+// ============================================================================
+// Mode 2B: Single-Launch Hierarchical NV8-First TwoShot + Fused mHC + Pre-RMSNorm!
+//   Covers ALL M = 1..192 @ H=5120 (entire C=1..32 decode & speculative verify range!)
+//   grid = min(M, max_ctas) with max_ctas <= min_sm - 12 (96 on 108-SM A800 -> 100% resident, zero deadlock!)
+//   blockDim = 640 (20 warps: 10 warps own_half + 10 warps peer_half -> ZERO warp divergence!)
+//   Eliminates 77 kernel launches + 77 d_sub_out HBM roundtrips/step across ALL C=1..32!
+// ============================================================================
+template <bool F32_IN>
+__global__ void __launch_bounds__(640, 1)
+p2p_nv8_twoshot_mhc_fused_kernel(
+    P2pPtrs4 bufs,
+    const void* __restrict__ local_in,
+    P2pEpoch* ep, int rank,
+    const __nv_bfloat16* __restrict__ res_h4,
+    const float* __restrict__ post_mix,
+    const float* __restrict__ comb_mix,
+    const float* __restrict__ next_pre_mix,
+    const __nv_bfloat16* __restrict__ next_norm_w,
+    __nv_bfloat16* __restrict__ out_h4,
+    __nv_bfloat16* __restrict__ out_x_norm,
+    float* __restrict__ out_h4_sqrsum,
+    int M, float eps
+) {
+    constexpr int H = 5120;
+    constexpr int h8 = 640;
+    constexpr int h8_half = 320;
+    const int d8 = threadIdx.x; // 0..639
+    const int tid = blockIdx.x * h8 + d8;
+    const int stride = gridDim.x * h8;
+    const int half_packs = M * h8_half;
+
+    volatile uint32_t* ew = ep->w;
+    const int stage       = static_cast<int>(ew[0]);
+    const int dirty_stage = (stage + 2) % 3;
+    const int dirty_packs = static_cast<int>(ew[2 + dirty_stage]);
+    const int dirty_mode  = static_cast<int>(ew[5 + dirty_stage]);
+    __syncthreads();
+    if (d8 == 0) atomicAdd(&ep->w[1], 1u);
+
+    const int own_half = rank & 1;
+    const int nv_peer  = rank ^ 1;
+    const int rc_peer  = rank ^ 2;
+    const bool is_own  = ((d8 >= h8_half) ? 1 : 0) == own_half;
+    const int local_d8 = (d8 >= h8_half) ? (d8 - h8_half) : d8;
+
+    uint4* my_base = reinterpret_cast<uint4*>(bufs.p[rank]);
+    uint4* my_s = my_base + stage * kBf2StagePacks;
+    uint4* nv_s = reinterpret_cast<uint4*>(bufs.p[nv_peer]) + stage * kBf2StagePacks;
+    uint4* rc_s = reinterpret_cast<uint4*>(bufs.p[rc_peer]) + stage * kBf2StagePacks;
+
+    p2p_clean_dirty_stage(my_base, dirty_stage, dirty_packs, dirty_mode, tid, stride);
+
+    __shared__ float s_wsq[20];
+    __shared__ float s_h4sq[20];
+
+    for (int m = blockIdx.x; m < M; m += gridDim.x) {
+        const int pack_idx = m * h8 + d8;
+        const int slot_idx = m * h8_half + local_d8;
+
+        // 1. Hierarchical NV8-First TwoShot Exact-BF16 AllReduce (register-resident result!)
+        uint4 final_u4;
+        if (!is_own) {
+            uint4 lv = load_pack_in<F32_IN>(local_in, pack_idx);
+            st_relaxed_sys16(nv_s + 0 * kTwoShotMaxHalf + slot_idx, lv);
+            uint4 got_ag = ld_volatile16(my_s + 2 * kTwoShotMaxHalf + slot_idx);
+            while (dirty_pack(got_ag)) { __nanosleep(64); got_ag = ld_volatile16(my_s + 2 * kTwoShotMaxHalf + slot_idx); }
+            final_u4 = got_ag;
+        } else {
+            float lf[8];
+            uint4 lv;
+            if constexpr (F32_IN) {
+                const float4* f4 = reinterpret_cast<const float4*>(local_in);
+                const float4 a = __ldg(f4 + (pack_idx << 1));
+                const float4 b = __ldg(f4 + (pack_idx << 1) + 1);
+                lf[0] = a.x; lf[1] = a.y; lf[2] = a.z; lf[3] = a.w;
+                lf[4] = b.x; lf[5] = b.y; lf[6] = b.z; lf[7] = b.w;
+            } else {
+                lv = __ldg(reinterpret_cast<const uint4*>(local_in) + pack_idx);
+            }
+            uint4 got_nv = ld_volatile16(my_s + 0 * kTwoShotMaxHalf + slot_idx);
+            while (dirty_pack(got_nv)) { __nanosleep(64); got_nv = ld_volatile16(my_s + 0 * kTwoShotMaxHalf + slot_idx); }
+            uint4 pair_sum;
+            if constexpr (F32_IN) {
+                P2pPack pb, pr; pb.u = got_nv;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) pr.h[e] = __float2bfloat16(lf[e] + __bfloat162float(pb.h[e]));
+                pair_sum = san_pack(pr.u);
+            } else {
+                pair_sum = add_bf16_u4_exact(lv, got_nv);
+            }
+            st_relaxed_sys16(rc_s + 1 * kTwoShotMaxHalf + slot_idx, pair_sum);
+            uint4 got_rc = ld_volatile16(my_s + 1 * kTwoShotMaxHalf + slot_idx);
+            while (dirty_pack(got_rc)) { __nanosleep(64); got_rc = ld_volatile16(my_s + 1 * kTwoShotMaxHalf + slot_idx); }
+            uint4 total_own = add_bf16_u4_exact(pair_sum, got_rc);
+            st_relaxed_sys16(nv_s + 2 * kTwoShotMaxHalf + slot_idx, total_own);
+            final_u4 = total_own;
+        }
+
+        float sf[8];
+        {
+            P2pPack pf; pf.u = final_u4;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) sf[e] = __bfloat162float(pf.h[e]);
+        }
+
+        // 2. Register-Resident Exact FP32 mHC Post-Combine + Next Pre-RMSNorm
+        const float* cm = comb_mix + m * 16;
+        const float* pm = post_mix + m * 4;
+        const float np[4] = {
+            next_pre_mix[m * 4 + 0], next_pre_mix[m * 4 + 1],
+            next_pre_mix[m * 4 + 2], next_pre_mix[m * 4 + 3]
+        };
+
+        const float4 r0v = __ldg(reinterpret_cast<const float4*>(res_h4 + (static_cast<size_t>(m) * 4 + 0) * H) + d8);
+        const float4 r1v = __ldg(reinterpret_cast<const float4*>(res_h4 + (static_cast<size_t>(m) * 4 + 1) * H) + d8);
+        const float4 r2v = __ldg(reinterpret_cast<const float4*>(res_h4 + (static_cast<size_t>(m) * 4 + 2) * H) + d8);
+        const float4 r3v = __ldg(reinterpret_cast<const float4*>(res_h4 + (static_cast<size_t>(m) * 4 + 3) * H) + d8);
+
+        const __nv_bfloat162* r02 = reinterpret_cast<const __nv_bfloat162*>(&r0v);
+        const __nv_bfloat162* r12 = reinterpret_cast<const __nv_bfloat162*>(&r1v);
+        const __nv_bfloat162* r22 = reinterpret_cast<const __nv_bfloat162*>(&r2v);
+        const __nv_bfloat162* r32 = reinterpret_cast<const __nv_bfloat162*>(&r3v);
+
+        float rf0[8], rf1[8], rf2[8], rf3[8];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f0 = __bfloat1622float2(r02[j]); rf0[2*j] = f0.x; rf0[2*j+1] = f0.y;
+            float2 f1 = __bfloat1622float2(r12[j]); rf1[2*j] = f1.x; rf1[2*j+1] = f1.y;
+            float2 f2 = __bfloat1622float2(r22[j]); rf2[2*j] = f2.x; rf2[2*j+1] = f2.y;
+            float2 f3 = __bfloat1622float2(r32[j]); rf3[2*j] = f3.x; rf3[2*j+1] = f3.y;
+        }
+
+        float colx[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float h4_sq = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float p_i = pm[i], npi = np[i];
+            const float c0 = cm[0 * 4 + i], c1 = cm[1 * 4 + i], c2 = cm[2 * 4 + i], c3 = cm[3 * 4 + i];
+            __nv_bfloat162 o2[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float vx = p_i * sf[2*j]   + c0 * rf0[2*j]   + c1 * rf1[2*j]   + c2 * rf2[2*j]   + c3 * rf3[2*j];
+                float vy = p_i * sf[2*j+1] + c0 * rf0[2*j+1] + c1 * rf1[2*j+1] + c2 * rf2[2*j+1] + c3 * rf3[2*j+1];
+                o2[j] = __floats2bfloat162_rn(vx, vy);
+                float2 of = __bfloat1622float2(o2[j]);
+                h4_sq = fmaf(of.x, of.x, fmaf(of.y, of.y, h4_sq));
+                colx[2*j]   = fmaf(npi, of.x, colx[2*j]);
+                colx[2*j+1] = fmaf(npi, of.y, colx[2*j+1]);
+            }
+            reinterpret_cast<float4*>(out_h4 + (static_cast<size_t>(m) * 4 + i) * H)[d8] = *reinterpret_cast<const float4*>(o2);
+        }
+
+        __nv_bfloat162 res[4];
+        float sq = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __nv_bfloat162 rb = __floats2bfloat162_rn(colx[2*j], colx[2*j+1]);
+            res[j] = rb;
+            float2 rf = __bfloat1622float2(rb);
+            sq = fmaf(rf.x, rf.x, sq);
+            sq = fmaf(rf.y, rf.y, sq);
+        }
+
+        float wsum = p2p_warp_reduce_sum(sq);
+        float wh4  = p2p_warp_reduce_sum(h4_sq);
+        if ((d8 & 31) == 0) {
+            int wid = d8 >> 5;
+            s_wsq[wid] = wsum;
+            s_h4sq[wid] = wh4;
+        }
+        __syncthreads();
+        if (d8 == 0) {
+            float tot = 0.0f, tot_h4 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 20; ++i) {
+                tot += s_wsq[i];
+                tot_h4 += s_h4sq[i];
+            }
+            s_wsq[0] = rsqrtf(tot / static_cast<float>(H) + eps);
+            if (out_h4_sqrsum != nullptr) out_h4_sqrsum[m] = tot_h4;
+        }
+        __syncthreads();
+        const float inv_rms = s_wsq[0];
+
+        const float4 wv = __ldg(reinterpret_cast<const float4*>(next_norm_w) + d8);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        __nv_bfloat162 o2[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 xf = __bfloat1622float2(res[j]);
+            float2 wf = __bfloat1622float2(w2[j]);
+            o2[j] = __floats2bfloat162_rn(xf.x * inv_rms * wf.x, xf.y * inv_rms * wf.y);
+        }
+        reinterpret_cast<float4*>(out_x_norm + static_cast<size_t>(m) * H)[d8] = *reinterpret_cast<const float4*>(o2);
+
+        if (m + gridDim.x < M) __syncthreads();
+    }
+
+    if (tid == 0) {
+        volatile uint32_t* arrived = &ep->w[1];
+        while (*arrived < static_cast<uint32_t>(gridDim.x)) { __nanosleep(32); }
+        ew[2 + stage] = static_cast<uint32_t>(half_packs);
+        ew[5 + stage] = 2u;
+        ew[1] = 0u;
+        ew[0] = static_cast<uint32_t>((stage + 1) % 3);
+    }
+}
+
+static int p2p_twoshot_max_ctas() {
+    static const int max_ctas = []() -> int {
+        int min_sm = 108;
+        bool ok = true;
+        for (int d = 0; d < 4; ++d) {
+            int sm = 0;
+            if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, d) != cudaSuccess || sm <= 0) {
+                ok = false;
+                break;
+            }
+            if (sm < min_sm) min_sm = sm;
+        }
+        if (!ok) {
+            (void)cudaGetLastError();
+            return 64;
+        }
+        int cap = min_sm - 12;
+        if (cap < 32) cap = 32;
+        if (cap > 96) cap = 96;
+        return cap;
+    }();
+    return max_ctas;
+}
+
+static int p2p_nv8_twoshot_enabled() {
+    static const int enabled = []() -> int {
+        const char* env = getenv("MONAIZI_P2P_NV8_TWOSHOT");
+        int nat01 = 0, nat23 = 0;
+        bool has_nat =
+            (cudaDeviceGetP2PAttribute(&nat01, cudaDevP2PAttrNativeAtomicSupported, 0, 1) == cudaSuccess) &&
+            (cudaDeviceGetP2PAttribute(&nat23, cudaDevP2PAttrNativeAtomicSupported, 2, 3) == cudaSuccess);
+        int p01 = -1, p23 = -1, p02 = -1, p13 = -1;
+        bool has_ranks =
+            (cudaDeviceGetP2PAttribute(&p01, cudaDevP2PAttrPerformanceRank, 0, 1) == cudaSuccess) &&
+            (cudaDeviceGetP2PAttribute(&p23, cudaDevP2PAttrPerformanceRank, 2, 3) == cudaSuccess) &&
+            (cudaDeviceGetP2PAttribute(&p02, cudaDevP2PAttrPerformanceRank, 0, 2) == cudaSuccess) &&
+            (cudaDeviceGetP2PAttribute(&p13, cudaDevP2PAttrPerformanceRank, 1, 3) == cudaSuccess);
+        if (!has_nat || !has_ranks) {
+            (void)cudaGetLastError();
+        }
+        // Auto-enable ONLY on true NVLink-paired topologies (0<->1, 2<->3 faster than 0<->2, 1<->3
+        // with native NVLink atomics). Pure PCIe systems (e.g. 4x CMP 170HX) auto-default to OFF (0).
+        int en = (has_nat && has_ranks && nat01 > 0 && nat23 > 0 && p01 < p02 && p23 < p13) ? 1 : 0;
+        if (env && env[0]) {
+            en = (atoi(env) != 0) ? 1 : 0;
+        }
+        fprintf(stderr,
+            "[MoNaiZi P2P] NV8-First TwoShot AllReduce: %s (env=%s, nativeAtomic 0-1=%d 2-3=%d, perfRank 0-1=%d 2-3=%d vs 0-2=%d 1-3=%d, max_ctas=%d)\n",
+            en ? "ON" : "OFF",
+            (env && env[0]) ? env : "auto",
+            nat01, nat23, p01, p23, p02, p13,
+            p2p_twoshot_max_ctas());
+        return en;
+    }();
+    return enabled;
+}
+
 static int p2p_ring_min_m() {
-    static int cached = -1;
-    if (cached < 0) {
+    static const int cached = []() -> int {
         const char* env = getenv("MONAIZI_P2P_RING_MIN_M");
         int v = (env && env[0]) ? atoi(env) : 13;
-        cached = (v < 1) ? 1 : v;
-    }
+        return (v < 1) ? 1 : v;
+    }();
     return cached;
 }
 
@@ -876,14 +1231,22 @@ static int p2p_allreduce_v5_dispatch(
     if (num_elems <= 0) return 0;
 
     // Regime 0 (M = 1..192 @ H=5120, <= 983,040 elems): 0-ULP Exact-BF16 on 11.25 MiB s3_bufs_0!
-    //   M >= ring_min_m (default 13): 6-Hop Unidirectional Fast-Ring (0->3->2->1->0, 1.5N unidir, zero NBIO stall!)
-    //   M <  ring_min_m (M = 1..12):  Burst-Pipelined 2-Hop Butterfly (zero 2nd HBM load, 512B warp bursts!)
-    // Covers 100% of CUDA-Graph Decode/DSpark/Verify up to C=32, K=5 (M=192) & M=128 YOCO tail!
+    //   NV8-TwoShot (default ON): 0.5N NV8 RS -> 0.5N Cross-RC NODE -> 0.5N NV8 AG (3x less PCIe vs Ring!)
+    //   Fallback (MONAIZI_P2P_NV8_TWOSHOT=0): M < ring_min_m Butterfly; M >= ring_min_m 6-hop Ring.
     if (num_elems <= 983040 && (num_elems % 32 == 0)) {
         const int packs = num_elems >> 3;
-        const int ring_min_elems = p2p_ring_min_m() * 5120;
         P2pPtrs4 p4{{s3_bufs_0[0], s3_bufs_0[1], s3_bufs_0[2], s3_bufs_0[3]}};
         P2pEpoch* ep = reinterpret_cast<P2pEpoch*>(d_seq_counter + 80);
+        if (p2p_nv8_twoshot_enabled()) {
+            const int half_packs = packs >> 1;
+            const int num_tiles = (half_packs + 255) >> 8;
+            const int blks = max(1, min(64, num_tiles));
+            p2p_nv8_twoshot_u4_kernel<F32_IN><<<blks, 256, 0, stream>>>(
+                p4, local_in, reinterpret_cast<uint4*>(out_bf16), ep, rank, half_packs
+            );
+            return (int)cudaGetLastError();
+        }
+        const int ring_min_elems = p2p_ring_min_m() * 5120;
         if (num_elems >= ring_min_elems) {
             const int q_packs = packs >> 2;
             const int num_tiles = (q_packs + 255) >> 8;
@@ -1093,8 +1456,36 @@ int mz_p2p_allreduce_mhc_post_pre_bf16(
     int M, int H, float eps, int f32_in, cudaStream_t stream
 ) {
     if (M <= 0) return 0;
-    // Small-M (M < ring_min_m, default M=1..12 @ H=5120): Single-Launch Burst-Pipelined 2-Hop Butterfly
-    // + Register-Resident Exact FP32 mHC Post-Combine + Next Pre-RMSNorm (eliminates 77 launches + HBM roundtrips!).
+    // Hierarchical NV8-First TwoShot + Fused mHC Post-Combine + Next Pre-RMSNorm for ALL M=1..192 @ H=5120!
+    // (0.5N Cross-RC NODE PCIe, -77 launches & -77 d_sub_out HBM roundtrips across entire C=1..32 range!)
+    if (M <= 192 && H == 5120 && p2p_nv8_twoshot_enabled()) {
+        P2pPtrs4 p4{{s3_bufs_0[0], s3_bufs_0[1], s3_bufs_0[2], s3_bufs_0[3]}};
+        P2pEpoch* ep = reinterpret_cast<P2pEpoch*>(d_seq_counter + 80);
+        const int grid = min(M, p2p_twoshot_max_ctas());
+        if (f32_in) {
+            p2p_nv8_twoshot_mhc_fused_kernel<true><<<grid, 640, 0, stream>>>(
+                p4, local_in_bf16, ep, rank,
+                reinterpret_cast<const __nv_bfloat16*>(residual_h4),
+                post_mix, comb_mix, next_pre_mix,
+                reinterpret_cast<const __nv_bfloat16*>(next_norm_w_bf16),
+                reinterpret_cast<__nv_bfloat16*>(out_h4),
+                reinterpret_cast<__nv_bfloat16*>(out_x_norm),
+                out_h4_sqrsum_opt, M, eps
+            );
+        } else {
+            p2p_nv8_twoshot_mhc_fused_kernel<false><<<grid, 640, 0, stream>>>(
+                p4, local_in_bf16, ep, rank,
+                reinterpret_cast<const __nv_bfloat16*>(residual_h4),
+                post_mix, comb_mix, next_pre_mix,
+                reinterpret_cast<const __nv_bfloat16*>(next_norm_w_bf16),
+                reinterpret_cast<__nv_bfloat16*>(out_h4),
+                reinterpret_cast<__nv_bfloat16*>(out_x_norm),
+                out_h4_sqrsum_opt, M, eps
+            );
+        }
+        return (int)cudaGetLastError();
+    }
+    // Fallback (MONAIZI_P2P_NV8_TWOSHOT=0): Small-M (M < ring_min_m && M <= 64) 2-Hop Butterfly + Fused mHC
     if (M < p2p_ring_min_m() && M <= 64 && H == 5120) {
         P2pPtrs4 p4{{s3_bufs_0[0], s3_bufs_0[1], s3_bufs_0[2], s3_bufs_0[3]}};
         P2pEpoch* ep = reinterpret_cast<P2pEpoch*>(d_seq_counter + 80);
@@ -1396,9 +1787,9 @@ int mz_p2p_allgather_f32_4rank(
 
 // ============================================================================
 // GPU Column-Sharded Exact-BF16 Embeddings + 3-Hop P2P Fast-Ring
-//   H_shards = [1536, 896, 1408, 1280] (sum=5120, 0.000000 bit-exact!)
+//   H_shards = [1664, 384, 1664, 1408] (sum=5120, 0.000000 bit-exact!)
 //   Eliminates 430 MB PCIe H2D + 5.8 ms CPU gather -> 3.9 ms/chk (-46 ms / 31K!)
-//   Reuses s1_bufs_0/1 (36 MiB >= 30.75 MiB max shard @ M=10496) & disjoint f1_ptrs[56..61]!
+//   Reuses s1_bufs_0/1 (36 MiB >= 33.31 MiB max shard @ M=10496) & disjoint f1_ptrs[56..61]!
 // ============================================================================
 __global__ void p2p_embed_gather_colshard_bf16_kernel(
     const uint4* __restrict__ embed_shard, // [vocab_size, col_len/8]
@@ -1851,6 +2242,10 @@ int mz_l2_discard_range(void* ptr, size_t bytes, cudaStream_t stream) {
     const int grid = static_cast<int>(blocks_raw > 256ULL ? 256ULL : blocks_raw);
     l2_discard_128b_kernel<<<grid, 256, 0, stream>>>(p0, n_lines);
     return (int)cudaGetLastError();
+}
+
+int mz_p2p_nv8_twoshot_active(void) {
+    return p2p_nv8_twoshot_enabled();
 }
 
 } // extern "C"

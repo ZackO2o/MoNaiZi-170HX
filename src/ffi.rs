@@ -17,6 +17,8 @@ pub const CUDA_EVENT_DISABLE_TIMING: libc::c_uint = 2;
 
 extern "C" {
     // --- CUDA Runtime API ----
+    #[allow(dead_code)]
+    pub fn cudaGetDeviceCount(count: *mut c_int) -> c_int;
     pub fn cudaGetDevice(device: *mut c_int) -> c_int;
     pub fn cudaDeviceGetPCIBusId(pci_bus_id: *mut libc::c_char, len: c_int, device: c_int) -> c_int;
     pub fn cudaSetDevice(device: c_int) -> c_int;
@@ -61,6 +63,8 @@ extern "C" {
     // --- MoNaiZi Custom sm_80 CUDA Kernels ----
     pub fn mz_init_luts_on_current_device() -> c_int;
     pub fn mz_init_p2p(num_gpus: c_int) -> c_int;
+    #[allow(dead_code)]
+    pub fn mz_p2p_nv8_twoshot_active() -> c_int;
 
     pub fn mz_repack_mxfp4_tile32(
         w_raw: *const u8,
