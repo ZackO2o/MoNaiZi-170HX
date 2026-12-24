@@ -3226,6 +3226,7 @@ fn emit_40_layers_and_head(
     side_stream: CudaStream,
     ev_fork: CudaEvent,
     ev_join: CudaEvent,
+    ev_join_mhc: CudaEvent,
     tbo_opt: Option<&TboCtx>,
     async_eng: Option<&AsyncEngramCtx<'_>>,
     mut m: i32,
@@ -4269,6 +4270,7 @@ fn emit_40_layers_and_head(
             let next_m = (mu - ced_drop) as i32;
 
             if !exact && m <= 192 {
+                let fuse_ffn_p2p_mhc = fuse_p2p_mhc && can_fuse_next_attn && ced_drop == 0;
                 let side_deq = s.d_deq_scratch.add(20_000_000) as *mut c_void;
                 cuda_check(cudaEventRecord(ev_fork, stream), "ev_fork shared_moe");
                 cuda_check(cudaStreamWaitEvent(side_stream, ev_fork, 0), "wait_fork shared_moe");
@@ -4309,6 +4311,22 @@ fn emit_40_layers_and_head(
                     }
                 }
                 cuda_check(cudaEventRecord(ev_join, side_stream), "ev_join shared_moe");
+                if fuse_ffn_p2p_mhc {
+                    // Hoist mHC FFN Sinkhorn-20 immediately behind shared_w2 on side_stream using
+                    // a dedicated ev_join_mhc. Inputs (h4_cur, d_h4_sqrsum) are frozen before ev_fork
+                    // and outputs (d_mhc_mix_25/d_pre_mix/d_post_mix/d_comb_mix) are disjoint from MoE:
+                    // mxfp4_moe_w2 is unblocked by ev_join immediately while Sinkhorn-20 overlaps across
+                    // both W1W3 tail and W2, eliminating persistent-W2 SM starvation before p2p_mhc_ffn_fused.
+                    cuda_check(
+                        mz_mhc_sinkhorn20_bf16(
+                            side_cublas, h4_cur as *const c_void, lw.hc_ffn_fn as *const c_void, lw.hc_ffn_scale, lw.hc_ffn_base,
+                            s.d_h4_sqrsum as *const f32, s.d_mhc_mix_25, s.d_pre_mix, s.d_post_mix, s.d_comb_mix,
+                            m, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, side_stream,
+                        ),
+                        "mhc_ffn_sinkhorn_side",
+                    );
+                    cuda_check(cudaEventRecord(ev_join_mhc, side_stream), "ev_join ffn_mhc");
+                }
 
                 // main_stream concurrently runs Exact Top-6 Router + MXFP4 W1W3 (flags=16 -> W1W3_ONLY, 0 touch on d_moe_accum_f32!)
                 cuda_check(
@@ -4338,22 +4356,6 @@ fn emit_40_layers_and_head(
                 cuda_check(cudaStreamWaitEvent(stream, ev_join, 0), "wait_join shared_moe");
                 pmark!("mxfp4_w1w3_plus_shared");
 
-                // Fork mHC FFN Sinkhorn-20 onto side_stream behind MXFP4 W2 when using Fused P2P-mHC!
-                let fuse_ffn_p2p_mhc = fuse_p2p_mhc && can_fuse_next_attn && ced_drop == 0;
-                if fuse_ffn_p2p_mhc {
-                    cuda_check(cudaEventRecord(ev_fork, stream), "ev_fork ffn_mhc");
-                    cuda_check(cudaStreamWaitEvent(side_stream, ev_fork, 0), "wait_fork ffn_mhc");
-                    cuda_check(
-                        mz_mhc_sinkhorn20_bf16(
-                            side_cublas, h4_cur as *const c_void, lw.hc_ffn_fn as *const c_void, lw.hc_ffn_scale, lw.hc_ffn_base,
-                            s.d_h4_sqrsum as *const f32, s.d_mhc_mix_25, s.d_pre_mix, s.d_post_mix, s.d_comb_mix,
-                            m, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, side_stream,
-                        ),
-                        "mhc_ffn_sinkhorn_side",
-                    );
-                    cuda_check(cudaEventRecord(ev_join, side_stream), "ev_join ffn_mhc");
-                }
-
                 // MXFP4 W2 (flags=32 -> W2_ONLY, atomicAdds directly into shared_w2's d_moe_accum_f32!)
                 cuda_check(
                     mz_mxfp4_moe_tp4_forward(
@@ -4373,7 +4375,7 @@ fn emit_40_layers_and_head(
                 pmark!("mxfp4_moe_w2");
 
                 if fuse_ffn_p2p_mhc {
-                    cuda_check(cudaStreamWaitEvent(stream, ev_join, 0), "wait_join ffn_mhc");
+                    cuda_check(cudaStreamWaitEvent(stream, ev_join_mhc, 0), "wait_join ffn_mhc");
                     cuda_check(
                         mz_p2p_allreduce_mhc_post_pre_bf16(
                             rank, s.d_moe_accum_f32 as *const c_void,
@@ -4725,6 +4727,7 @@ fn emit_dspark_3layers_and_markov(
     side_stream: CudaStream,
     ev_fork: CudaEvent,
     ev_join: CudaEvent,
+    ev_join_mhc: CudaEvent,
     b: i32,
     blk: i32,
     k: i32,
@@ -5001,6 +5004,17 @@ fn emit_dspark_3layers_and_markov(
                     "dspark_shared_w2_side",
                 );
                 cuda_check(cudaEventRecord(ev_join, side_stream), "dsp_ev_join shared_moe");
+                // Hoist DSpark mHC FFN Sinkhorn-20 behind shared_w2 on side_stream (ev_join_mhc)
+                cuda_check(
+                    mz_mhc_sinkhorn20_bf16(
+                        side_cublas, h4_cur as *const c_void, lw.hc_ffn_fn as *const c_void, lw.hc_ffn_scale, lw.hc_ffn_base,
+                        if dsp_sq_valid { s.d_h4_sqrsum as *const f32 } else { std::ptr::null() },
+                        s.d_mhc_mix_25, s.d_pre_mix, s.d_post_mix, s.d_comb_mix,
+                        ffn_m, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, side_stream,
+                    ),
+                    "dspark_mhc_ffn_side",
+                );
+                cuda_check(cudaEventRecord(ev_join_mhc, side_stream), "dsp_ev_join ffn_mhc");
 
                 cuda_check(
                     mz_moe_router_sqrtsoftplus_topk6(
@@ -5028,19 +5042,6 @@ fn emit_dspark_3layers_and_markov(
                 );
                 cuda_check(cudaStreamWaitEvent(stream, ev_join, 0), "dsp_wait_join shared_moe");
 
-                cuda_check(cudaEventRecord(ev_fork, stream), "dsp_ev_fork ffn_mhc");
-                cuda_check(cudaStreamWaitEvent(side_stream, ev_fork, 0), "dsp_wait_fork ffn_mhc");
-                cuda_check(
-                    mz_mhc_sinkhorn20_bf16(
-                        side_cublas, h4_cur as *const c_void, lw.hc_ffn_fn as *const c_void, lw.hc_ffn_scale, lw.hc_ffn_base,
-                        if dsp_sq_valid { s.d_h4_sqrsum as *const f32 } else { std::ptr::null() },
-                        s.d_mhc_mix_25, s.d_pre_mix, s.d_post_mix, s.d_comb_mix,
-                        ffn_m, h, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32, side_stream,
-                    ),
-                    "dspark_mhc_ffn_side",
-                );
-                cuda_check(cudaEventRecord(ev_join, side_stream), "dsp_ev_join ffn_mhc");
-
                 cuda_check(
                     mz_mxfp4_moe_tp4_forward(
                         cublas, s.d_x_norm as *const c_void, s.d_topk_ids, s.d_topk_wts,
@@ -5056,7 +5057,7 @@ fn emit_dspark_3layers_and_markov(
                     ),
                     "dspark_mxfp4_moe_w2",
                 );
-                cuda_check(cudaStreamWaitEvent(stream, ev_join, 0), "dsp_wait_join ffn_mhc");
+                cuda_check(cudaStreamWaitEvent(stream, ev_join_mhc, 0), "dsp_wait_join ffn_mhc");
 
                 cuda_check(
                     mz_p2p_allreduce_mhc_post_pre_bf16(
@@ -5239,6 +5240,7 @@ fn run_gpu_forward_step(
     side_stream: CudaStream,
     ev_fork: CudaEvent,
     ev_join: CudaEvent,
+    ev_join_mhc: CudaEvent,
     tbo: &TboCtx,
     copy_stream: CudaStream,
     eng_l1_ev: CudaEvent,
@@ -5497,7 +5499,7 @@ fn run_gpu_forward_step(
                 if split_engram {
                     let split_lid = tc.engram_layer_ids[1];
                     cuda_check(cudaStreamBeginCapture(stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCapture seg0");
-                    emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, None, None, m, cap_max_pos, -1, true, inp.use_engram, inp.exact_fp8_act, false, 0, 0, HeadMode::None, 0, true, false, inp.has_lora_rows, false, Some((0, split_lid)), None);
+                    emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, ev_join_mhc, None, None, m, cap_max_pos, -1, true, inp.use_engram, inp.exact_fp8_act, false, 0, 0, HeadMode::None, 0, true, false, inp.has_lora_rows, false, Some((0, split_lid)), None);
                     let mut g0: CudaGraph = std::ptr::null_mut();
                     cuda_check(cudaStreamEndCapture(stream, &mut g0), "endCapture seg0");
                     let mut ge0: CudaGraphExec = std::ptr::null_mut();
@@ -5505,7 +5507,7 @@ fn run_gpu_forward_step(
                     cuda_check(cudaGraphDestroy(g0), "graphDestroy seg0");
 
                     cuda_check(cudaStreamBeginCapture(stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCapture seg1");
-                    emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, None, None, m, cap_max_pos, -1, true, inp.use_engram, inp.exact_fp8_act, false, 0, 0, inp.head_mode, 0, true, false, inp.has_lora_rows, false, Some((split_lid, tc.num_hidden_layers)), None);
+                    emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, ev_join_mhc, None, None, m, cap_max_pos, -1, true, inp.use_engram, inp.exact_fp8_act, false, 0, 0, inp.head_mode, 0, true, false, inp.has_lora_rows, false, Some((split_lid, tc.num_hidden_layers)), None);
                     let mut g1: CudaGraph = std::ptr::null_mut();
                     cuda_check(cudaStreamEndCapture(stream, &mut g1), "endCapture seg1");
                     let mut ge1: CudaGraphExec = std::ptr::null_mut();
@@ -5519,7 +5521,7 @@ fn run_gpu_forward_step(
                     Some((ge0, Some(ge1)))
                 } else {
                     cuda_check(cudaStreamBeginCapture(stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCapture");
-                    emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, None, None, m, cap_max_pos, -1, true, inp.use_engram, inp.exact_fp8_act, false, 0, 0, inp.head_mode, 0, true, false, inp.has_lora_rows, false, None, None);
+                    emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, ev_join_mhc, None, None, m, cap_max_pos, -1, true, inp.use_engram, inp.exact_fp8_act, false, 0, 0, inp.head_mode, 0, true, false, inp.has_lora_rows, false, None, None);
                     let mut graph: CudaGraph = std::ptr::null_mut();
                     cuda_check(cudaStreamEndCapture(stream, &mut graph), "endCapture");
                     let mut ge: CudaGraphExec = std::ptr::null_mut();
@@ -5568,7 +5570,7 @@ fn run_gpu_forward_step(
                         "h2d engram L14 s eager_fallback",
                     );
                 }
-                emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, Some(tbo), None, m, inp.batch_max_pos, inp.single_slot, false, inp.use_engram, inp.exact_fp8_act, false, 0, 0, inp.head_mode, 0, inp.has_host_kv, inp.has_img_tokens, inp.has_lora_rows, pipe_gpu_embed, None, None);
+                emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, ev_join_mhc, Some(tbo), None, m, inp.batch_max_pos, inp.single_slot, false, inp.use_engram, inp.exact_fp8_act, false, 0, 0, inp.head_mode, 0, inp.has_host_kv, inp.has_img_tokens, inp.has_lora_rows, pipe_gpu_embed, None, None);
             }
         } else {
             if async_l14_decode {
@@ -5599,7 +5601,7 @@ fn run_gpu_forward_step(
             } else {
                 0
             };
-            emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, Some(tbo), ectx_opt, m, inp.batch_max_pos, inp.single_slot, false, inp.use_engram, inp.exact_fp8_act, inp.yoco_encoder_only, inp.yoco_tail_slice, ced_start_pos, inp.head_mode, inp.head_rows.len() as i32, inp.has_host_kv, inp.has_img_tokens, inp.has_lora_rows, pipe_gpu_embed, None, prof_opt.as_mut());
+            emit_40_layers_and_head(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, ev_join_mhc, Some(tbo), ectx_opt, m, inp.batch_max_pos, inp.single_slot, false, inp.use_engram, inp.exact_fp8_act, inp.yoco_encoder_only, inp.yoco_tail_slice, ced_start_pos, inp.head_mode, inp.head_rows.len() as i32, inp.has_host_kv, inp.has_img_tokens, inp.has_lora_rows, pipe_gpu_embed, None, prof_opt.as_mut());
         }
         if let Some(p) = prof_opt {
             p.finish_and_print(w.rank, m, inp.yoco_encoder_only);
@@ -5871,6 +5873,7 @@ fn run_gpu_dspark_draft(
     side_stream: CudaStream,
     ev_fork: CudaEvent,
     ev_join: CudaEvent,
+    ev_join_mhc: CudaEvent,
     dspark_graphs: &mut HashMap<(i32, i32, i32, bool, bool), (CudaGraphExec, u64)>,
     graph_clock: &mut u64,
     inp: &DraftDsparkInput,
@@ -5970,7 +5973,7 @@ fn run_gpu_dspark_draft(
                     }
                 }
                 cuda_check(cudaStreamBeginCapture(stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL), "beginCap dspark");
-                emit_dspark_3layers_and_markov(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, b, inp.blk, inp.k, inp.exact_fp8_act);
+                emit_dspark_3layers_and_markov(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, ev_join_mhc, b, inp.blk, inp.k, inp.exact_fp8_act);
                 let mut graph: CudaGraph = std::ptr::null_mut();
                 cuda_check(cudaStreamEndCapture(stream, &mut graph), "endCap dspark");
                 let mut ge: CudaGraphExec = std::ptr::null_mut();
@@ -5987,10 +5990,10 @@ fn run_gpu_dspark_draft(
             if let Some(exec) = exec_opt {
                 cuda_check(cudaGraphLaunch(exec, stream), "launch dspark graph");
             } else {
-                emit_dspark_3layers_and_markov(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, b, inp.blk, inp.k, inp.exact_fp8_act);
+                emit_dspark_3layers_and_markov(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, ev_join_mhc, b, inp.blk, inp.k, inp.exact_fp8_act);
             }
         } else {
-            emit_dspark_3layers_and_markov(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, b, inp.blk, inp.k, inp.exact_fp8_act);
+            emit_dspark_3layers_and_markov(w, s, p2p, cfg, cublas, side_cublas, stream, side_stream, ev_fork, ev_join, ev_join_mhc, b, inp.blk, inp.k, inp.exact_fp8_act);
         }
 
         let draft_cnt = bu * (inp.k as usize);
@@ -6250,6 +6253,7 @@ impl MoNaiZiEngine {
                     let mut eng_l14_ev: CudaEvent = std::ptr::null_mut();
                     let mut ev_fork: CudaEvent = std::ptr::null_mut();
                     let mut ev_join: CudaEvent = std::ptr::null_mut();
+                    let mut ev_join_mhc: CudaEvent = std::ptr::null_mut();
                     let mut cublas: CublasHandle = std::ptr::null_mut();
                     let mut side_cublas: CublasHandle = std::ptr::null_mut();
                     // Main & side compute streams at normal priority (0); only tbo.p2p_stream gets highest priority.
@@ -6266,6 +6270,7 @@ impl MoNaiZiEngine {
                     cuda_check(unsafe { cudaEventCreateWithFlags(&mut eng_l14_ev, CUDA_EVENT_DISABLE_TIMING) }, "cudaEventCreate eng_l14");
                     cuda_check(unsafe { cudaEventCreateWithFlags(&mut ev_fork, CUDA_EVENT_DISABLE_TIMING) }, "cudaEventCreate fork");
                     cuda_check(unsafe { cudaEventCreateWithFlags(&mut ev_join, CUDA_EVENT_DISABLE_TIMING) }, "cudaEventCreate join");
+                    cuda_check(unsafe { cudaEventCreateWithFlags(&mut ev_join_mhc, CUDA_EVENT_DISABLE_TIMING) }, "cudaEventCreate join_mhc");
                     cuda_check(unsafe { cublasCreate_v2(&mut cublas) }, "cublasCreate");
                     cuda_check(unsafe { cublasCreate_v2(&mut side_cublas) }, "cublasCreate side");
                     let tbo = TboCtx::new();
@@ -6390,14 +6395,14 @@ impl MoNaiZiEngine {
                                     let mut arg_guard = aglobal.lock().unwrap();
                                     run_gpu_forward_step(
                                         &weights, &scratch, &p2p_c, &cfg_c,
-                                        cublas, side_cublas, stream, side_stream, ev_fork, ev_join, &tbo, copy_stream, eng_l1_ev, eng_l14_ev, &mut graphs, &mut graph_clock, &inp,
+                                        cublas, side_cublas, stream, side_stream, ev_fork, ev_join, ev_join_mhc, &tbo, copy_stream, eng_l1_ev, eng_l14_ev, &mut graphs, &mut graph_clock, &inp,
                                         &mut shard_guard, &mut arg_guard,
                                     );
                                 } else {
                                     let mut dummy = Vec::new();
                                     run_gpu_forward_step(
                                         &weights, &scratch, &p2p_c, &cfg_c,
-                                        cublas, side_cublas, stream, side_stream, ev_fork, ev_join, &tbo, copy_stream, eng_l1_ev, eng_l14_ev, &mut graphs, &mut graph_clock, &inp,
+                                        cublas, side_cublas, stream, side_stream, ev_fork, ev_join, ev_join_mhc, &tbo, copy_stream, eng_l1_ev, eng_l14_ev, &mut graphs, &mut graph_clock, &inp,
                                         &mut shard_guard, &mut dummy,
                                     );
                                 }
@@ -6420,12 +6425,12 @@ impl MoNaiZiEngine {
                                     let mut out_guard = ddraft.lock().unwrap();
                                     run_gpu_dspark_draft(
                                         &weights, &scratch, &p2p_c, &cfg_c,
-                                        cublas, side_cublas, stream, side_stream, ev_fork, ev_join, &mut dspark_graphs, &mut graph_clock, &inp, &mut out_guard,
+                                        cublas, side_cublas, stream, side_stream, ev_fork, ev_join, ev_join_mhc, &mut dspark_graphs, &mut graph_clock, &inp, &mut out_guard,
                                     );
                                 } else {
                                     run_gpu_dspark_draft(
                                         &weights, &scratch, &p2p_c, &cfg_c,
-                                        cublas, side_cublas, stream, side_stream, ev_fork, ev_join, &mut dspark_graphs, &mut graph_clock, &inp, &mut dummy,
+                                        cublas, side_cublas, stream, side_stream, ev_fork, ev_join, ev_join_mhc, &mut dspark_graphs, &mut graph_clock, &inp, &mut dummy,
                                     );
                                 }
                                 done_b.wait();
@@ -6473,12 +6478,12 @@ impl MoNaiZiEngine {
                                         let mut out_guard = ddraft.lock().unwrap();
                                         run_gpu_dspark_draft(
                                             &weights, &scratch, &p2p_c, &cfg_c,
-                                            cublas, side_cublas, stream, side_stream, ev_fork, ev_join, &mut dspark_graphs, &mut graph_clock, d_inp, &mut out_guard,
+                                            cublas, side_cublas, stream, side_stream, ev_fork, ev_join, ev_join_mhc, &mut dspark_graphs, &mut graph_clock, d_inp, &mut out_guard,
                                         );
                                     } else {
                                         run_gpu_dspark_draft(
                                             &weights, &scratch, &p2p_c, &cfg_c,
-                                            cublas, side_cublas, stream, side_stream, ev_fork, ev_join, &mut dspark_graphs, &mut graph_clock, d_inp, &mut dummy,
+                                            cublas, side_cublas, stream, side_stream, ev_fork, ev_join, ev_join_mhc, &mut dspark_graphs, &mut graph_clock, d_inp, &mut dummy,
                                         );
                                     }
                                 } else {
@@ -7368,6 +7373,7 @@ impl MoNaiZiEngine {
                         }
                         cublasDestroy_v2(side_cublas);
                         cublasDestroy_v2(cublas);
+                        cudaEventDestroy(ev_join_mhc);
                         cudaEventDestroy(ev_join);
                         cudaEventDestroy(ev_fork);
                         cudaEventDestroy(eng_l14_ev);
