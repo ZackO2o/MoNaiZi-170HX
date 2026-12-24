@@ -30,11 +30,9 @@ const PRIMES: [[u64; 24]; 2] = [
 ];
 
 pub struct EngramTable {
-    _mmap: Mmap,
+    mmap: Arc<Mmap>,
     w_ptr: *const u8,
     s_ptr: *const u8,
-    pub mmap_ptr: usize,
-    pub mmap_len: usize,
     pub num_rows: usize,
     pub head_dim: usize,
     pub scale_cols: usize,
@@ -49,6 +47,7 @@ pub struct EngramEngine {
     offsets: [[u64; 24]; 2],
     tables: [EngramTable; 2], // [0] = layer 1 (NUMA 0), [1] = layer 14 (NUMA 1)
     pool_numa: [rayon::ThreadPool; 2],
+    warming: AtomicBool,
     pub preloaded: Arc<AtomicBool>,
 }
 
@@ -61,19 +60,41 @@ fn open_engram_table(model_dir: &Path, shard_name: &str, layer_id: usize, preloa
         bail!("Truncated safetensors shard: {}", path.display());
     }
     let hdr_len = u64::from_le_bytes(mmap[0..8].try_into()?) as usize;
-    let hdr_json: serde_json::Value = serde_json::from_slice(&mmap[8..8 + hdr_len])?;
-    let base = 8 + hdr_len;
+    let base = 8usize
+        .checked_add(hdr_len)
+        .filter(|&b| b <= mmap.len())
+        .ok_or_else(|| anyhow::anyhow!("Invalid safetensors header length in {}", path.display()))?;
+    let hdr_json: serde_json::Value = serde_json::from_slice(&mmap[8..base])?;
 
     let w_key = format!("layers.{}.engram.embed.weight", layer_id);
     let s_key = format!("layers.{}.engram.embed.scale", layer_id);
 
     let w_meta = &hdr_json[&w_key];
     let s_meta = &hdr_json[&s_key];
-    let num_rows = w_meta["shape"][0].as_u64().unwrap() as usize;
-    let head_dim = w_meta["shape"][1].as_u64().unwrap() as usize;
-    let scale_cols = s_meta["shape"][1].as_u64().unwrap() as usize;
-    let w_off = base + w_meta["data_offsets"][0].as_u64().unwrap() as usize;
-    let s_off = base + s_meta["data_offsets"][0].as_u64().unwrap() as usize;
+    let num_rows = w_meta["shape"][0]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("Missing {}.shape[0]", w_key))? as usize;
+    let head_dim = w_meta["shape"][1]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("Missing {}.shape[1]", w_key))? as usize;
+    let scale_cols = s_meta["shape"][1]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("Missing {}.shape[1]", s_key))? as usize;
+    let w_off = base + w_meta["data_offsets"][0]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("Missing {}.data_offsets[0]", w_key))? as usize;
+    let s_off = base + s_meta["data_offsets"][0]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("Missing {}.data_offsets[0]", s_key))? as usize;
+    let w_end = w_off
+        .checked_add(num_rows.saturating_mul(head_dim))
+        .ok_or_else(|| anyhow::anyhow!("Weight span overflow in {}", path.display()))?;
+    let s_end = s_off
+        .checked_add(num_rows.saturating_mul(scale_cols))
+        .ok_or_else(|| anyhow::anyhow!("Scale span overflow in {}", path.display()))?;
+    if w_end > mmap.len() || s_end > mmap.len() {
+        bail!("Engram tensor data exceeds shard length in {}", path.display());
+    }
 
     let w_ptr = unsafe { mmap.as_ptr().add(w_off) };
     let s_ptr = unsafe { mmap.as_ptr().add(s_off) };
@@ -87,7 +108,7 @@ fn open_engram_table(model_dir: &Path, shard_name: &str, layer_id: usize, preloa
         unsafe {
             libc::madvise(mmap.as_ptr() as *mut libc::c_void, mmap.len(), libc::MADV_WILLNEED);
         }
-        // Touch 1 byte per 2MB hugepage across rayon threads to guarantee DDR4 residency
+        // Touch every 4 KiB page across rayon threads to guarantee DDR4 residency.
         let step = 4096 * 16;
         let n_chunks = (mmap.len() + step - 1) / step;
         let ptr_addr = mmap.as_ptr() as usize;
@@ -112,14 +133,10 @@ fn open_engram_table(model_dir: &Path, shard_name: &str, layer_id: usize, preloa
         }
     }
 
-    let mmap_ptr = mmap.as_ptr() as usize;
-    let mmap_len = mmap.len();
     Ok(EngramTable {
-        _mmap: mmap,
+        mmap: Arc::new(mmap),
         w_ptr,
         s_ptr,
-        mmap_ptr,
-        mmap_len,
         num_rows,
         head_dim,
         scale_cols,
@@ -176,6 +193,9 @@ impl EngramEngine {
                 key_to_new.len(),
                 expected_compressed_vocab
             );
+        }
+        if pad_token_id >= token_map.len() {
+            bail!("pad_token_id {} out of vocab range {}", pad_token_id, token_map.len());
         }
         let pad_compressed = token_map[pad_token_id];
 
@@ -235,21 +255,23 @@ impl EngramEngine {
             offsets,
             tables: [t1, t14],
             pool_numa,
+            warming: AtomicBool::new(preload_ddr4),
             preloaded: Arc::new(AtomicBool::new(preload_ddr4)),
         })
     }
 
-    /// Spawn a low-overhead background thread to stream the 189 GiB Engram shards into Host DDR4 RAM
+    /// Spawn a background thread holding `Arc<Mmap>` handles to stream the 189 GiB Engram shards into
+    /// Host DDR4 RAM (using MADV_NORMAL + 32 MiB MADV_WILLNEED stripes, then restoring MADV_RANDOM)
     /// so the HTTP server answers /health immediately while warming Engram to <0.1 ms latency.
-    /// Uses MADV_SEQUENTIAL + 4 parallel streaming stripes (32 MiB MADV_WILLNEED windows) to saturate
-    /// NVMe sequential read bandwidth (~2.0+ GB/s -> ~90s total), then restores MADV_RANDOM.
     pub fn spawn_background_warm(&self) {
-        if self.preloaded.load(Ordering::Relaxed) {
+        if self.preloaded.load(Ordering::Relaxed)
+            || self.warming.swap(true, Ordering::AcqRel)
+        {
             return;
         }
         let regions = [
-            (self.tables[0].mmap_ptr, self.tables[0].mmap_len, 1usize),
-            (self.tables[1].mmap_ptr, self.tables[1].mmap_len, 14usize),
+            (Arc::clone(&self.tables[0].mmap), 1usize),
+            (Arc::clone(&self.tables[1].mmap), 14usize),
         ];
         let flag = Arc::clone(&self.preloaded);
         std::thread::Builder::new()
@@ -258,9 +280,11 @@ impl EngramEngine {
                 let t0 = std::time::Instant::now();
                 eprintln!("[Engram] Background DDR4 warmer started (streaming 189 GiB into Host RAM at full NVMe sequential BW)...");
                 let n_workers = 4usize;
-                let window = 32 * 1024 * 1024; // 32 MiB sequential readahead window
+                let window = 32 * 1024 * 1024;
                 let mut total_acc = 0u64;
-                for (ptr, len, lid) in regions {
+                for (mmap, lid) in regions {
+                    let ptr = mmap.as_ptr() as usize;
+                    let len = mmap.len();
                     let t_shard = std::time::Instant::now();
                     // Keep MADV_NORMAL (NOT MADV_SEQUENTIAL, which hints Linux MGLRU to evict
                     // L1 pages immediately while L14 streams!) + 32 MiB MADV_WILLNEED readahead.
@@ -372,7 +396,7 @@ impl EngramEngine {
 
         let process_tok = |(m, (dst_w, dst_s)): (usize, (&mut [u8], &mut [u8]))| {
             let row_ids = self.hash_4gram(engram_idx, ctx4_batch[m]);
-            // v10.5 Software DDR4 Prefetch: prefetch 6 heads ahead for higher MLP on dual-socket DDR4!
+            // Software DDR4 Prefetch: prefetch 6 heads ahead for higher MLP on dual-socket DDR4!
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 for pf in 0..6usize {
@@ -418,7 +442,7 @@ impl EngramEngine {
         };
 
         if ctx4_batch.len() >= 16 {
-            // MoNaiZi v18.0: Strictly socket-local 32-thread NUMA pool (L1->Node0, L14->Node1 -> ZERO xGMI cross-NUMA reads!)
+            // Strictly socket-local 32-thread NUMA pool (L1->Node0, L14->Node1 -> ZERO xGMI cross-NUMA reads!)
             self.pool_numa[engram_idx].install(|| {
                 out_w
                     .par_chunks_mut(w_row_stride)

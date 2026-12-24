@@ -23,9 +23,7 @@ fn main() {
     let mut obj_files = Vec::new();
     for cu in &cu_files {
         let src = cuda_dir.join(cu);
-        if !src.exists() {
-            continue;
-        }
+        assert!(src.exists(), "missing required CUDA source: {}", src.display());
         println!("cargo:rerun-if-changed={}", src.display());
         let obj = out_dir.join(cu.replace(".cu", ".o"));
         let status = Command::new("/usr/local/cuda/bin/nvcc")

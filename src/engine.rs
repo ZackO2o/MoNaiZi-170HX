@@ -22,10 +22,10 @@ const MAX_HEAD_ROWS: usize = 192;
 const MAX_SNAP_SLOTS: usize = 8;
 pub const KV_BLOCK_SIZE: usize = 256;
 // MoNaiZi 1.0.0 2-Tier Hybrid Paged KV Pool (GPU HBM2e Hot Tier + 1x Shared Pinned Host DDR4 UVA Tier):
-//   - GPU comp_kv:     768 blocks x 256 x 288 B =  54.0 MiB/GPU (78.6K tokens 100% HBM2e hot!)
-//   - GPU index_k:    4096 blocks x 256 x  80 B =  80.0 MiB/GPU (400K+ tokens HBM2e hot + seamless UVA to 1M+!)
-//   - GPU ik_bbox:    4096 blocks x   8 x 512 B =  16.0 MiB/GPU (exact 32-key page bounds + 1.0 GiB Host UVA!)
-//   - Host UVA:     262144 total blocks = 67.11M vecs = 26.84 MILLION active tokens in DDR4!
+//   GPU comp_kv:     768 blocks x 256 x 288 B =  54.0 MiB/GPU (78.6K tokens 100% HBM2e hot!)
+//   GPU index_k:    4096 blocks x 256 x  80 B =  80.0 MiB/GPU (400K+ tokens HBM2e hot + seamless UVA to 1M+!)
+//   GPU ik_bbox:    4096 blocks x   8 x 512 B =  16.0 MiB/GPU (exact 32-key page bounds + 1.0 GiB Host UVA!)
+//   Host UVA:     262144 total blocks = 67.11M vecs = 26.84 MILLION active tokens in DDR4!
 pub const GPU_COMP_BLOCKS: usize = 768;
 pub const GPU_IK_BLOCKS: usize = 4_096;
 pub const TOTAL_KV_BLOCKS: usize = 262_144;
@@ -94,12 +94,12 @@ impl Drop for SharedHostKvPool {
 }
 
 struct KvBlockPool {
-    // Min-heap ALWAYS hands out lowest phys IDs first:
-    //   0..768       -> BOTH comp_kv & index_k in GPU HBM2e (0 PCIe traffic!)
-    //   768..10240   -> index_k in GPU HBM2e (full 1M @ 2 TB/s!) + comp_kv in Host UVA
-    //   10240..262144-> BOTH in 1x Shared Host UVA (up to 26.84M tokens = 25.6x 1M!)
-    // MoNaiZi v13.2: L0 Zero-Copy CoW `page_refcnt` shares immutable full prefix blocks
-    // across 16-32 concurrent agents at 1x HBM2e physical memory (zero PCIe UVA spill!).
+    // Min-heap hands out lowest phys IDs first:
+    //   0..768        -> BOTH comp_kv & index_k in GPU HBM2e (0 PCIe traffic)
+    //   768..4096     -> index_k in GPU HBM2e + comp_kv in Host UVA
+    //   4096..262144  -> BOTH in 1x Shared Host UVA (up to 26.84M tokens)
+    // L0 Zero-Copy CoW `page_refcnt` shares immutable full prefix blocks
+    // across concurrent slots at 1x physical memory.
     free_blocks: BinaryHeap<Reverse<i32>>,
     page_refcnt: Vec<u16>,
     free_gpu_hot: usize,
@@ -480,13 +480,12 @@ struct StepInput {
     pre_snapshot: Vec<(i32, i32, i32)>, // fused (slot_id, base_pos, snap_cnt) before Verify!
 }
 
-/// MoNaiZi v9.0 Zero-Extra-VRAM TBO (Two-Batch Overlap) high-priority P2P DMA stream + events!
+/// Zero-extra-VRAM TBO (Two-Batch Overlap) high-priority P2P stream + events.
 struct TboCtx {
     p2p_stream: CudaStream,
     ev_in: [CudaEvent; 2],
     ev_out: [CudaEvent; 2],
     ev_p2p_last: CudaEvent,
-    ev_stream_ag: CudaEvent,
 }
 
 impl TboCtx {
@@ -497,7 +496,6 @@ impl TboCtx {
         let mut ev_in = [std::ptr::null_mut(); 2];
         let mut ev_out = [std::ptr::null_mut(); 2];
         let mut ev_p2p_last: CudaEvent = std::ptr::null_mut();
-        let mut ev_stream_ag: CudaEvent = std::ptr::null_mut();
         unsafe {
             let _ = cudaDeviceGetStreamPriorityRange(&mut least, &mut greatest);
             cuda_check(
@@ -509,14 +507,12 @@ impl TboCtx {
                 cuda_check(cudaEventCreateWithFlags(&mut ev_out[i], CUDA_EVENT_DISABLE_TIMING), "tbo ev_out");
             }
             cuda_check(cudaEventCreateWithFlags(&mut ev_p2p_last, CUDA_EVENT_DISABLE_TIMING), "tbo ev_p2p_last");
-            cuda_check(cudaEventCreateWithFlags(&mut ev_stream_ag, CUDA_EVENT_DISABLE_TIMING), "tbo ev_stream_ag");
         }
-        Self { p2p_stream, ev_in, ev_out, ev_p2p_last, ev_stream_ag }
+        Self { p2p_stream, ev_in, ev_out, ev_p2p_last }
     }
 
     fn destroy(&self) {
         unsafe {
-            let _ = cudaEventDestroy(self.ev_stream_ag);
             let _ = cudaEventDestroy(self.ev_p2p_last);
             for i in 0..2 {
                 let _ = cudaEventDestroy(self.ev_out[i]);
@@ -527,12 +523,10 @@ impl TboCtx {
     }
 }
 
-/// MoNaiZi v7.4 Async Engram H2D context: hides BOTH CPU gather & PCIe H2D for L1/L14 behind Layer 0!
-#[allow(dead_code)]
+/// Async Engram H2D context: hides CPU gather & PCIe H2D for L1/L14 behind Layer 0.
 struct AsyncEngramCtx<'a> {
     staging: &'a SharedHostStaging,
     copy_stream: CudaStream,
-    ev_embed_done: CudaEvent,
     eng_l1_ev: CudaEvent,
     eng_l14_ev: CudaEvent,
     l1_ready: Option<&'a Arc<(Mutex<bool>, Condvar)>>,
@@ -588,7 +582,7 @@ struct PostVerifyDraftInput {
     draft: Option<DraftDsparkInput>,
 }
 
-/// MoNaiZi v9.0 Host DDR4 Paged Radix KV Cache Blob (single replicated copy in Host RAM -> ~11 MiB per 6.4K prefix!)
+/// Host DDR4 Paged Radix KV Cache Blob (single replicated copy in Host RAM -> ~11 MiB per 6.4K prefix!)
 pub struct Ddr4KvBlob {
     pub tokens: Vec<i32>,
     pub full_40l: bool,
@@ -611,7 +605,6 @@ impl Ddr4KvBlob {
     }
 }
 
-#[allow(dead_code)]
 enum WorkerCommand {
     Step(Arc<StepInput>),
     SeedDspark(Arc<SeedDsparkInput>),
@@ -619,13 +612,10 @@ enum WorkerCommand {
     DraftDspark(Arc<DraftDsparkInput>),
     PostVerifyAndDraft(Arc<PostVerifyDraftInput>),
     SnapshotKv { slot_id: i32, base_pos: i32, snap_cnt: i32 },
-    SnapshotKvBatch(Arc<Vec<(i32, i32, i32)>>),
     RollbackKv { slot_id: i32, base_pos: i32, new_len: i32, restore_cnt: i32 },
-    RollbackKvBatch(Arc<Vec<(i32, i32, i32, i32)>>),
     CloneSlotKv {
         src_slot: i32,
         dst_slots: Arc<Vec<i32>>,
-        prefix_len: usize,
         include_dspark: bool,
         clone_src_blks: Arc<Vec<i32>>,
         clone_dst_blks: Arc<Vec<i32>>,
@@ -740,14 +730,15 @@ struct GpuScratch {
     d_argmax_local: *mut ValIdPair, // [MAX_HEAD_ROWS]
     d_argmax_global: *mut i32,      // [MAX_HEAD_ROWS] (4-rank on-device reduced IDs!)
 
-    // Pinned host staging buffers for DSpark & Argmax (StepInput uses zero-copy SharedHostStaging!)
+    // Pinned host staging buffers for DSpark, rollback/snapshot metadata, & Argmax
     h_slot_ids: *mut i32,
     h_positions: *mut i32,
     h_embed: *mut u16,
     h_argmax_ids: *mut i32,
     h_logits_local: *mut f32,
+    h_rb_meta: *mut i32,
 
-    // KV Cache (MoNaiZi v12.0 2-Tier Hybrid Paged 1M+ Pool: GPU HBM2e Hot + 1x Shared Host DDR4 UVA!)
+    // KV Cache (2-Tier Hybrid Paged 1M+ Pool: GPU HBM2e Hot + 1x Shared Host DDR4 UVA!)
     win_ring: *mut u16,
     comp_kv: *mut u8,          // 768 blocks x 256 vecs x 288 B =  54.0 MiB/GPU (HBM2e hot tier!)
     index_k: *mut u8,          // 4096 blocks x 256 vecs x 80 B =  80.0 MiB/GPU (HBM2e hot tier!)
@@ -808,14 +799,14 @@ impl GpuScratch {
         let tc = &cfg.text_config;
         let h = tc.hidden_size;
         let h_local = tc.num_attention_heads / WORLD_SIZE;
-        // MoNaiZi v16.0: 48M u16 (91.6 MiB) supports BOTH:
+        // 48M u16 (91.6 MiB) supports BOTH:
         //   1. 64 MiB L2-Resident BF16 CompKV cache (up to 128K ctx: 65536 * 512 * 2 B) in FlashAttn!
         //   2. MB=5248 MoE dual-stream overlap (main prescale [0..26.87M) + side FP8 shared [28M..48M))!
         let deq_elems = 48_000_000usize;
         // det_align(BS=64) needs <= (S + E*64)*4 + (S + E)*4 bytes; allocate ample headroom!
         let tok_scratch_bytes = (max_m * tc.num_experts_per_tok + tc.n_routed_experts * 64 + 4096) * 8;
         let mut arena = VramSlabArena::new(32 * 1024 * 1024); // 32 MiB (= 16 x 2 MiB GPU MMU big pages!)
-        // v16.0 Microbatch-Tight Disjoint-Lifetime Scratch Aliasing (fits max_chunk=10496 with ~730 MiB free on GPU1!):
+        // Microbatch-Tight Disjoint-Lifetime Scratch Aliasing (fits max_chunk=10496 with ~730 MiB free on GPU1!):
         //   Per-microbatch buffers use mb_buf_m = (max_m+1)/2 (5248 @ 10496) while YOCO L20 buffers keep full max_m.
         let mb_buf_m = if max_m > 6400 { (max_m + 1) / 2 } else { max_m };
         let half_max = max_m / 2;
@@ -856,11 +847,12 @@ impl GpuScratch {
         let d_moe_accum_ptr = attn_moe_union as *mut f32;
         let d_moe_mid_ptr = unsafe { attn_moe_union.add(moe_accum_bytes) } as *mut u16;
         let taps_max_m = max_m.min(1024);
-        // MoNaiZi v16.0 3-Slot Ring d_h4 Pool (3 * half_max instead of 2 * max_m -> saves 205 MiB/GPU @ 10496!):
-        //   - d_h4_a = S0 [0..half_max), S1 [half_max..2*half_max) -> contiguous [0..max_m) for L20 fast-exit!
-        //   - d_h4_b = S2 [2*half_max..3*half_max) -> disjoint 3rd ring slot for TBO & non-TBO (m <= 5248)!
+        // 3-Slot Ring d_h4 Pool:
+        //   SP4: >= 3 quadrant slots (3 * ceil(half_max/4)) AND 2 * min(max_m, 2560) for non-TBO / tail
+        //   Non-SP4: S0 [0..mb_buf_m), S1 [mb_buf_m..2*mb_buf_m), S2 [2*mb_buf_m..3*mb_buf_m)
+        let q_max_init = (half_max + 3) / 4;
         let h4_pool_m = if tbo_sp4_enabled() {
-            2 * max_m.min(2560)
+            (2 * max_m.min(2560)).max(3 * q_max_init)
         } else if max_m > 6400 {
             3 * mb_buf_m
         } else {
@@ -950,13 +942,14 @@ impl GpuScratch {
             d_argmax_local: arena.alloc::<ValIdPair>(MAX_HEAD_ROWS),
             d_argmax_global: arena.alloc::<i32>(MAX_HEAD_ROWS),
 
-            h_slot_ids: cuda_alloc_pinned::<i32>(max_m),
+            h_slot_ids: cuda_alloc_pinned::<i32>(max_m.max(1024)),
             h_positions: cuda_alloc_pinned::<i32>(max_m),
             h_embed: cuda_alloc_pinned::<u16>(MAX_HEAD_ROWS * h),
             h_argmax_ids: cuda_alloc_pinned::<i32>(MAX_HEAD_ROWS),
             h_logits_local: cuda_alloc_pinned::<f32>(vocab_local),
+            h_rb_meta: cuda_alloc_pinned::<i32>((max_slots * 4).max(256)),
 
-            // MoNaiZi v12.0 2-Tier Hybrid 1M+ KV Pool (54 MiB comp_kv + 200 MiB full-1M index_k on GPU + 11.25 GiB shared Host UVA!)
+            // 2-Tier Hybrid 1M+ KV Pool (54 MiB comp_kv + 80 MiB index_k + 16 MiB ik_bbox on GPU + shared Host UVA)
             win_ring: arena.alloc_bigpage_zeroed::<u16>(max_slots * tc.num_hidden_layers * tc.sliding_window * tc.head_dim),
             comp_kv: arena.alloc_bigpage_zeroed::<u8>(GPU_COMP_BLOCKS * KV_BLOCK_SIZE * 288),
             index_k: arena.alloc_bigpage_zeroed::<u8>(GPU_IK_BLOCKS * KV_BLOCK_SIZE * 80),
@@ -990,6 +983,25 @@ impl GpuScratch {
             d_noise_embed: arena.alloc::<u16>(h),
             d_rb_meta: arena.alloc::<i32>((max_slots * 4).max(256)),
             _arena: arena,
+        }
+    }
+}
+
+impl Drop for GpuScratch {
+    fn drop(&mut self) {
+        unsafe {
+            for ptr in [
+                self.h_slot_ids as *mut c_void,
+                self.h_positions as *mut c_void,
+                self.h_embed as *mut c_void,
+                self.h_argmax_ids as *mut c_void,
+                self.h_logits_local as *mut c_void,
+                self.h_rb_meta as *mut c_void,
+            ] {
+                if !ptr.is_null() {
+                    let _ = cudaFreeHost(ptr);
+                }
+            }
         }
     }
 }
@@ -1039,7 +1051,7 @@ impl OpProfiler {
                 let _ = cudaEventDestroy(ev);
             }
             let mut rows: Vec<(&'static str, f64, usize)> = sums.into_iter().map(|(k, (v, c))| (k, v, c)).collect();
-            rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            rows.sort_by(|a, b| b.1.total_cmp(&a.1));
             eprintln!("\n=== [MONAIZI_PROFILE] GPU{} M={} yoco={} TOTAL={:.3} ms ===", rank, m, yoco, tot);
             for (k, v, c) in rows {
                 eprintln!("  {:24} {:7.3} ms ({:5.1}%) | {:3} calls ({:6.1} us/call)", k, v, v * 100.0 / tot.max(1e-6), c, v * 1000.0 / c as f64);
@@ -1048,7 +1060,7 @@ impl OpProfiler {
     }
 }
 
-/// MoNaiZi v17.2 TBO Exit Mode: zero-repack direct L20 fast-exit or 5 MiB tail-only slice!
+/// TBO Exit Mode: zero-repack direct L20 fast-exit or 5 MiB tail-only slice!
 enum TboExit {
     DoneEncoder,
     FusedTail { h4_cur: *mut u16, tail_mu: usize },
@@ -1064,7 +1076,7 @@ pub fn tbo_sp4_enabled() -> bool {
     })
 }
 
-/// MoNaiZi v9.0 Zero-Extra-VRAM TBO (Two-Batch Overlap) for YOCO Encoder Layers L0..L19 + Overlapped L20!
+/// Zero-Extra-VRAM TBO (Two-Batch Overlap) for YOCO Encoder Layers L0..L19 + Overlapped L20!
 /// Splits M (1024..=10496) into MB0 + MB1 and overlaps 100% of PCIe Gen4 P2P AllReduce
 /// DMA on high-priority `tbo.p2p_stream` behind SM Tensor Core compute on `stream` using 100%-disjoint
 /// sub-slices of existing Union A & Union B -> 0.0 MiB extra VRAM on GPU1!
@@ -1169,16 +1181,19 @@ unsafe fn emit_yoco_tbo_layers(
     let q_max = (half_max + 3) / 4;
 
     // 3-Slot Ring d_h4 Pool:
-    //   - SP4 (default): 3 quadrant slots [0..q_max), [q_max..2*q_max), [2*q_max..3*q_max) inside 209.7 MiB d_h4_pool!
-    //   - Legacy (!SP4): S0 [0..half_max), S1 [half_max..2*half_max), S2 = d_h4_b [2*half_max..3*half_max)!
+    //   SP4 (default): 3 quadrant slots [0..q_max), [q_max..2*q_max), [2*q_max..3*q_max) inside 209.7 MiB d_h4_pool!
+    //   Legacy (!SP4): S0 [0..half_max), S1 [half_max..2*half_max), S2 = d_h4_b [2*half_max..3*half_max)!
     let (h4_s0, h4_s1, h4_s2) = if sp4 {
         (s.d_h4_a, s.d_h4_a.add(q_max * hc_h), s.d_h4_a.add(2 * q_max * hc_h))
     } else {
         (s.d_h4_a, s.d_h4_a.add(half_max * hc_h), s.d_h4_b)
     };
+    // Place ReduceScatter quadrant output at the tail of tbo_sub_out[k] so it is 100% disjoint
+    // from tmp_pack at [0 .. ceil(q_max * h * 1.0625)) for all max_m >= 512.
+    let rs_out_bytes = (q_max * h_u * 2 + 255) & !255usize;
     let rs_out_q: [*mut c_void; 2] = [
-        (tbo_sub_out[0] as *mut u8).add(8 * 1024 * 1024) as *mut c_void,
-        (tbo_sub_out[1] as *mut u8).add(8 * 1024 * 1024) as *mut c_void,
+        (tbo_sub_out[0] as *mut u8).add(half_bf16 - rs_out_bytes) as *mut c_void,
+        (tbo_sub_out[1] as *mut u8).add(half_bf16 - rs_out_bytes) as *mut c_void,
     ];
     let init_sp4_l0_mb = |k: usize, h4_ptr: *mut u16| {
         let off = mb_off[k];
@@ -1232,7 +1247,7 @@ unsafe fn emit_yoco_tbo_layers(
         );
     };
     if pipe_gpu_embed {
-        // MoNaiZi v17.3 Split-MB0/MB1 Pipelined GPU Embed ColShard P2P Ring:
+        // Split-MB0/MB1 Pipelined GPU Embed ColShard P2P Ring:
         //   1. Gather+Ring MB0 [0..m0) on `stream` (50% fewer bytes -> starts L0 Attn(MB0) 2x sooner!)
         //   2. Launch Gather+Ring MB1 [m0..mu) on idle `tbo.p2p_stream` overlapped behind L0 Attn(MB0)!
         let mut col_offs = [0i32; WORLD_SIZE];
@@ -1300,8 +1315,6 @@ unsafe fn emit_yoco_tbo_layers(
     let mut ffn_sink_ready = [false, false];
     let mut mb0_ffn_in_flight = false;
     let mut mb1_ffn_in_flight = false;
-    let mut p2p_has_work = false;
-    let mut need_p2p_wait_ag = false;
     let mut cached_kv_src: i32 = -1;
     let mut persist_kv_src: i32 = -1;
     let mut persist_n_blks: i32 = 0;
@@ -1311,12 +1324,12 @@ unsafe fn emit_yoco_tbo_layers(
     } else {
         0
     };
-    // Strictly 2 streams (stream + p2p_stream) during TBO!
-    let _ = (side_cublas, side_stream, ev_join);
+    // Strictly 2 streams (stream + p2p_stream) during TBO (`side_cublas` serves `p2p_stream`).
+    let _ = (side_stream, ev_join);
 
     macro_rules! pmark { ($tag:expr) => { if let Some(ref mut p) = prof { p.mark($tag); } }; }
 
-    let emit_attn_mb = |lid: usize, k: usize, h4_ptr: *mut u16, pre_ready: bool, p2p_busy: bool, wait_ag_flag: &mut bool, c_kv_src: &mut i32, p_kv_src: &mut i32, p_n_blks: &mut i32, prof_opt: &mut Option<&mut OpProfiler>| {
+    let emit_attn_mb = |lid: usize, k: usize, h4_ptr: *mut u16, pre_ready: bool, c_kv_src: &mut i32, p_kv_src: &mut i32, p_n_blks: &mut i32, prof_opt: &mut Option<&mut OpProfiler>| {
         let lw = &w.layers[lid];
         let ratio = tc.compress_ratios[lid] as i32;
         let kv_src_idx = cfg.kv_src_idx(lid);
@@ -1529,7 +1542,7 @@ unsafe fn emit_yoco_tbo_layers(
                 let use_cand_mask = if lid > tc.candidate_source_layer_id { 1 } else { 0 };
                 let kv_cap = if kv_src_idx < 3 { (s.max_comp_len >> 1) as i32 } else { s.max_comp_len as i32 };
                 let c_len_max = (((batch_max_pos + 1) / ratio.max(1)).min(kv_cap) + 64).min(kv_cap);
-                // MoNaiZi v15.0: Full 4x TP4 Indexer Sharding for ALL batch_max_pos >= 1024 (INCLUDING is_cand_src == 1!)
+                // Full 4x TP4 Indexer Sharding for ALL batch_max_pos >= 1024 (INCLUDING is_cand_src == 1!)
                 // Uses disjoint upper half (+12 MiB) of 26 MiB s1_bufs_0/1 -> ZERO conflict with TBO p2p_stream!
                 let shard_idx = mk >= 512 && batch_max_pos >= 1024;
                 if shard_idx {
@@ -1559,7 +1572,6 @@ unsafe fn emit_yoco_tbo_layers(
                             "tbo_idx_topk_sharded",
                         );
                     }
-                    let _ = (p2p_busy, wait_ag_flag);
                     let ag_rc = if c_len_max < 65535 {
                         mz_p2p_allgather_u16_idx(
                             rank, p2p.s1_bufs_0.as_ptr(), p2p.s1_bufs_1.as_ptr(),
@@ -1680,8 +1692,8 @@ unsafe fn emit_yoco_tbo_layers(
             (std::ptr::null(), 0)
         };
         // Persistent comp_kv_bf16 cache:
-        //   - c_len <= 17,500 (<= 35K ctx): upper d_deq_scratch (+39M u16 = 78..96 MB)
-        //   - 17,500 < c_len <= cand_bf16_cap (35K..168K ctx on L2..L19!): idle d_cand_blocks (~82 MiB, 0 extra VRAM!)
+        //   c_len <= 17,500 (<= 35K ctx): upper d_deq_scratch (+39M u16 = 78..96 MB)
+        //   17,500 < c_len <= cand_bf16_cap (35K..168K ctx on L2..L19!): idle d_cand_blocks (~82 MiB, 0 extra VRAM!)
         //     Eliminates 17x redundant comp_kv dequants & Host-UVA PCIe reads per chunk at 64K-128K!
         let cand_bf16_cap = ((s.max_m * tc.candidate_topk_blocks.max(1) * 4) / (head_dim_u * 2)) as i32;
         let use_cand_bf16_persist = lid < tc.candidate_source_layer_id
@@ -1773,7 +1785,7 @@ unsafe fn emit_yoco_tbo_layers(
         let d_x = s.d_x_norm.add(off * h_u);
         let sh_inter = lw.ni_local;
 
-        // MoNaiZi v17.1: Zero side_stream during TBO (eliminates GA100 3-stream P2P contention cliff, -200 ms/31K!).
+        // Zero side_stream during TBO (eliminates GA100 3-stream P2P contention cliff, -200 ms/31K!).
         // Shared MoE + Exact Top-6 Router + MXFP4 MoE run sequentially on `stream` while `p2p_stream` flies uncontended!
         cuda_check(
             mz_fp8_shared_w1w3_swiglu_bf16(
@@ -1910,7 +1922,7 @@ unsafe fn emit_yoco_tbo_layers(
     for lid in 0..20usize {
         let lw = &w.layers[lid];
 
-        // ---- 0. Async Engram H2D & L1/L14 Engram (overlaps Engram(MB0) behind prev P2P_FFN(MB1)!) ----
+        // --- 0. Async Engram H2D & L1/L14 Engram (overlaps Engram(MB0) behind prev P2P_FFN(MB1)!) ----
         if use_engram {
             if lid == 2 {
                 if let Some(ectx) = async_eng {
@@ -1947,7 +1959,7 @@ unsafe fn emit_yoco_tbo_layers(
                         } else if let Some(l1_ready) = ectx.l1_ready {
                             let _ = cudaStreamQuery(stream);
                             wait_ready(l1_ready);
-                            // MoNaiZi v18.0: Split L1 H2D into MB0 -> signal -> MB1 so MB0 Engram GPU compute overlaps MB1 PCIe DMA!
+                            // Split L1 H2D into MB0 -> signal -> MB1 so MB0 Engram GPU compute overlaps MB1 PCIe DMA!
                             cuda_check(
                                 cudaMemcpyAsync(s.d_engram_raw_w[0] as *mut c_void, ectx.staging.h_eng_w[0] as *const c_void, m0 * 6144, CUDA_MEMCPY_HOST_TO_DEVICE, ectx.copy_stream),
                                 "tbo_h2d engram L1 mb0 w",
@@ -1980,11 +1992,11 @@ unsafe fn emit_yoco_tbo_layers(
                     }
                 }
                 let raw_buf_idx = if e_idx == 1 && async_eng.and_then(|e| e.l14_ready).is_some() { 0 } else { e_idx };
-                // MoNaiZi v17.1: Overlap Engram(MB0) BEFORE draining prev P2P_FFN(MB1)!
+                // Overlap Engram(MB0) BEFORE draining prev P2P_FFN(MB1)!
                 // 100% disjoint scratch:
-                //   - tbo_eng_in = tbo_moe_accum[0] (attn_moe_union + half_moe_accum) vs P2P reading tbo_moe_accum[1] (offset 0)
-                //   - s.d_engram_kv = engram_idx_union[0..2*half_bf16) vs P2P writing tbo_sub_out[1] (3*half_bf16)
-                //   - mz_p2p_allgather_f32_4rank uses s2_bufs_1 / f2_ptrs+52 / d_seq+52 vs P2P s1_bufs / f1_ptrs+32..45 / d_seq+32!
+                //   tbo_eng_in = tbo_moe_accum[0] (attn_moe_union + half_moe_accum) vs P2P reading tbo_moe_accum[1] (offset 0)
+                //   s.d_engram_kv = engram_idx_union[0..2*half_bf16) vs P2P writing tbo_sub_out[1] (3*half_bf16)
+                //   mz_p2p_allgather_f32_4rank uses s2_bufs_1 / f2_ptrs+52 / d_seq+52 vs P2P s1_bufs / f1_ptrs+32..45 / d_seq+32!
                 let run_engram_mb = |ek: usize, eng_in_ptr: *mut u16, h4_ptr: *mut u16| {
                     let eoff = mb_off[ek];
                     let emk = mb_len[ek];
@@ -2143,7 +2155,6 @@ unsafe fn emit_yoco_tbo_layers(
                         cuda_check(cudaStreamWaitEvent(stream, tbo.ev_out[1], 0), "tbo_sp4_eng_wait_f1");
                         mb1_ffn_in_flight = false;
                     }
-                    p2p_has_work = false;
                     run_engram_mb(0, s.d_engram_in, h4_cur[0]);
                     run_engram_mb(1, s.d_engram_in, h4_cur[1]);
                     pre_norm_ready = [true, true];
@@ -2158,13 +2169,11 @@ unsafe fn emit_yoco_tbo_layers(
                         cached_kv_src = -1;
                         run_engram_mb(0, tbo_moe_accum[0] as *mut u16, h4_cur[0]);
                         finish_mb1_prev_ffn(lid - 1, None, false, &mut h4_cur, &mut h4_free, &mut pre_norm_ready, &mut sqrsum_valid, &mut attn_sink_ready, &mut ffn_sink_ready, &mut mb1_ffn_in_flight);
-                        p2p_has_work = false;
                         pmark!("tbo_mhc_wait_f1");
                         run_engram_mb(1, s.d_engram_in, h4_cur[1]);
                     } else {
                         cached_kv_src = -1;
                         finish_mb1_prev_ffn(lid - 1, None, false, &mut h4_cur, &mut h4_free, &mut pre_norm_ready, &mut sqrsum_valid, &mut attn_sink_ready, &mut ffn_sink_ready, &mut mb1_ffn_in_flight);
-                        p2p_has_work = false;
                         pmark!("tbo_mhc_wait_f1");
                         run_engram_mb(0, s.d_engram_in, h4_cur[0]);
                         run_engram_mb(1, s.d_engram_in, h4_cur[1]);
@@ -2179,16 +2188,16 @@ unsafe fn emit_yoco_tbo_layers(
 
         if sp4 {
             // =========================================================================
-            // MoNaiZi Phase 2 SP4 TBO: RS -> M/4 mHC/Norm on p2p_stream -> Exact-BF16 AG
-            //   - 0 exposed mHC kernels on `stream` across all 20 layers!
-            //   - 0-ULP Exact-BF16 x_norm AllGather + 4x smaller h4 pool (+435 MiB GPU1)!
+            // SP4 TBO: RS -> M/4 mHC/Norm on p2p_stream -> Exact-BF16 AG
+            //   0 exposed mHC kernels on `stream` across all 20 layers!
+            //   0-ULP Exact-BF16 x_norm AllGather + 4x smaller h4 pool (+435 MiB GPU1)!
             // =========================================================================
             // Phase 1: Attn(MB0) on `stream` || FFN(MB1, lid-1) RS+mHC+AG on `p2p_stream`
             if mb0_ffn_in_flight {
                 cuda_check(cudaStreamWaitEvent(stream, tbo.ev_out[0], 0), "tbo_sp4_wait_f0");
                 mb0_ffn_in_flight = false;
             }
-            emit_attn_mb(lid, 0, h4_cur[0], true, p2p_has_work, &mut need_p2p_wait_ag, &mut cached_kv_src, &mut persist_kv_src, &mut persist_n_blks, &mut prof);
+            emit_attn_mb(lid, 0, h4_cur[0], true, &mut cached_kv_src, &mut persist_kv_src, &mut persist_n_blks, &mut prof);
             cuda_check(cudaEventRecord(tbo.ev_in[0], stream), "tbo_sp4_rec_a0_in");
             cuda_check(cudaStreamWaitEvent(tbo.p2p_stream, tbo.ev_in[0], 0), "tbo_sp4_wait_a0_in");
             {
@@ -2206,7 +2215,7 @@ unsafe fn emit_yoco_tbo_layers(
                 );
                 cuda_check(
                     mz_mhc_post_combine_pre_rmsnorm_sinkhorn_bf16(
-                        cublas,
+                        side_cublas,
                         h4_cur[0] as *const c_void, rs_out_q[0] as *const c_void,
                         s.d_post_mix.add(off * tc.hc_mult), s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
                         s.d_attn_pre.add(off * tc.hc_mult), lw.ffn_norm as *const c_void,
@@ -2231,7 +2240,6 @@ unsafe fn emit_yoco_tbo_layers(
             }
             cuda_check(cudaEventRecord(tbo.ev_out[0], tbo.p2p_stream), "tbo_sp4_rec_a0_out");
             cuda_check(cudaEventRecord(tbo.ev_p2p_last, tbo.p2p_stream), "tbo_sp4_rec_last_a0");
-            p2p_has_work = true;
 
             // Phase 2: Attn(MB1) on `stream` || Attn(MB0) RS+mHC+AG on `p2p_stream`
             if lid == 0 && pipe_gpu_embed {
@@ -2242,7 +2250,7 @@ unsafe fn emit_yoco_tbo_layers(
                 cuda_check(cudaStreamWaitEvent(stream, tbo.ev_out[1], 0), "tbo_sp4_wait_f1");
                 mb1_ffn_in_flight = false;
             }
-            emit_attn_mb(lid, 1, h4_cur[1], true, p2p_has_work, &mut need_p2p_wait_ag, &mut cached_kv_src, &mut persist_kv_src, &mut persist_n_blks, &mut prof);
+            emit_attn_mb(lid, 1, h4_cur[1], true, &mut cached_kv_src, &mut persist_kv_src, &mut persist_n_blks, &mut prof);
             cuda_check(cudaEventRecord(tbo.ev_in[1], stream), "tbo_sp4_rec_a1_in");
             cuda_check(cudaStreamWaitEvent(tbo.p2p_stream, tbo.ev_in[1], 0), "tbo_sp4_wait_a1_in");
             {
@@ -2260,7 +2268,7 @@ unsafe fn emit_yoco_tbo_layers(
                 );
                 cuda_check(
                     mz_mhc_post_combine_pre_rmsnorm_sinkhorn_bf16(
-                        cublas,
+                        side_cublas,
                         h4_cur[1] as *const c_void, rs_out_q[1] as *const c_void,
                         s.d_post_mix.add(off * tc.hc_mult), s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
                         s.d_attn_pre.add(off * tc.hc_mult), lw.ffn_norm as *const c_void,
@@ -2310,7 +2318,7 @@ unsafe fn emit_yoco_tbo_layers(
                     let nlw = &w.layers[next_lid];
                     cuda_check(
                         mz_mhc_post_combine_pre_rmsnorm_sinkhorn_bf16(
-                            cublas,
+                            side_cublas,
                             h4_cur[0] as *const c_void, rs_out_q[0] as *const c_void,
                             s.d_post_mix.add(off * tc.hc_mult), s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
                             s.d_pre_mix.add(off * tc.hc_mult), nlw.attn_norm as *const c_void,
@@ -2409,7 +2417,7 @@ unsafe fn emit_yoco_tbo_layers(
                     let nlw = &w.layers[next_lid];
                     cuda_check(
                         mz_mhc_post_combine_pre_rmsnorm_sinkhorn_bf16(
-                            cublas,
+                            side_cublas,
                             h4_cur[1] as *const c_void, rs_out_q[1] as *const c_void,
                             s.d_post_mix.add(off * tc.hc_mult), s.d_comb_mix.add(off * tc.hc_mult * tc.hc_mult),
                             s.d_pre_mix.add(off * tc.hc_mult), nlw.attn_norm as *const c_void,
@@ -2467,15 +2475,11 @@ unsafe fn emit_yoco_tbo_layers(
             continue;
         }
 
-        // ---- Phase 1: Attn(MB0) on `stream` || P2P_FFN(MB1, lid-1) on `p2p_stream` ----
-        emit_attn_mb(lid, 0, h4_cur[0], pre_norm_ready[0], p2p_has_work, &mut need_p2p_wait_ag, &mut cached_kv_src, &mut persist_kv_src, &mut persist_n_blks, &mut prof);
+        // --- Phase 1: Attn(MB0) on `stream` || P2P_FFN(MB1, lid-1) on `p2p_stream` ----
+        emit_attn_mb(lid, 0, h4_cur[0], pre_norm_ready[0], &mut cached_kv_src, &mut persist_kv_src, &mut persist_n_blks, &mut prof);
         pre_norm_ready[0] = false;
         cuda_check(cudaEventRecord(tbo.ev_in[0], stream), "tbo_rec_attn0_in");
         cuda_check(cudaStreamWaitEvent(tbo.p2p_stream, tbo.ev_in[0], 0), "tbo_wait_attn0_in");
-        if need_p2p_wait_ag {
-            cuda_check(cudaStreamWaitEvent(tbo.p2p_stream, tbo.ev_stream_ag, 0), "tbo_p2p_wait_ag0");
-            need_p2p_wait_ag = false;
-        }
         cuda_check(
             mz_p2p_allreduce_v3_bf16(
                 rank, tbo_attn_partial[0] as *const c_void,
@@ -2489,9 +2493,8 @@ unsafe fn emit_yoco_tbo_layers(
         );
         cuda_check(cudaEventRecord(tbo.ev_out[0], tbo.p2p_stream), "tbo_rec_attn0_out");
         cuda_check(cudaEventRecord(tbo.ev_p2p_last, tbo.p2p_stream), "tbo_rec_last_a0");
-        p2p_has_work = true;
 
-        // ---- Phase 2: Fused Finish prev FFN(MB1) + Attn(MB1) on `stream` || P2P_Attn(MB0) on `p2p_stream` ----
+        // --- Phase 2: Fused Finish prev FFN(MB1) + Attn(MB1) on `stream` || P2P_Attn(MB0) on `p2p_stream` ----
         if lid == 0 && pipe_gpu_embed {
             cuda_check(cudaStreamWaitEvent(stream, tbo.ev_out[1], 0), "tbo_wait_emb1_done");
             cuda_check(
@@ -2511,14 +2514,10 @@ unsafe fn emit_yoco_tbo_layers(
             finish_mb1_prev_ffn(lid - 1, Some(lid), false, &mut h4_cur, &mut h4_free, &mut pre_norm_ready, &mut sqrsum_valid, &mut attn_sink_ready, &mut ffn_sink_ready, &mut mb1_ffn_in_flight);
             pmark!("tbo_mhc_wait_f1");
         }
-        emit_attn_mb(lid, 1, h4_cur[1], pre_norm_ready[1], p2p_has_work, &mut need_p2p_wait_ag, &mut cached_kv_src, &mut persist_kv_src, &mut persist_n_blks, &mut prof);
+        emit_attn_mb(lid, 1, h4_cur[1], pre_norm_ready[1], &mut cached_kv_src, &mut persist_kv_src, &mut persist_n_blks, &mut prof);
         pre_norm_ready[1] = false;
         cuda_check(cudaEventRecord(tbo.ev_in[1], stream), "tbo_rec_attn1_in");
         cuda_check(cudaStreamWaitEvent(tbo.p2p_stream, tbo.ev_in[1], 0), "tbo_wait_attn1_in");
-        if need_p2p_wait_ag {
-            cuda_check(cudaStreamWaitEvent(tbo.p2p_stream, tbo.ev_stream_ag, 0), "tbo_p2p_wait_ag1");
-            need_p2p_wait_ag = false;
-        }
         cuda_check(
             mz_p2p_allreduce_v3_bf16(
                 rank, tbo_attn_partial[1] as *const c_void,
@@ -2533,7 +2532,7 @@ unsafe fn emit_yoco_tbo_layers(
         cuda_check(cudaEventRecord(tbo.ev_out[1], tbo.p2p_stream), "tbo_rec_attn1_out");
         cuda_check(cudaEventRecord(tbo.ev_p2p_last, tbo.p2p_stream), "tbo_rec_last_a1");
 
-        // ---- Phase 3: Fused Finish Attn(MB0) + MoE(MB0) on `stream` || P2P_Attn(MB1) on `p2p_stream` ----
+        // --- Phase 3: Fused Finish Attn(MB0) + MoE(MB0) on `stream` || P2P_Attn(MB1) on `p2p_stream` ----
         {
             let off = mb_off[0];
             let mk = mb_len[0] as i32;
@@ -2589,7 +2588,7 @@ unsafe fn emit_yoco_tbo_layers(
         cuda_check(cudaEventRecord(tbo.ev_out[0], tbo.p2p_stream), "tbo_rec_ffn0_out");
         cuda_check(cudaEventRecord(tbo.ev_p2p_last, tbo.p2p_stream), "tbo_rec_last_f0");
 
-        // MoNaiZi v25.0: Overlap full L1 Engram H2D (66 MB) on copy_stream behind L0 Phase 4 (MoE MB1 + P2P ~8 ms)!
+        // Overlap full L1 Engram H2D (66 MB) on copy_stream behind L0 Phase 4 (MoE MB1 + P2P ~8 ms)!
         // L0 Phases 1..3 (~15 ms GPU compute) already hid CPU gather; eliminates ~2 ms/chk L1 H2D wait (-6 ms/31K)!
         if lid == 0 && use_engram && !l1_h2d_issued {
             if let Some(ectx) = async_eng {
@@ -2610,7 +2609,7 @@ unsafe fn emit_yoco_tbo_layers(
             }
         }
 
-        // ---- Phase 4: Fused Finish Attn(MB1) + MoE(MB1) on `stream` || P2P_FFN(MB0) on `p2p_stream` ----
+        // --- Phase 4: Fused Finish Attn(MB1) + MoE(MB1) on `stream` || P2P_FFN(MB0) on `p2p_stream` ----
         {
             let off = mb_off[1];
             let mk = mb_len[1] as i32;
@@ -2706,7 +2705,7 @@ unsafe fn emit_yoco_tbo_layers(
                 pre_norm_ready[0] = true;
                 attn_sink_ready[0] = true;
             } else if next_lid == 20 {
-                // MoNaiZi v17.2 Win F: Fuse L20 attn_norm for MB0 right here so L20(MB0) launches immediately behind P2P_FFN(MB1, L19)!
+                // Win F: Fuse L20 attn_norm for MB0 right here so L20(MB0) launches immediately behind P2P_FFN(MB1, L19)!
                 let nlw = &w.layers[20];
                 cuda_check(
                     mz_mhc_post_combine_pre_rmsnorm_bf16(
@@ -2739,7 +2738,7 @@ unsafe fn emit_yoco_tbo_layers(
         }
     }
 
-    // MoNaiZi v17.2 Win F: Zero-Repack Overlapped L20!
+    // Win F: Zero-Repack Overlapped L20!
     //   1. Launch L20 KV/Index prefix for MB0 on `stream` WHILE P2P_FFN(MB1, L19) is STILL flying on `tbo.p2p_stream`!
     //      (100% disjoint from Union A/B and P2P buffers!)
     //   2. Drain P2P_FFN(MB1, L19) fused with L20.attn_norm -> s.d_x_norm[m0..mu) + h4_cur[1].
@@ -3136,7 +3135,7 @@ fn emit_40_layers_and_head(
         let mut pre_norm_ready = false;
         let mut sqrsum_valid = true;
         macro_rules! pmark { ($tag:expr) => { if let Some(ref mut p) = prof { p.mark($tag); } }; }
-        // MoNaiZi v9.0 Zero-Extra-VRAM TBO: overlap P2P AllReduce DMA behind SM compute across YOCO L0..L19!
+        // Zero-Extra-VRAM TBO: overlap P2P AllReduce DMA behind SM compute across YOCO L0..L19!
         static NO_TBO_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let no_tbo = *NO_TBO_FLAG.get_or_init(|| std::env::var("MONAIZI_NO_TBO").map(|v| v == "1").unwrap_or(false));
         let mut start_lid = 0usize;
@@ -3186,7 +3185,7 @@ fn emit_40_layers_and_head(
                             sqrsum_valid = true;
                         }
                         TboExit::FusedTail { h4_cur: ht, tail_mu } => {
-                            // MoNaiZi v25.2: Drain L0..L20_slice BEFORE enqueuing L20..39 (+1,100 kernels + side_stream)!
+                            // Drain L0..L20_slice BEFORE enqueuing L20..39 (+1,100 kernels + side_stream)!
                             // Prevents GA100 GPFIFO / launch-queue saturation from starving tbo.p2p_stream during L0..L19 (-21..-27 ms!).
                             cuda_check(cudaStreamSynchronize(stream), "tbo_fused_tail_drain_before_l20");
                             h4_cur = ht;
@@ -3251,7 +3250,7 @@ fn emit_40_layers_and_head(
             let d_lora_cur = s.d_lora_rows.add(ced_meta_off);
             let d_cand_cur = s.d_cand_blocks.add(ced_meta_off * tc.candidate_topk_blocks);
 
-            // ---- 0. Engram conditional memory (layers 1 and 14) + v7.4 Async L1/L14 Overlap ----
+            // --- 0. Engram conditional memory (layers 1 and 14) + Async L1/L14 Overlap ----
             if use_engram {
                 if lid == 2 {
                     if let Some(ectx) = async_eng {
@@ -3350,7 +3349,7 @@ fn emit_40_layers_and_head(
                 }
             }
 
-            // ---- 0a. YOCO Layer 20 Fast-Exit OR Fused Single-Pass YOCO->Tail Slice! ----
+            // --- 0a. YOCO Layer 20 Fast-Exit OR Fused Single-Pass YOCO->Tail Slice! ----
             // During yoco_encoder_only: produce win_ring[20] + comp_kv[3] + index_k[3] and EXIT!
             // During yoco_tail_slice > 0: produce win_ring[20] for [0..M-tail), comp_kv[3] + index_k[3]
             // for ALL M tokens, then GPU-slice the final `tail` rows in-place (~15 us!) and finish L20..39
@@ -3542,7 +3541,7 @@ fn emit_40_layers_and_head(
                 pmark!("yoco_l20_slice");
             }
 
-            // ---- 0b. Capture DSpark 4-stream mHC mean taps before layers 37, 38, 39 ----
+            // --- 0b. Capture DSpark 4-stream mHC mean taps before layers 37, 38, 39 ----
             if has_dspark && lid >= 37 && lid <= 39 {
                 let tap_cap = s.max_m.min(1024);
                 let tap_mu = if ced_active && mu > tc.sliding_window {
@@ -3561,7 +3560,7 @@ fn emit_40_layers_and_head(
                 );
             }
 
-            // ---- 1. Attention sub-block (mHC Sinkhorn overlapped strictly beside P2P with 104 idle SMs!) ----
+            // --- 1. Attention sub-block (mHC Sinkhorn overlapped strictly beside P2P with 104 idle SMs!) ----
             if !l20_fused_tail && !pre_norm_ready {
                 cuda_check(
                     mz_mhc_pre_collapse_rmsnorm_bf16(
@@ -3665,7 +3664,7 @@ fn emit_40_layers_and_head(
                 cuda_check(mz_act_quant_dequant_fp8_bf16(s.d_qr as *mut c_void, m, tc.q_lora_rank as i32, stream), "qr fp8");
             }
             pmark!("q_norm");
-            // MoNaiZi v11.0 Exact Short-Context Indexer Bypass:
+            // Exact Short-Context Indexer Bypass:
             // When batch_max_pos + 1 < index_topk (2048), c_len <= index_topk on ALL layers (both ratio=1 & ratio=2),
             // so the indexer mathematically selects [0..c_len) identically! Skip idx.wq_b + idx.rope_q + q_fp4 + weights_proj + topk
             // while keeping is_kv_src index_k & comp_kv commits 100% active for seamless growth to 128K!
@@ -3824,7 +3823,7 @@ fn emit_40_layers_and_head(
                         let kv_cap = if kv_src_idx < 3 { (s.max_comp_len >> 1) as i32 } else { s.max_comp_len as i32 };
                         let c_len_max = (((batch_max_pos + 1) / ratio.max(1)).min(kv_cap) + 64).min(kv_cap);
                         let cand_k = tc.candidate_topk_blocks;
-                        // MoNaiZi v17.2 Win H: 4x TP4 Indexer Sharding for L20..36 tail (m >= 64, ctx >= 8K) using u16 AG!
+                        // Win H: 4x TP4 Indexer Sharding for L20..36 tail (m >= 64, ctx >= 8K) using u16 AG!
                         let shard_idx = !in_graph && m >= 64 && batch_max_pos >= 8192 && ((m + 3) / 4) * 4 <= s.max_m as i32;
                         if shard_idx {
                             let q_rows = (m + 3) / 4;
@@ -3943,7 +3942,7 @@ fn emit_40_layers_and_head(
             } else {
                 0
             };
-            // MoNaiZi v18.0: For M==128 (L20..39 fused tail!), d_deq_scratch uses [0..27.21M) u16 (< 60 MB),
+            // For M==128 (L20..39 fused tail!), d_deq_scratch uses [0..27.21M) u16 (< 60 MB),
             // leaving [60..96 MB) (+30M..48M u16 = 18M u16 >= 16.78M) free to cache up to 32,768 comp_kv_bf16 vectors ONCE across all 20 decoder layers!
             let persist_cap = if m <= 128 && start_lid >= 20 { 32768 } else { 17500 };
             let ctx_bucket = if !in_graph && m >= 128 && ratio > 0 && eff_single_slot >= 0 && single_c_len > 0 && single_c_len <= persist_cap {
@@ -3992,7 +3991,7 @@ fn emit_40_layers_and_head(
                 );
             }
 
-            // MoNaiZi v12.0: Fork mHC Attn Sinkhorn-20 BEFORE wo_a+wo_b so mix weights are 100% READY
+            // Fork mHC Attn Sinkhorn-20 BEFORE wo_a+wo_b so mix weights are 100% READY
             // before Fused P2P-mHC (eliminates d_sub_out HBM round-trip + hides 75% res_h4/out_h4 behind PCIe AG!)
             let fuse_p2p_mhc = m >= 1 && m <= 192;
             if fuse_p2p_mhc {
@@ -4100,7 +4099,7 @@ fn emit_40_layers_and_head(
                 cuda_check(cudaStreamWaitEvent(stream, ev_join, 0), "wait_join attn_mhc");
                 pmark!("p2p_attn_plus_mhc");
 
-                // v12.0 Zero-SMEM 640-Thread Fused Attn mHC Post-Combine + FFN Pre-Collapse RMSNorm + h4_sqrsum!
+                // Zero-SMEM 640-Thread Fused Attn mHC Post-Combine + FFN Pre-Collapse RMSNorm + h4_sqrsum!
                 cuda_check(
                     mz_mhc_post_combine_pre_rmsnorm_bf16(
                         h4_cur as *const c_void, s.d_sub_out as *const c_void,
@@ -4116,11 +4115,11 @@ fn emit_40_layers_and_head(
                 std::mem::swap(&mut h4_cur, &mut h4_nxt);
             }
 
-            // ---- 2. MoE FFN sub-block ----
-            // MoNaiZi v12.0 Split-Phase Shared-MoE Overlap (!exact && M <= 192):
+            // --- 2. MoE FFN sub-block ----
+            // Split-Phase Shared-MoE Overlap (!exact && M <= 192):
             //   side_stream: shared_w1w3 + shared_w2 (d_deq_scratch+20M -> d_moe_accum_f32)
             //   main_stream: Router + det_align + prescale + mxfp4_W1W3 (d_deq_scratch[0..20M) -> d_moe_mid)
-            //   -> 100% DISJOINT, ZERO RACES, HIDES 100% OF SHARED EXPERTS BEHIND ROUTER + MXFP4 W1W3!
+            //   > 100% DISJOINT, ZERO RACES, HIDES 100% OF SHARED EXPERTS BEHIND ROUTER + MXFP4 W1W3!
             let sh_inter = lw.ni_local;
             let next_lid = lid + 1;
             let can_fuse_next_attn = next_lid < num_run_layers
@@ -4318,9 +4317,7 @@ fn emit_40_layers_and_head(
                     }
                 }
             } else {
-                // Prefill (M > 192) or exact=1 path: full 40M d_deq_scratch for cuBLAS fused shared_w1w3 (no concurrent prealign!)
-                let side_prealign = false;
-                let side_prescale = false;
+                // Prefill (M > 192) or exact=1 path: full d_deq_scratch for cuBLAS fused shared_w1w3
                 cuda_check(cudaEventRecord(ev_fork, stream), "ev_fork router");
                 cuda_check(cudaStreamWaitEvent(side_stream, ev_fork, 0), "wait_fork router");
                 cuda_check(
@@ -4332,17 +4329,6 @@ fn emit_40_layers_and_head(
                     ),
                     "moe_router_side",
                 );
-                if side_prealign {
-                    cuda_check(
-                        mz_mxfp4_moe_prealign_prescale(
-                            s.d_x_norm as *const c_void, s.d_topk_ids,
-                            s.d_deq_scratch as *mut c_void, s.d_tok_scratch as *mut c_void,
-                            m, tc.num_experts_per_tok as i32, lw.num_experts,
-                            if side_prescale { 1 } else { 0 }, side_stream,
-                        ),
-                        "moe_prealign_side",
-                    );
-                }
                 cuda_check(cudaEventRecord(ev_join, side_stream), "ev_join router");
 
                 let x_moe = if exact {
@@ -4399,9 +4385,7 @@ fn emit_40_layers_and_head(
                 cuda_check(cudaStreamWaitEvent(stream, ev_join, 0), "wait_join router");
                 pmark!("fp8_shared_w2_plus_router");
 
-                let moe_flags = (if exact { 1 } else { 0 })
-                    | (if side_prealign { 2 } else { 0 })
-                    | (if side_prescale { 4 } else { 0 });
+                let moe_flags = if exact { 1 } else { 0 };
                 cuda_check(
                     mz_mxfp4_moe_tp4_forward(
                         cublas, x_moe, s.d_topk_ids, s.d_topk_wts,
@@ -4490,7 +4474,7 @@ fn emit_40_layers_and_head(
             return;
         }
 
-        // ---- 3. Final Collapse + RMSNorm + TP4 LM Head ----
+        // --- 3. Final Collapse + RMSNorm + TP4 LM Head ----
         cuda_check(
             mz_mhc_pre_collapse_rmsnorm_bf16(
                 h4_cur as *const c_void, s.d_pre_mix, w.final_norm as *const c_void,
@@ -4535,7 +4519,7 @@ fn emit_40_layers_and_head(
             }
             HeadMode::AllRowsArgmax => {
                 assert!(mu <= MAX_HEAD_ROWS);
-                // MoNaiZi v12.0: Bandwidth-Saturated BF16 MMA LM Head + Fused Online Argmax (0 logits HBM round-trip!)
+                // Bandwidth-Saturated BF16 MMA LM Head + Fused Online Argmax (0 logits HBM round-trip!)
                 cuda_check(
                     mz_bf16_lm_head_argmax(
                         cublas, s.d_x_norm as *const c_void, w.head_w as *const c_void,
@@ -4635,7 +4619,7 @@ fn emit_dspark_3layers_and_markov(
         );
 
         for (ml_idx, lw) in dsp.layers.iter().enumerate() {
-            // ---- 1. DSpark Bidirectional Attention (Fused Post-Pre + Zero-Contention mHC beside P2P!) ----
+            // --- 1. DSpark Bidirectional Attention (Fused Post-Pre + Zero-Contention mHC beside P2P!) ----
             if !pre_norm_ready {
                 cuda_check(
                     mz_mhc_pre_collapse_rmsnorm_bf16(
@@ -4846,7 +4830,7 @@ fn emit_dspark_3layers_and_markov(
             };
             let ffn_mu = ffn_m as usize;
 
-            // ---- 2. DSpark MoE FFN (128 experts, top-3, route_scale=1.5) ----
+            // --- 2. DSpark MoE FFN (128 experts, top-3, route_scale=1.5) ----
             let sh_inter = lw.ni_local;
             let next_norm_w = if ml_idx + 1 < dsp.layers.len() {
                 dsp.layers[ml_idx + 1].attn_norm as *const c_void
@@ -4854,10 +4838,10 @@ fn emit_dspark_3layers_and_markov(
                 dsp.final_norm as *const c_void
             };
             if !exact && ffn_m <= 192 {
-                // MoNaiZi v12.4: Disjoint Split-Phase Shared-MoE Overlap + Fused P2P-mHC in 3L DSpark!
+                // Disjoint Split-Phase Shared-MoE Overlap + Fused P2P-mHC in 3L DSpark!
                 //   side_stream: shared_w1w3 + shared_w2 (side_deq = d_deq_scratch + 20M -> d_moe_accum_f32)
                 //   main_stream: Router + mxfp4_W1W3 (d_deq_scratch[0..20M) -> d_moe_mid)
-                //   -> 100% DISJOINT (kills d_deq_scratch race!) + hides shared experts & mHC Sinkhorn!
+                //   > 100% DISJOINT (kills d_deq_scratch race!) + hides shared experts & mHC Sinkhorn!
                 let side_deq = s.d_deq_scratch.add(20_000_000) as *mut c_void;
                 cuda_check(cudaEventRecord(ev_fork, stream), "dsp_ev_fork shared_moe");
                 cuda_check(cudaStreamWaitEvent(side_stream, ev_fork, 0), "dsp_wait_fork shared_moe");
@@ -5071,7 +5055,7 @@ fn emit_dspark_3layers_and_markov(
             }
         }
 
-        // ---- 3. Shared TP4 LM Head (d_x_norm already collapsed + final_norm'd for [B * K, H]!) ----
+        // --- 3. Shared TP4 LM Head (d_x_norm already collapsed + final_norm'd for [B * K, H]!) ----
         let lm_rows = b * k;
         cuda_check(
             mz_bf16_linear(
@@ -5081,7 +5065,7 @@ fn emit_dspark_3layers_and_markov(
             "dspark_lm_head",
         );
 
-        // ---- 4. K-Step Sequential Markov-256 + Coupled Gumbel-Max + 4-GPU P2P Argmax (0 host syncs!) ----
+        // --- 4. K-Step Sequential Markov-256 + Coupled Gumbel-Max + 4-GPU P2P Argmax (0 host syncs!) ----
         for step_j in 0..k {
             cuda_check(
                 mz_dspark_markov_step_p2p_argmax(
@@ -5124,7 +5108,6 @@ fn run_gpu_forward_step(
     ev_join: CudaEvent,
     tbo: &TboCtx,
     copy_stream: CudaStream,
-    ev_embed_done: CudaEvent,
     eng_l1_ev: CudaEvent,
     eng_l14_ev: CudaEvent,
     graphs: &mut HashMap<(i32, bool, bool, u8, HeadMode, bool), (CudaGraphExec, u64)>,
@@ -5139,10 +5122,11 @@ fn run_gpu_forward_step(
     assert!(mu <= s.max_m);
 
     unsafe {
-        // MoNaiZi v11.0 Single-Launch Batched pre-verify SWA-128 KV snapshot (replaces B serial launches!)
+        // Single-launch batched pre-verify SWA-128 KV snapshot
         if !inp.pre_snapshot.is_empty() {
             let n_sn = inp.pre_snapshot.len();
-            let h_meta = s.h_slot_ids.add(1024);
+            assert!(n_sn * 3 <= (s.max_slots * 4).max(256));
+            let h_meta = s.h_rb_meta;
             for (bi, &(slot_id, base_pos, snap_cnt)) in inp.pre_snapshot.iter().enumerate() {
                 *h_meta.add(bi * 3) = slot_id;
                 *h_meta.add(bi * 3 + 1) = base_pos;
@@ -5234,7 +5218,7 @@ fn run_gpu_forward_step(
         );
         let mut pipe_gpu_embed = false;
         if inp.use_gpu_embed && !use_graph && !w.embed_shard.is_null() {
-            // MoNaiZi v17.3: Defer GPU Col-Sharded Exact-BF16 Embed P2P into emit_yoco_tbo_layers
+            // Defer GPU Col-Sharded Exact-BF16 Embed P2P into emit_yoco_tbo_layers
             // so MB1's P2P ring runs in parallel on `tbo.p2p_stream` behind L0 Attn(MB0)!
             cuda_check(
                 cudaMemcpyAsync(s.d_token_ids as *mut c_void, st.h_token_ids as *const c_void, mu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
@@ -5259,11 +5243,7 @@ fn run_gpu_forward_step(
                 "h2d lora_rows",
             );
         }
-        if async_gather {
-            // MoNaiZi v7.4: record ev_embed_done and launch Layer 0 IMMEDIATELY!
-            // Both Engram L1 & L14 CPU gather + PCIe H2D execute asynchronously behind Layer 0 (-15 ms!)
-            cuda_check(cudaEventRecord(ev_embed_done, stream), "rec ev_embed_done");
-        } else if inp.use_engram {
+        if !async_gather && inp.use_engram {
             // Raw FP8 + UE8M0 H2D (half the PCIe traffic vs BF16, dequantized on GPU in 0.03 ms!)
             cuda_check(
                 cudaMemcpyAsync(s.d_engram_raw_w[0] as *mut c_void, st.h_eng_w[0] as *const c_void, mu * 6144, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
@@ -5384,7 +5364,6 @@ fn run_gpu_forward_step(
             let ectx = AsyncEngramCtx {
                 staging: st,
                 copy_stream,
-                ev_embed_done,
                 eng_l1_ev,
                 eng_l14_ev,
                 l1_ready: if async_gather { inp.eng_l1_ready.as_ref() } else { None },
@@ -5698,7 +5677,7 @@ fn run_gpu_dspark_draft(
         std::ptr::copy_nonoverlapping(inp.temps.as_ptr(), h_dsp_temps, bu);
         std::ptr::copy_nonoverlapping(inp.seeds.as_ptr(), h_dsp_seeds, bu);
         std::ptr::copy_nonoverlapping(inp.draft_positions.as_ptr(), h_dsp_pos, m_d);
-        // MoNaiZi v11.0 5x-Less-H2D: copy ONLY [B, H] root token embeddings + GPU-side noise scatter!
+        // 5x-Less-H2D: copy ONLY [B, H] root token embeddings + GPU-side noise scatter!
         std::ptr::copy_nonoverlapping(inp.embed_bf16.as_ptr(), s.h_embed, bu * tc.hidden_size);
         cuda_check(
             cudaMemcpyAsync(s.d_dspark_slot_ids as *mut c_void, h_dsp_slot as *const c_void, bu * 4, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
@@ -5787,7 +5766,7 @@ fn run_gpu_dspark_draft(
 
         let draft_cnt = bu * (inp.k as usize);
         if w.rank == 0 && draft_cnt <= MAX_HEAD_ROWS {
-            // MoNaiZi v12.0: Pinned D2H bounce via s.h_argmax_ids eliminates pageable driver sync stall!
+            // Pinned D2H bounce via s.h_argmax_ids eliminates pageable driver sync stall!
             cuda_check(
                 cudaMemcpyAsync(
                     s.h_argmax_ids as *mut c_void,
@@ -5817,13 +5796,11 @@ fn run_gpu_dspark_draft(
     }
 }
 
-#[allow(dead_code)]
 pub struct DsparkStats {
     pub prefill_tps: f64,
     pub decode_tps: f64,
     pub mean_accept: f64,
     pub steps: usize,
-    pub total_accepted: usize,
     pub mean_draft_ms: f64,
     pub mean_verify_ms: f64,
     pub mean_engram_ms: f64,
@@ -5854,7 +5831,6 @@ pub struct MoNaiZiEngine {
     workers: Vec<thread::JoinHandle<()>>,
 }
 
-#[allow(dead_code)]
 impl MoNaiZiEngine {
     pub fn load(
         model_dir: &Path,
@@ -5931,13 +5907,12 @@ impl MoNaiZiEngine {
         let mut f3_ptrs = [std::ptr::null_mut(); WORLD_SIZE];
         for g in 0..WORLD_SIZE {
             cuda_check(unsafe { cudaSetDevice(g as i32) }, "setDevice p2p");
-            // s1_bufs_0/1: Exact 6-Hop Ring Block-32 INT8 DMA rx buffer (q_elems * 1.0625B -> saves 28 MiB/GPU!)
-            // s3_bufs_0: 0-ULP Exact-BF16 2-Hop Butterfly 3-stage Flags-in-Data (M=1..192 -> 11.25 MiB, 0xFF sentinel!)
-            // s3_bufs_1: Fast-Ring UnidirRing u4 M=1..16 3-stage Flags-in-Data (720 KiB, 0xFF sentinel!)
+            // s1_bufs_0/1: 6-Hop Ring Block-32 INT8 DMA rx buffer + upper half for TP4 indexer AllGather
+            // s2_bufs_0: [0..4096) DSpark argmax + [4096..69632) Pipe-BF2 M=1..2 3-stage Flags-in-Data (0xFF)
+            // s2_bufs_1: 256 KiB (2 stages x 32,768 f32) for 4-rank TP4 Engram gate AllGather
+            // s3_bufs_0: 0-ULP Exact-BF16 2-Hop Butterfly 3-stage Flags-in-Data (M=1..192 -> 11.25 MiB, 0xFF)
             s1_bufs_0[g] = cuda_alloc_zeroed::<u16>(q_packed_u16) as *mut c_void;
             s1_bufs_1[g] = cuda_alloc_zeroed::<u16>(q_packed_u16) as *mut c_void;
-            // s2_bufs_0: [0..4096) DSpark argmax + [4096..69632) v11 Pipe-BF2 u4 M=1..2 3-stage Flags-in-Data (0xFF!)
-            // s2_bufs_1: 256 KiB (2 stages x 32,768 f32) for v12.7 OPT-5 4-rank TP4 Engram gate AllGather!
             s2_bufs_0[g] = cuda_alloc_filled_ff::<u16>(69632) as *mut c_void;
             s2_bufs_1[g] = cuda_alloc_zeroed::<u16>(131072) as *mut c_void;
             s3_bufs_0[g] = cuda_alloc_filled_ff::<u32>(3 * 983_040) as *mut c_void;
@@ -5972,7 +5947,7 @@ impl MoNaiZiEngine {
         let h_emb = cfg.text_config.hidden_size;
         let noise_embed_host = Arc::new(embed_host[noise_t * h_emb..(noise_t + 1) * h_emb].to_vec());
 
-        eprintln!("[MoNaiZi] Spawning 4 parallel Asymmetric TP4 GPU loaders (NI=[608,480,608,608], Vocab=[35328,23808,35072,35072], 1M Hybrid KV={}blks [GPU:{}/{} + 22.75GiB UVA = 26.84M tok!], 2MiB Big-Page Slabs, DSpark={})...", kv_pool.total_blocks, GPU_COMP_BLOCKS, GPU_IK_BLOCKS, has_dspark);
+        eprintln!("[MoNaiZi] Spawning 4 parallel Asymmetric TP4 GPU loaders (NI=[608,480,608,608], Vocab=[35328,23808,35072,35072], 1M Hybrid KV={}blks [GPU:{}/{} + 23.85GiB UVA = 26.84M tok!], 2MiB Big-Page Slabs, DSpark={})...", kv_pool.total_blocks, GPU_COMP_BLOCKS, GPU_IK_BLOCKS, has_dspark);
         let load_barrier = Arc::new(Barrier::new(WORLD_SIZE));
         let mut workers = Vec::with_capacity(WORLD_SIZE);
         for rank in 0..WORLD_SIZE {
@@ -6014,22 +5989,13 @@ impl MoNaiZiEngine {
                     let mut stream: CudaStream = std::ptr::null_mut();
                     let mut side_stream: CudaStream = std::ptr::null_mut();
                     let mut copy_stream: CudaStream = std::ptr::null_mut();
-                    let mut ev_embed_done: CudaEvent = std::ptr::null_mut();
                     let mut eng_l1_ev: CudaEvent = std::ptr::null_mut();
                     let mut eng_l14_ev: CudaEvent = std::ptr::null_mut();
                     let mut ev_fork: CudaEvent = std::ptr::null_mut();
                     let mut ev_join: CudaEvent = std::ptr::null_mut();
                     let mut cublas: CublasHandle = std::ptr::null_mut();
                     let mut side_cublas: CublasHandle = std::ptr::null_mut();
-                    let mut lo_prio: i32 = 0;
-                    let mut hi_prio: i32 = 0;
-                    cuda_check(
-                        unsafe { cudaDeviceGetStreamPriorityRange(&mut lo_prio, &mut hi_prio) },
-                        "cudaDeviceGetStreamPriorityRange",
-                    );
-                    // MoNaiZi v12.7 OPT-1a: Main & side compute streams at normal priority (0) while ONLY
-                    // tbo.p2p_stream gets hi_prio so P2P pack/add/unpack preempts persistent MoE CTAs cleanly!
-                    let _ = (lo_prio, hi_prio);
+                    // Main & side compute streams at normal priority (0); only tbo.p2p_stream gets highest priority.
                     cuda_check(
                         unsafe { cudaStreamCreateWithPriority(&mut stream, 0, 0) },
                         "cudaStreamCreateWithPriority main",
@@ -6039,7 +6005,6 @@ impl MoNaiZiEngine {
                         "cudaStreamCreateWithPriority side",
                     );
                     cuda_check(unsafe { cudaStreamCreateWithFlags(&mut copy_stream, CUDA_STREAM_NON_BLOCKING) }, "cudaStreamCreate copy");
-                    cuda_check(unsafe { cudaEventCreateWithFlags(&mut ev_embed_done, CUDA_EVENT_DISABLE_TIMING) }, "cudaEventCreate embed_done");
                     cuda_check(unsafe { cudaEventCreateWithFlags(&mut eng_l1_ev, CUDA_EVENT_DISABLE_TIMING) }, "cudaEventCreate eng_l1");
                     cuda_check(unsafe { cudaEventCreateWithFlags(&mut eng_l14_ev, CUDA_EVENT_DISABLE_TIMING) }, "cudaEventCreate eng_l14");
                     cuda_check(unsafe { cudaEventCreateWithFlags(&mut ev_fork, CUDA_EVENT_DISABLE_TIMING) }, "cudaEventCreate fork");
@@ -6048,7 +6013,7 @@ impl MoNaiZiEngine {
                     cuda_check(unsafe { cublasCreate_v2(&mut side_cublas) }, "cublasCreate side");
                     let tbo = TboCtx::new();
 
-                    // MoNaiZi v17.3: Pre-load monaizi_norm_mhc_rope & monaizi_csa2_attn CUDA modules at startup (<0.1 MiB VRAM)
+                    // Pre-load monaizi_norm_mhc_rope & monaizi_csa2_attn CUDA modules at startup (<0.1 MiB VRAM)
                     // so CUDA 12 lazy module loading (cuLibraryGetModule) NEVER triggers mid-P2P on request #1!
                     unsafe {
                         cuda_check(
@@ -6113,17 +6078,14 @@ impl MoNaiZiEngine {
                                 Some(WorkerCommand::PostVerifyAndDraft(inp)) => WorkerCommand::PostVerifyAndDraft(Arc::clone(inp)),
                                 Some(WorkerCommand::SnapshotKv { slot_id, base_pos, snap_cnt }) =>
                                     WorkerCommand::SnapshotKv { slot_id: *slot_id, base_pos: *base_pos, snap_cnt: *snap_cnt },
-                                Some(WorkerCommand::SnapshotKvBatch(items)) => WorkerCommand::SnapshotKvBatch(Arc::clone(items)),
                                 Some(WorkerCommand::RollbackKv { slot_id, base_pos, new_len, restore_cnt }) =>
                                     WorkerCommand::RollbackKv { slot_id: *slot_id, base_pos: *base_pos, new_len: *new_len, restore_cnt: *restore_cnt },
-                                Some(WorkerCommand::RollbackKvBatch(items)) => WorkerCommand::RollbackKvBatch(Arc::clone(items)),
                                 Some(WorkerCommand::CloneSlotKv {
-                                    src_slot, dst_slots, prefix_len, include_dspark,
+                                    src_slot, dst_slots, include_dspark,
                                     clone_src_blks, clone_dst_blks, staging,
                                 }) => WorkerCommand::CloneSlotKv {
                                     src_slot: *src_slot,
                                     dst_slots: Arc::clone(dst_slots),
-                                    prefix_len: *prefix_len,
                                     include_dspark: *include_dspark,
                                     clone_src_blks: Arc::clone(clone_src_blks),
                                     clone_dst_blks: Arc::clone(clone_dst_blks),
@@ -6171,14 +6133,14 @@ impl MoNaiZiEngine {
                                     let mut arg_guard = aglobal.lock().unwrap();
                                     run_gpu_forward_step(
                                         &weights, &scratch, &p2p_c, &cfg_c,
-                                        cublas, side_cublas, stream, side_stream, ev_fork, ev_join, &tbo, copy_stream, ev_embed_done, eng_l1_ev, eng_l14_ev, &mut graphs, &mut graph_clock, &inp,
+                                        cublas, side_cublas, stream, side_stream, ev_fork, ev_join, &tbo, copy_stream, eng_l1_ev, eng_l14_ev, &mut graphs, &mut graph_clock, &inp,
                                         &mut shard_guard, &mut arg_guard,
                                     );
                                 } else {
                                     let mut dummy = Vec::new();
                                     run_gpu_forward_step(
                                         &weights, &scratch, &p2p_c, &cfg_c,
-                                        cublas, side_cublas, stream, side_stream, ev_fork, ev_join, &tbo, copy_stream, ev_embed_done, eng_l1_ev, eng_l14_ev, &mut graphs, &mut graph_clock, &inp,
+                                        cublas, side_cublas, stream, side_stream, ev_fork, ev_join, &tbo, copy_stream, eng_l1_ev, eng_l14_ev, &mut graphs, &mut graph_clock, &inp,
                                         &mut shard_guard, &mut dummy,
                                     );
                                 }
@@ -6212,12 +6174,13 @@ impl MoNaiZiEngine {
                                 done_b.wait();
                             }
                             WorkerCommand::PostVerifyAndDraft(inp) => {
-                                // MoNaiZi v11.0 Single-Launch Batched Rollback + SeedDspark + DraftDspark on the SAME GPU stream!
+                                // Single-launch batched rollback + SeedDspark + DraftDspark on the same GPU stream
                                 unsafe {
-                                    let h_meta = scratch.h_slot_ids.add(1024);
+                                    let h_meta = scratch.h_rb_meta;
+                                    let max_rb = ((scratch.max_slots * 4).max(256)) / 4;
                                     let mut n_rb = 0usize;
                                     for &(slot_id, base_pos, new_len, restore_cnt) in &inp.rollback {
-                                        if restore_cnt > 0 {
+                                        if restore_cnt > 0 && n_rb < max_rb {
                                             *h_meta.add(n_rb * 4) = slot_id;
                                             *h_meta.add(n_rb * 4 + 1) = base_pos;
                                             *h_meta.add(n_rb * 4 + 2) = new_len;
@@ -6282,24 +6245,6 @@ impl MoNaiZiEngine {
                                 }
                                 done_b.wait();
                             }
-                            WorkerCommand::SnapshotKvBatch(items) => {
-                                let snap_stride = cfg_c.text_config.num_hidden_layers * MAX_SNAP_SLOTS * cfg_c.text_config.head_dim;
-                                unsafe {
-                                    for &(slot_id, base_pos, snap_cnt) in items.iter() {
-                                        cuda_check(
-                                            mz_spec_win_ring_snapshot_bf16(
-                                                scratch.win_ring as *const c_void,
-                                                scratch.snap_win_ring.add((slot_id as usize) * snap_stride) as *mut c_void,
-                                                slot_id, base_pos, snap_cnt,
-                                                cfg_c.text_config.num_hidden_layers as i32, stream,
-                                            ),
-                                            "spec_win_snap_batch",
-                                        );
-                                    }
-                                    cuda_check(cudaStreamSynchronize(stream), "snap batch sync");
-                                }
-                                done_b.wait();
-                            }
                             WorkerCommand::RollbackKv { slot_id, base_pos, new_len, restore_cnt } => {
                                 let snap_stride = cfg_c.text_config.num_hidden_layers * MAX_SNAP_SLOTS * cfg_c.text_config.head_dim;
                                 unsafe {
@@ -6328,38 +6273,8 @@ impl MoNaiZiEngine {
                                 }
                                 done_b.wait();
                             }
-                            WorkerCommand::RollbackKvBatch(items) => {
-                                let snap_stride = cfg_c.text_config.num_hidden_layers * MAX_SNAP_SLOTS * cfg_c.text_config.head_dim;
-                                unsafe {
-                                    for &(slot_id, base_pos, new_len, restore_cnt) in items.iter() {
-                                        if restore_cnt > 0 {
-                                            cuda_check(
-                                                mz_spec_win_ring_restore_bf16(
-                                                    scratch.snap_win_ring.add((slot_id as usize) * snap_stride) as *const c_void,
-                                                    scratch.win_ring as *mut c_void,
-                                                    slot_id, base_pos, new_len, restore_cnt,
-                                                    cfg_c.text_config.num_hidden_layers as i32, stream,
-                                                ),
-                                                "spec_win_restore_batch",
-                                            );
-                                            cuda_check(
-                                                mz_spec_carry_restore_bf16(
-                                                    scratch.even_ring_ckv as *const c_void,
-                                                    scratch.even_ring_cgate as *const c_void,
-                                                    scratch.carry_ckv as *mut c_void,
-                                                    scratch.carry_cgate as *mut c_void,
-                                                    slot_id, scratch.max_slots as i32, new_len, stream,
-                                                ),
-                                                "spec_carry_restore_batch",
-                                            );
-                                        }
-                                    }
-                                    cuda_check(cudaStreamSynchronize(stream), "rollback batch sync");
-                                }
-                                done_b.wait();
-                            }
                             WorkerCommand::CloneSlotKv {
-                                src_slot, dst_slots, prefix_len: _, include_dspark,
+                                src_slot, dst_slots, include_dspark,
                                 clone_src_blks, clone_dst_blks, staging,
                             } => {
                                 let s_sl = src_slot as usize;
@@ -6502,8 +6417,8 @@ impl MoNaiZiEngine {
                                 slot_id, tokens, full_40l, phys_blocks, out_blob, staging,
                             } => {
                                 // KV cache is 100% identical across all 4 GPUs -> coalesced pinned-DMA D2H from GPU0 ONLY!
-                                // MoNaiZi v25.2: Coalesce contiguous block runs + bounce through pinned staging.h_embed (107 MiB)
-                                // -> replaces 610 synchronous unpinned D2H copies (36..40 ms) with 1 DMA batch (~2.3 ms, 15x faster!).
+                                // Coalesce contiguous block runs + bounce through pinned staging.h_embed (107 MiB)
+                                // > replaces 610 synchronous unpinned D2H copies (36..40 ms) with 1 DMA batch (~2.3 ms, 15x faster!).
                                 if rank == 0 {
                                     let sl = slot_id as usize;
                                     let tc = &cfg_c.text_config;
@@ -7191,7 +7106,6 @@ impl MoNaiZiEngine {
                         cudaEventDestroy(ev_fork);
                         cudaEventDestroy(eng_l14_ev);
                         cudaEventDestroy(eng_l1_ev);
-                        cudaEventDestroy(ev_embed_done);
                         cudaStreamDestroy(side_stream);
                         cudaStreamDestroy(copy_stream);
                         cudaStreamDestroy(stream);
@@ -7302,10 +7216,6 @@ impl MoNaiZiEngine {
         self.kv_pool.release_slot(slot as usize, self.staging.h_kv_block_table);
     }
 
-    pub fn ensure_slot_kv_blocks(&mut self, slot: i32, needed_tokens: usize) -> bool {
-        self.kv_pool.ensure_slot(slot as usize, needed_tokens, self.staging.h_kv_block_table)
-    }
-
     pub fn reset_slot(&mut self, slot: i32) {
         self.kv_pool.release_slot(slot as usize, self.staging.h_kv_block_table);
         self.dispatch(WorkerCommand::ResetSlot(slot));
@@ -7333,7 +7243,7 @@ impl MoNaiZiEngine {
         Ok(next_summary)
     }
 
-    /// MoNaiZi v9.0 Host DDR4 Tier Offload: copies a slot's KV prefix (~11 MiB per 6.4K) from GPU0 -> Host DDR4!
+    /// Host DDR4 Tier Offload: copies a slot's KV prefix (~11 MiB per 6.4K) from GPU0 -> Host DDR4!
     pub fn offload_slot_kv_to_ddr4(&self, slot: i32, tokens: &[i32], full_40l: bool) -> Option<Arc<Ddr4KvBlob>> {
         if tokens.len() < 256 {
             return None;
@@ -7341,7 +7251,7 @@ impl MoNaiZiEngine {
         self.offload_slot_kv_snapshot(slot, tokens, full_40l)
     }
 
-    /// MoNaiZi v12.8 Explicit Snapshot Offload: captures ANY slot (>= 1 token up to 1M!) into lossless `Arc<Ddr4KvBlob>`!
+    /// Explicit Snapshot Offload: captures ANY slot (>= 1 token up to 1M!) into lossless `Arc<Ddr4KvBlob>`!
     pub fn offload_slot_kv_snapshot(&self, slot: i32, tokens: &[i32], full_40l: bool) -> Option<Arc<Ddr4KvBlob>> {
         let plen = tokens.len();
         if plen == 0 {
@@ -7369,7 +7279,7 @@ impl MoNaiZiEngine {
         res
     }
 
-    /// MoNaiZi v9.0 Host DDR4 Tier Hydrate: restores a cached Host DDR4 KV prefix -> all 4 GPUs in ~0.7 ms!
+    /// Host DDR4 Tier Hydrate: restores a cached Host DDR4 KV prefix -> all 4 GPUs in ~0.7 ms!
     pub fn restore_slot_kv_from_ddr4(&mut self, slot: i32, blob: &Arc<Ddr4KvBlob>) -> bool {
         let sl = slot as usize;
         let plen = blob.tokens.len();
@@ -7396,7 +7306,7 @@ impl MoNaiZiEngine {
         true
     }
 
-    /// MoNaiZi v13.2: L0 Zero-Copy CoW Prefix Clone (`page_refcnt`) across all 4 GPUs!
+    /// L0 Zero-Copy CoW Prefix Clone (`page_refcnt`) across all 4 GPUs!
     /// Immutable full prefix blocks are shared at 0 physical blocks / 0 bytes D2D copy;
     /// only <=1 partial tail block per KV source is copied privately -> 16x less HBM2e usage!
     pub fn clone_slot_kv_batch(&mut self, src_slot: i32, dst_slots: &[i32], prefix_len: usize, include_dspark: bool) -> bool {
@@ -7450,35 +7360,12 @@ impl MoNaiZiEngine {
         self.dispatch(WorkerCommand::CloneSlotKv {
             src_slot,
             dst_slots: Arc::new(dst_slots.to_vec()),
-            prefix_len,
             include_dspark,
             clone_src_blks: Arc::new(clone_src_blks),
             clone_dst_blks: Arc::new(clone_dst_blks),
             staging: Arc::clone(&self.staging),
         });
         true
-    }
-
-    pub fn snapshot_kv(&mut self, slot_id: i32, base_pos: i32, snap_cnt: i32) {
-        self.dispatch(WorkerCommand::SnapshotKv { slot_id, base_pos, snap_cnt });
-    }
-
-    pub fn snapshot_kv_batch(&mut self, items: Vec<(i32, i32, i32)>) {
-        if items.is_empty() {
-            return;
-        }
-        self.dispatch(WorkerCommand::SnapshotKvBatch(Arc::new(items)));
-    }
-
-    pub fn rollback_kv(&mut self, slot_id: i32, base_pos: i32, new_len: i32, restore_cnt: i32) {
-        self.dispatch(WorkerCommand::RollbackKv { slot_id, base_pos, new_len, restore_cnt });
-    }
-
-    pub fn rollback_kv_batch(&mut self, items: Vec<(i32, i32, i32, i32)>) {
-        if items.is_empty() {
-            return;
-        }
-        self.dispatch(WorkerCommand::RollbackKvBatch(Arc::new(items)));
     }
 
     pub fn spawn_engram_background_warm(&self) {
@@ -7543,6 +7430,7 @@ impl MoNaiZiEngine {
             if slot_max_need[sl] > 0 {
                 let ok = self.kv_pool.ensure_slot(sl, slot_max_need[sl], self.staging.h_kv_block_table);
                 if !ok {
+                    crate::watchdog::record_fault(crate::watchdog::FatalFaultKind::KvPoolExhausted);
                     eprintln!("[MoNaiZi WARN] Paged KV pool exhausted for slot {} need={} (free={})", sl, slot_max_need[sl], self.kv_pool.free_blocks.len());
                 }
             }
@@ -7605,7 +7493,7 @@ impl MoNaiZiEngine {
 
         let (use_engram, eng_l1_ready, eng_l14_ready) = if let Some(eng) = &self.engram {
             if m >= 256 {
-                // MoNaiZi v7.4 Async Engram L1/L14 Gather: kick GPUs IMMEDIATELY after embed gather!
+                // Async Engram L1/L14 Gather: kick GPUs IMMEDIATELY after embed gather!
                 // Rayon gathers L1 (~3 ms) -> signals l1_ready -> GPUs DMA L1 on copy_stream behind Layer 0 (~23 ms)!
                 let l1_ready = Arc::new((Mutex::new(false), Condvar::new()));
                 let l14_ready = Arc::new((Mutex::new(false), Condvar::new()));
@@ -7704,20 +7592,7 @@ impl MoNaiZiEngine {
         (engram_ms, t_gpu.elapsed().as_secs_f64() * 1000.0)
     }
 
-    /// MoNaiZi v7.3 Fused Single-Pass YOCO-21L -> L20 GPU Tail Slice -> L20..39 + LastLogits!
-    /// Eliminates the entire duplicate 2nd pass (2nd Engram, 2nd H2D, 2nd L0..19) on Cold Prefill (-22 ms, 100% bit-exact!).
-    pub fn forward_fused_yoco_tail_logits(
-        &mut self,
-        slot_ids: &[i32],
-        token_ids: &[i32],
-        positions: &[i32],
-        ctx4_batch: &[[i32; 4]],
-        tail_slice: usize,
-        exact_fp8_act: bool,
-    ) -> (Vec<f32>, f64, f64) {
-        self.forward_fused_yoco_tail_logits_img(slot_ids, token_ids, positions, ctx4_batch, &[], tail_slice, exact_fp8_act)
-    }
-
+    /// Fused single-pass YOCO-21L -> L20 GPU tail slice -> L20..39 + LastLogits.
     pub fn forward_fused_yoco_tail_logits_img(
         &mut self,
         slot_ids: &[i32],
@@ -7782,20 +7657,7 @@ impl MoNaiZiEngine {
         (full_logits, engram_ms, gpu_ms)
     }
 
-    /// Packed Multi-Slot 40L Tail Prefill: packs up to 16 slots' final 128-tok tails into ONE M<=2048 40L pass
-    /// and computes LM Head logits ONLY for the `head_rows.len()` final tokens! (4x faster multi-agent tails!)
-    pub fn forward_selected_rows_logits(
-        &mut self,
-        slot_ids: &[i32],
-        token_ids: &[i32],
-        positions: &[i32],
-        ctx4_batch: &[[i32; 4]],
-        head_rows: &[i32],
-        exact_fp8_act: bool,
-    ) -> (Vec<f32>, f64, f64) {
-        self.forward_selected_rows_logits_img(slot_ids, token_ids, positions, ctx4_batch, &[], head_rows, exact_fp8_act)
-    }
-
+    /// Packed multi-slot 40L tail prefill computing LM head logits only for `head_rows`.
     pub fn forward_selected_rows_logits_img(
         &mut self,
         slot_ids: &[i32],
@@ -7901,7 +7763,7 @@ impl MoNaiZiEngine {
         (full_logits, engram_ms, gpu_ms)
     }
 
-    /// MoNaiZi v13.2: Fused [Pre-Verify SWA Snapshot + 40L CUDA Graph + Local Top-64 Extract]
+    /// Fused [Pre-Verify SWA Snapshot + 40L CUDA Graph + Local Top-64 Extract]
     /// Downloads only `M * 64 * 8 B` per GPU (1,010x less PCIe D2H!) for exact C=32 mixed-temp Gumbel-Max!
     pub fn forward_verify_top64_with_snap(
         &mut self,
@@ -8017,7 +7879,7 @@ impl MoNaiZiEngine {
         let mut base_pos = Vec::with_capacity(b);
         let mut temps = Vec::with_capacity(b);
         let mut draft_positions = Vec::with_capacity(b * blk);
-        // MoNaiZi v11.0 5x-Less-H2D: stage ONLY B root token embeddings; GPU scatters noise_embed!
+        // 5x-Less-H2D: stage ONLY B root token embeddings; GPU scatters noise_embed!
         let mut embed_bf16 = Vec::with_capacity(b * h);
         unsafe { embed_bf16.set_len(b * h); }
         let vocab_max = (tc.vocab_size - 1) as i32;
@@ -8077,17 +7939,8 @@ impl MoNaiZiEngine {
         (guard[..b * k_clamped].to_vec(), dt_ms)
     }
 
-    #[allow(dead_code)]
-    pub fn draft_dspark_batch(
-        &mut self,
-        items: &[DsparkDraftItem],
-        exact_fp8_act: bool,
-    ) -> (Vec<i32>, f64) {
-        self.draft_dspark_batch_k(items, self.cfg.text_config.dspark_block_size, exact_fp8_act)
-    }
-
-    /// MoNaiZi v13.2 Ping-Pong Async Kick: dispatches [Rollback + SeedDspark + Optional Next Draft]
-    /// onto all 4 GPUs immediately so CPU can detokenize, flush SSE, and update SpecMem in parallel!
+    /// Ping-Pong async kick: dispatches [Rollback + SeedDspark + Optional Next Draft]
+    /// onto all 4 GPUs so CPU can detokenize, flush SSE, and update SpecMem in parallel.
     pub fn start_post_verify_and_draft_async(
         &mut self,
         rollback: Vec<(i32, i32, i32, i32)>,
@@ -8206,6 +8059,9 @@ impl MoNaiZiEngine {
         max_new_tokens: usize,
         exact_fp8_act: bool,
     ) -> (Vec<i32>, f64, f64, f64, f64) {
+        if prompt_tokens.is_empty() || max_new_tokens == 0 {
+            return (Vec::new(), 0.0, 0.0, 0.0, 0.0);
+        }
         self.reset_slot(0);
         let pad = self.cfg.pad_token_id;
         let eos = self.cfg.eos_token_id;
@@ -8213,22 +8069,22 @@ impl MoNaiZiEngine {
         let mut all_tokens: Vec<i32> = prompt_tokens.to_vec();
         let prompt_len = all_tokens.len();
 
-        // 1. YOCO 21-layer Encoder-Only Prefill for [0 .. prompt_len - swa), then 40L for tail <= swa!
         let swa = self.cfg.text_config.sliding_window;
         let tail_start = prompt_len.saturating_sub(swa);
+        let max_chunk = if exact_fp8_act && self.max_m > 6400 { (self.max_m + 1) / 2 } else { self.max_m };
         let t_prefill = std::time::Instant::now();
         let mut logits = Vec::new();
         let mut pos = 0usize;
         while pos < prompt_len {
             let (end, yoco_only) = if pos < tail_start {
                 let rem_yoco = tail_start - pos;
-                if rem_yoco <= 192 && prompt_len - pos <= self.max_m {
+                if rem_yoco <= 192 && prompt_len - pos <= max_chunk {
                     (prompt_len, false)
                 } else {
-                    ((pos + self.max_m).min(tail_start), true)
+                    ((pos + max_chunk).min(tail_start), true)
                 }
             } else {
-                ((pos + self.max_m).min(prompt_len), false)
+                ((pos + max_chunk).min(prompt_len), false)
             };
             let chunk_len = end - pos;
             let slot_ids = vec![0i32; chunk_len];
@@ -8315,30 +8171,44 @@ impl MoNaiZiEngine {
         exact_fp8_act: bool,
     ) -> (Vec<i32>, DsparkStats) {
         assert!(self.has_dspark, "Engine was not loaded with DSpark weights!");
+        if prompt_tokens.is_empty() || max_new_tokens == 0 {
+            return (
+                Vec::new(),
+                DsparkStats {
+                    prefill_tps: 0.0,
+                    decode_tps: 0.0,
+                    mean_accept: 0.0,
+                    steps: 0,
+                    mean_draft_ms: 0.0,
+                    mean_verify_ms: 0.0,
+                    mean_engram_ms: 0.0,
+                },
+            );
+        }
         self.reset_slot(0);
         let pad = self.cfg.pad_token_id;
         let eos = self.cfg.eos_token_id;
         let swa = self.cfg.text_config.sliding_window;
         let k_spec = self.cfg.text_config.dspark_block_size; // 5
+        let max_chunk = if exact_fp8_act && self.max_m > 6400 { (self.max_m + 1) / 2 } else { self.max_m };
 
         let mut all_tokens: Vec<i32> = prompt_tokens.to_vec();
         let prompt_len = all_tokens.len();
         let seed_min_pos = prompt_len.saturating_sub(swa);
 
-        // 1. YOCO 21-layer Encoder-Only Prefill for [0 .. prompt_len - swa), then 40L for tail <= swa + Seed DSpark!
         let t_prefill = std::time::Instant::now();
         let mut logits = Vec::new();
         let mut pos = 0usize;
         while pos < prompt_len {
             let (end, yoco_only) = if pos < seed_min_pos {
                 let rem_yoco = seed_min_pos - pos;
-                if rem_yoco <= 192 && prompt_len - pos <= self.max_m {
+                if rem_yoco <= 192 && prompt_len - pos <= max_chunk {
                     (prompt_len, false)
                 } else {
-                    ((pos + self.max_m).min(seed_min_pos), true)
+                    ((pos + max_chunk).min(seed_min_pos), true)
                 }
             } else {
-                ((pos + self.max_m).min(prompt_len), false)
+                ((pos + max_chunk).min(prompt_len), false)
             };
             let chunk_len = end - pos;
             let slot_ids = vec![0i32; chunk_len];
@@ -8521,7 +8391,6 @@ impl MoNaiZiEngine {
             decode_tps,
             mean_accept: tot_accepted as f64 / steps.max(1) as f64,
             steps,
-            total_accepted: tot_accepted,
             mean_draft_ms: tot_draft_ms / denom_s,
             mean_verify_ms: tot_verify_ms / denom_s,
             mean_engram_ms: tot_engram_ms / denom_s,

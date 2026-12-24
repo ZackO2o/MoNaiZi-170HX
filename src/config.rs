@@ -11,7 +11,6 @@ pub struct RopeScaling {
     pub original_max_position_embeddings: usize,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct TextConfig {
     pub vocab_size: usize,
@@ -19,7 +18,6 @@ pub struct TextConfig {
     pub moe_intermediate_size: usize,
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
-    pub num_key_value_heads: usize,
     pub head_dim: usize,
     pub qk_rope_head_dim: usize,
     pub q_lora_rank: usize,
@@ -27,13 +25,10 @@ pub struct TextConfig {
     pub o_groups: usize,
     pub swiglu_limit: f32,
     pub rms_norm_eps: f32,
-    pub max_position_embeddings: usize,
     pub rope_theta: f32,
     pub rope_scaling: RopeScaling,
     pub n_routed_experts: usize,
-    pub n_shared_experts: usize,
     pub num_experts_per_tok: usize,
-    pub norm_topk_prob: bool,
     pub routed_scaling_factor: f32,
     pub sliding_window: usize,
     pub compress_ratios: Vec<usize>,
@@ -50,11 +45,6 @@ pub struct TextConfig {
     pub hc_sinkhorn_iters: usize,
     pub hc_eps: f32,
     pub engram_layer_ids: Vec<usize>,
-    pub engram_num_embeddings: Vec<usize>,
-    pub engram_max_ngram_size: usize,
-    pub engram_vocab_size: usize,
-    pub engram_n_heads: usize,
-    pub engram_head_dim: usize,
     pub engram_pad_token_id: usize,
     pub engram_compressed_vocab_size: usize,
     #[serde(default = "default_num_mtp")]
@@ -63,8 +53,6 @@ pub struct TextConfig {
     pub dspark_block_size: usize,
     #[serde(default = "default_dspark_noise")]
     pub dspark_noise_token_id: i32,
-    #[serde(default = "default_dspark_taps")]
-    pub dspark_target_layer_ids: Vec<usize>,
     #[serde(default = "default_dspark_mk_rank")]
     pub dspark_markov_rank: usize,
     #[serde(default = "default_dspark_exp")]
@@ -76,7 +64,6 @@ pub struct TextConfig {
 fn default_num_mtp() -> usize { 3 }
 fn default_dspark_blk() -> usize { 5 }
 fn default_dspark_noise() -> i32 { 128799 }
-fn default_dspark_taps() -> Vec<usize> { vec![37, 38, 39] }
 fn default_dspark_mk_rank() -> usize { 256 }
 fn default_dspark_exp() -> usize { 128 }
 fn default_dspark_topk() -> usize { 3 }
@@ -114,11 +101,11 @@ impl ModelConfig {
         }
     }
 
-    /// MoNaiZi v22.0 Multi-CTA 250W-TDP Global-Optimum Asymmetric Pure TP4 (0 B extra weight VRAM!):
-    ///   - L0..19:  [640 (NW=8+4, 2CTA+4CTA), 640 (NW=8+4, 2CTA+4CTA), 512 (NW=8, 2CTA), 512 (NW=8, 2CTA)]
+    /// Multi-CTA 250W-TDP Global-Optimum Asymmetric Pure TP4 (0 B extra weight VRAM!):
+    ///   L0..19:  [640 (NW=8+4, 2CTA+4CTA), 640 (NW=8+4, 2CTA+4CTA), 512 (NW=8, 2CTA), 512 (NW=8, 2CTA)]
     ///     Multi-CTA NW=8/8+4 eliminates 1-CTA/SM __syncthreads() bubbles (-19.5 ms/chk = -58.5 ms/31K!)
     /// 4-GPU Interleaved Equi-Time Asymmetric TP4 Sharding (0 B extra weight VRAM):
-    /// Silicon-calibrated on v25.3 Chunk 3 (GPU0=448.5, GPU1=444.7, GPU2=447.1, GPU3=449.1 ms):
+    /// Silicon-calibrated on Chunk 3 (GPU0=448.5, GPU1=444.7, GPU2=447.1, GPU3=449.1 ms):
     ///   Shifting 2 baseline D layers -> 1xA + 1xC gives (8xA, 5xB, 5xC, 2xD):
     ///   all 4 GPUs converge within 1.4 ms (446.4..447.8 ms/chunk) with exact 0-VRAM mirror on L20..39:
     ///   40-layer weight sum per GPU IDENTICAL [24320, 19200, 24320, 24320]!
@@ -200,7 +187,7 @@ impl ModelConfig {
         }
     }
 
-    /// MoNaiZi v17.2 VRAM-Matched Asymmetric TP4 Column-Sharded Exact-BF16 Embeddings:
+    /// VRAM-Matched Asymmetric TP4 Column-Sharded Exact-BF16 Embeddings:
     ///   GPU0 (80G): 1664 cols [0..1664)    -> 410.31 MiB (~541 MiB free!)
     ///   GPU1 (64G):  384 cols [1664..2048) ->  94.69 MiB (~395 MiB free! +126 MiB CUDA Graph headroom!)
     ///   GPU2 (80G): 1664 cols [2048..3712) -> 410.31 MiB (~550 MiB free!)
@@ -291,7 +278,6 @@ mod tests {
                 moe_intermediate_size: 2304,
                 num_hidden_layers: 40,
                 num_attention_heads: 64,
-                num_key_value_heads: 1,
                 head_dim: 512,
                 qk_rope_head_dim: 64,
                 q_lora_rank: 1536,
@@ -299,7 +285,6 @@ mod tests {
                 o_groups: 8,
                 swiglu_limit: 7.0,
                 rms_norm_eps: 1e-6,
-                max_position_embeddings: 1_048_576,
                 rope_theta: 10000.0,
                 rope_scaling: RopeScaling {
                     factor: 8.0,
@@ -308,9 +293,7 @@ mod tests {
                     original_max_position_embeddings: 16384,
                 },
                 n_routed_experts: 384,
-                n_shared_experts: 1,
                 num_experts_per_tok: 6,
-                norm_topk_prob: true,
                 routed_scaling_factor: 2.5,
                 sliding_window: 128,
                 compress_ratios: vec![0; 40],
@@ -327,17 +310,11 @@ mod tests {
                 hc_sinkhorn_iters: 20,
                 hc_eps: 1e-6,
                 engram_layer_ids: vec![1, 14],
-                engram_num_embeddings: vec![0, 0],
-                engram_max_ngram_size: 3,
-                engram_vocab_size: 129280,
-                engram_n_heads: 8,
-                engram_head_dim: 768,
                 engram_pad_token_id: 0,
                 engram_compressed_vocab_size: 129280,
                 num_nextn_predict_layers: 3,
                 dspark_block_size: 5,
                 dspark_noise_token_id: 128799,
-                dspark_target_layer_ids: vec![37, 38, 39],
                 dspark_markov_rank: 256,
                 dspark_n_routed_experts: 128,
                 dspark_num_experts_per_tok: 3,

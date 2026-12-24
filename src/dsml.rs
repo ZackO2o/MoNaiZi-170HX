@@ -1,4 +1,4 @@
-//! MoNaiZi v13.4 — Parallel `<tool_call>` & DeepSeek DSML Streaming Parser + Recursive JSON Repair.
+//! Parallel `<tool_call>` & DeepSeek DSML Streaming Parser + Recursive JSON Repair.
 use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -86,13 +86,13 @@ fn parse_json_relaxed(s: &str) -> Option<Value> {
 }
 
 /// Deterministic JSON repair & recursive wrapper unwrapping for DeepSeek tool arguments:
-/// - Parses stringified JSON arguments (including raw-newline shell commands)
-/// - Safely unwraps accidental single-key wrappers like `{"arguments": {...}}`,
+/// Parses stringified JSON arguments (including raw-newline shell commands)
+/// Safely unwraps accidental single-key wrappers like `{"arguments": {...}}`,
 ///   `{"arguments": "{\"command\":...}"}`, `{"parameters": {...}}`, `{"input": {...}}`
 ///   ONLY when the sole wrapped value is a JSON Object (or string parsing to a JSON Object),
 ///   so legitimate string parameters like `{"input": "hello"}` are NEVER corrupted!
-/// - Strips top-level null keys (fixes strict Pydantic/Zod optional field errors)
-/// - Guarantees a valid JSON object output
+/// Strips top-level null keys (fixes strict Pydantic/Zod optional field errors)
+/// Guarantees a valid JSON object output
 pub fn sanitize_tool_arguments(raw: Option<&Value>) -> (Value, String) {
     let mut val = match raw {
         Some(Value::String(s)) => parse_json_relaxed(s).unwrap_or_else(|| json!({})),
@@ -598,10 +598,10 @@ pub fn parse_all_tool_calls(text: &str, req_seq: u64) -> (String, Vec<ParsedTool
 }
 
 /// Zero-latency block-level live streaming splitter:
-/// - Flushes plain text immediately (holds back <=11 bytes of partial tag prefix)
-/// - Streams completed `<tool_call>...</tool_call>` and `<｜DSML｜invoke>...</｜DSML｜invoke>`
+/// Flushes plain text immediately (holds back <=11 bytes of partial tag prefix)
+/// Streams completed `<tool_call>...</tool_call>` and `<｜DSML｜invoke>...</｜DSML｜invoke>`
 ///   blocks LIVE mid-stream (zero silent wait until `Done` on parallel or multi-tool calls!)
-/// - Bounded silent buffer guard: if `tool_buf` exceeds 2,048 bytes without any JSON/DSML
+/// Bounded silent buffer guard: if `tool_buf` exceeds 2,048 bytes without any JSON/DSML
 ///   structure (`{`, `invoke`, `parameter`), flushes as plain text so malformed tags never stall!
 pub struct StreamToolBuffer {
     has_tools: bool,
@@ -727,15 +727,14 @@ impl StreamToolBuffer {
             return (emit_text, emit_calls);
         }
         self.pending.push_str(delta);
-        for marker in Self::MARKERS {
-            if let Some(pos) = self.pending.find(marker) {
-                emit_text.push_str(&self.pending[..pos]);
-                self.tool_buf.push_str(&self.pending[pos..]);
-                self.pending.clear();
-                self.capturing_tool = true;
-                self.drain_live_blocks(req_seq, &mut emit_text, &mut emit_calls);
-                return (emit_text, emit_calls);
-            }
+        // Always choose the earliest marker byte offset (never array order) to prevent prefix leaks.
+        if let Some(pos) = Self::MARKERS.iter().filter_map(|m| self.pending.find(m)).min() {
+            emit_text.push_str(&self.pending[..pos]);
+            self.tool_buf.push_str(&self.pending[pos..]);
+            self.pending.clear();
+            self.capturing_tool = true;
+            self.drain_live_blocks(req_seq, &mut emit_text, &mut emit_calls);
+            return (emit_text, emit_calls);
         }
         let mut hold = 0usize;
         for marker in Self::MARKERS {

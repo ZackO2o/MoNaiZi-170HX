@@ -43,16 +43,10 @@ __device__ __forceinline__ uint8_t encode_fp8_e4m3fn_pos(float s) {
     return static_cast<uint8_t>((e8 << 3) | mant3);
 }
 
-__device__ __forceinline__ uint32_t fp4_nibble_to_bf16_u32(uint32_t code) {
-    const uint32_t n = code & 7u;
-    const uint32_t mag = (n <= 1u) ? (n ? 0x3F00u : 0u) : (0x3F00u + (n << 6));
-    return ((code & 8u) << 12) | mag;
-}
-
 __device__ __forceinline__ void dequant_16_fp4_to_bf16_smem(
     uint2 nib8, float sc, __nv_bfloat16* dst16
 ) {
-    // MoNaiZi v12.7: 0-ULP Subnormal-BF16 IMAD (0x1040) + fma.rn.bf16x2 vector dequant!
+    // 0-ULP Subnormal-BF16 IMAD (0x1040) + fma.rn.bf16x2 vector dequant!
     // Silicon-verified 2.31x faster than scalar nibble decode on CMP 170HX (2.673ms -> 1.155ms @ M=3200,K=2048!)
     // For sc < 2.0f (99.99% of KV scales): single fma by (sc * 2^126). For sc >= 2.0f: exact 2-step (*2^126, *sc).
     const uint32_t w0 = nib8.x;
@@ -102,18 +96,7 @@ __device__ __forceinline__ void dequant_16_fp4_to_bf16_smem(
     *reinterpret_cast<uint4*>(dst16 + 8) = make_uint4(u4, u5, u6, u7);
 }
 
-// MoNaiZi v12.8: Pure hardware PTX L2-streaming loads for single-use compressed KV & Indexer K
-// (zero driver API -> 0 Xid 13, keeps hot 3.7 MB SWA window + activations pinned in 40MB L2!)
-__device__ __forceinline__ uint2 attn_ldcs_u2(const uint2* p) {
-    uint2 v;
-    asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(p));
-    return v;
-}
-__device__ __forceinline__ uint8_t attn_ldcs_u8(const uint8_t* p) {
-    uint32_t v;
-    asm volatile("ld.global.cs.u8 %0, [%1];\n" : "=r"(v) : "l"(p));
-    return static_cast<uint8_t>(v);
-}
+// Pure hardware PTX cp.async helpers for SM80 attention tiles
 __device__ __forceinline__ void attn_cp_async16_ca(void* smem, const void* gmem) {
     uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(gmem));
@@ -137,11 +120,12 @@ __global__ void kv_win_commit_kernel(
     if (m >= M || d8 >= (kHeadDim >> 3)) return;
 
     const int slot = slot_ids[m];
+    if (slot < 0) return;
     const int pos  = positions[m];
     const int ring_slot = pos & (kSwaWin - 1);
 
     if (M > kSwaWin) {
-        if (m + kSwaWin < M && slot_ids[m + kSwaWin] == slot && positions[m + kSwaWin] >= pos + kSwaWin) {
+        if (m + kSwaWin < M && slot_ids[m + kSwaWin] == slot && positions[m + kSwaWin] == pos + kSwaWin) {
             return;
         }
     }
@@ -171,6 +155,7 @@ __global__ void csa2_compress_pool_kernel(
     if (m >= M) return;
     const int tid = threadIdx.x;
     const int slot = slot_ids[m];
+    if (slot < 0) return;
     const int pos  = positions[m];
 
     __shared__ float s_buf[kHeadDim];
@@ -287,9 +272,9 @@ __global__ void csa2_compress_pool_kernel(
     }
 }
 
-// MoNaiZi v12.0 2-Tier Hybrid Paged Global KV Pool (BLOCK_SIZE = 256 vectors/block!)
-//   - phys < gpu_blocks : GPU HBM2e Hot Tier (zero PCIe overhead for C1..C32 & full 1M index_k!)
-//   - phys >= gpu_blocks: 1x Shared Portable Pinned Host DDR4 UVA Tier (13.4M+ active tokens = 12.8x 1M!)
+// 2-Tier Hybrid Paged Global KV Pool (BLOCK_SIZE = 256 vectors/block!)
+//   phys < gpu_blocks : GPU HBM2e Hot Tier (zero PCIe overhead for C1..C32 & full 1M index_k!)
+//   phys >= gpu_blocks: 1x Shared Portable Pinned Host DDR4 UVA Tier (13.4M+ active tokens = 12.8x 1M!)
 static constexpr int kKvBlockSize  = 256;
 static constexpr int kKvBlockShift = 8;
 static constexpr int kKvBlockMask  = 255;
@@ -430,6 +415,7 @@ __global__ void csa2_commit_comp_kv_nvfp4_kernel(
     const int cap = kv_src_cap(kv_src_idx, max_comp_len);
     if (cpos < 0 || cpos >= cap) return;
     const int slot = slot_ids[m];
+    if (slot < 0) return;
     const int phys_blk = kv_paged_phys_blk(kv_block_table, slot, kv_src_idx, max_kv_blocks, cpos);
     uint8_t* blk_ptr = kv_block_ptr_rw(comp_kv_gpu, comp_kv_host, gpu_comp_blocks, phys_blk, kCompKvBytes);
     if (blk_ptr == nullptr) return;
@@ -484,6 +470,7 @@ __global__ void csa2_commit_index_k_mxfp4_kernel(
     const int cap = kv_src_cap(kv_src_idx, max_comp_len);
     if (cpos < 0 || cpos >= cap) return;
     const int slot = slot_ids[m];
+    if (slot < 0) return;
     const int phys_blk = kv_paged_phys_blk(kv_block_table, slot, kv_src_idx, max_kv_blocks, cpos);
     uint8_t* blk_ptr = kv_block_ptr_rw(index_k_gpu, index_k_host, gpu_ik_blocks, phys_blk, kIdxKBytes);
     if (blk_ptr == nullptr) return;
@@ -557,6 +544,7 @@ __global__ void csa2_update_ik_bbox_kernel(
     const int cap = kv_src_cap(kv_src_idx, max_comp_len);
     if (cpos >= cap) return;
     const int slot = slot_ids[m];
+    if (slot < 0) return;
     const int phys_blk = kv_paged_phys_blk(kv_block_table, slot, kv_src_idx, max_kv_blocks, cpos);
     const uint8_t* ik_blk = kv_block_ptr_ro(index_k_gpu, index_k_host, gpu_ik_blocks, phys_blk, kIdxKBytes);
     __nv_bfloat16* bb_blk = ik_bbox_blk_rw(ik_bbox_gpu, ik_bbox_host, gpu_ik_blocks, phys_blk);
@@ -720,7 +708,7 @@ __global__ void csa2_indexer_score_wmma_kernel(
 }
 
 // ============================================================================
-// 3a. MoNaiZi v12.0 64x-Faster Compact Candidate-Block Indexer (L24/28/32/36 @ 1M!)
+// 3a. 64x-Faster Compact Candidate-Block Indexer (L24/28/32/36 @ 1M!)
 //     Scores ONLY the top-2048 candidate blocks (<= 16,384 keys) from L20 instead of 1M!
 // ============================================================================
 __global__ void csa2_indexer_score_cand_wmma_kernel(
@@ -858,10 +846,10 @@ __global__ void csa2_indexer_score_cand_wmma_kernel(
 
 
 // ============================================================================
-// 3c. MoNaiZi v15.0 Pure-Lossless PTX mma.sync + In-Register ReLU + L2 __ldg Indexer!
-//     - 64 regs, 0 spills, 19.5 KB SMEM -> 4 CTAs/SM (32 warps/SM)!
-//     - Eliminates 24 KB sTile SMEM roundtrip & half-warp idle; keeps 1.28 MB ik_cache hot in 40 MB L2!
-//     - Silicon-verified rel_L2 = 5.8e-8 & ~2x faster than v6 WMMA!
+// 3c. Pure-Lossless PTX mma.sync + In-Register ReLU + L2 __ldg Indexer!
+//     64 regs, 0 spills, 19.5 KB SMEM -> 4 CTAs/SM (32 warps/SM)!
+//     Eliminates 24 KB sTile SMEM roundtrip & half-warp idle; keeps 1.28 MB ik_cache hot in 40 MB L2!
+//     Silicon-verified rel_L2 = 5.8e-8 & ~2x faster than v6 WMMA!
 // ============================================================================
 __device__ __forceinline__ void v15_idx_ldmatrix_x2(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
@@ -1998,12 +1986,12 @@ static bool csa2_bnb_enabled() {
 
 // ============================================================================
 // 3e. MoNaiZi 1.0.0 Reverse-Slab BM_Q=8 Register-Filtered L2 BF16 Prefill Indexer!
-//     - Walks slabs in REVERSE (most recent 16,384 keys first!) to lock high exact tau_run!
-//     - BM_Q = 8 queries/CTA (512 threads = 16 warps, 2 CTAs/SM) -> 2x L2 arithmetic intensity!
-//     - On Slabs 1..N-1 (97% of 1M): filters `sc > tau_run[m]` IN REGISTERS -> eliminates
+//     Walks slabs in REVERSE (most recent 16,384 keys first!) to lock high exact tau_run!
+//     BM_Q = 8 queries/CTA (512 threads = 16 warps, 2 CTAs/SM) -> 2x L2 arithmetic intensity!
+//     On Slabs 1..N-1 (97% of 1M): filters `sc > tau_run[m]` IN REGISTERS -> eliminates
 //       99.5% of HBM score writes & 99.5% of Radix merge work!
-//     - Reads Host UVA index_k & dequantizes MXFP4 ONCE per chunk across all 512+ queries!
-//     - 100.000% mathematically bit-exact full-history Top-512 & L20 Top-2048!
+//     Reads Host UVA index_k & dequantizes MXFP4 ONCE per chunk across all 512+ queries!
+//     100.000% mathematically bit-exact full-history Top-512 & L20 Top-2048!
 // ============================================================================
 static constexpr int kSlabKeys     = 8192;  // 2.0 MiB L2-resident BF16 keys -> 1-pass for M=10496 TP4 (r_cnt=1312)!
 static constexpr int kSlabSparseCapCand = 2048; // is_cand_src==1: 4x2048 = 8192 u32s (>1024 blocks -> zero blk overflow!)
@@ -2085,11 +2073,11 @@ static inline bool csa2_slab_bnb_enabled() {
     return s_en != 0;
 }
 
-// Kernel S2-BnB: MoNaiZi v27.0 ZERO-SPILL Exact 32-Key Page Branch-and-Bound Slab Scorer (512t, 128 regs, 0 B spill!)
-//   - Launched ONLY on Slabs n_slabs-2..0 (!is_first) where tau_k / tau_b are already tight from Slab 0!
-//   - Aliases XOR-swizzled sK[0] (32 KiB) as sMid[32][16] + sRad[32][16] to prune 60-85% of distant 64-key tiles
+// Kernel S2-BnB: ZERO-SPILL Exact 32-Key Page Branch-and-Bound Slab Scorer (512t, 128 regs, 0 B spill!)
+//   Launched ONLY on Slabs n_slabs-2..0 (!is_first) where tau_k / tau_b are already tight from Slab 0!
+//   Aliases XOR-swizzled sK[0] (32 KiB) as sMid[32][16] + sRad[32][16] to prune 60-85% of distant 64-key tiles
 //     at 64K / 128K / 256K with 0-ULP mathematical exactness (+1e-4f margin, incomplete/boundary pages never pruned!)
-//   - Kept strictly separate from csa2_slab_score_bf16_8tok_kernel so Slab 0 keeps 2 CTAs/SM & 0 spills!
+//   Kept strictly separate from csa2_slab_score_bf16_8tok_kernel so Slab 0 keeps 2 CTAs/SM & 0 spills!
 __global__ void __launch_bounds__(512, 1)
 csa2_slab_score_bnb_8tok_kernel(
     const __nv_bfloat16* __restrict__ iq,
@@ -3149,18 +3137,18 @@ __global__ void csa2_slab_merge_topk_kernel(
 }
 
 __global__ void csa2_indexer_select_topk_kernel(
-    float* __restrict__ scores,               // [M, score_stride] (in-place scratch for L20 block max!)
+    float* __restrict__ scores,               // [M, score_stride] (in-place scratch for L20 block max)
     const int32_t* __restrict__ positions,
     int32_t* __restrict__ out_topk_idxs,      // [M, index_topk]
     int32_t* __restrict__ cand_blocks,        // [M, cand_topk_blocks]
-    int M, int max_comp_len, int score_stride, int ratio,
+    int M, int kv_src_idx, int max_comp_len, int score_stride, int ratio,
     int index_topk, int is_cand_src, int use_cand_mask, int cand_topk_blocks, int cand_block_size
 ) {
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
     const int pos = positions[m];
-    const int cap = (ratio == 2) ? (max_comp_len >> 1) : max_comp_len;
+    const int cap = kv_src_cap(kv_src_idx, max_comp_len);
     const int c_len = min((pos + 1) / ratio, cap);
     int32_t* dst = out_topk_idxs + static_cast<size_t>(m) * index_topk;
     int32_t* cb  = (cand_blocks != nullptr) ? (cand_blocks + static_cast<size_t>(m) * cand_topk_blocks) : nullptr;
@@ -3508,11 +3496,11 @@ __global__ void csa2_flash_attn_kernel(
 
         if (d_base >= (kHeadDim - 64)) {
             const int rope_pair_base = (d_base - (kHeadDim - 64)) >> 1;
-            const float fpos = static_cast<float>(pos);
+            const double dpos = static_cast<double>(pos);
             #pragma unroll
             for (int p = 0; p < 8; ++p) {
                 double sd, cd;
-                sincos(static_cast<double>(fpos) * static_cast<double>(inv_freqs[rope_pair_base + p]), &sd, &cd);
+                sincos(dpos * static_cast<double>(inv_freqs[rope_pair_base + p]), &sd, &cd);
                 float s = static_cast<float>(sd), c = static_cast<float>(cd);
                 float x0 = final_o[2 * p];
                 float x1 = final_o[2 * p + 1];
@@ -3542,7 +3530,7 @@ __device__ __forceinline__ void attn_ldmatrix_x2_trans(uint32_t& r0, uint32_t& r
 }
 
 // ============================================================================
-// 4a-bis. MoNaiZi v12.6 Host-UVA -> HBM2e Staging Cache for 128K-1M Prefill (0 Extra VRAM!)
+// 4a-bis. Host-UVA -> HBM2e Staging Cache for 128K-1M Prefill (0 Extra VRAM!)
 //         Uses free d_deq_scratch (80 MB) during M >= 256 prefill to pull up to 1,024 unique
 //         Host-UVA comp_kv blocks (524K raw tokens!) ONCE at 22 GB/s PCIe Gen4 burst, turning
 //         3.77 GB of random 288B PCIe gathers into 1.6 TB/s HBM2e reads!
@@ -3710,11 +3698,11 @@ __global__ void csa2_stage_copy_kernel(
 }
 
 // ============================================================================
-// 4b. MoNaiZi v7.4 Register-Q + ldmatrix.trans PV GQA-16 CSA2 FlashAttention (M > 96, H_local == 16):
-//     - Keeps BOTH Q[16,64] (fq[4]) AND O[16,64] (o_acc[8][4]) 100% in REGISTERS!
-//     - Uses hardware ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 for PV (0 scalar LDS.U16!)
-//     - Only 26.4 KB static SMEM (down from 44 KB -> 112 KB L1 cache!), 80 regs, 0-ULP bit-exact!
-//     - Verified -7.20 ms on GPU3 6.3K Prefill (max_abs_diff = 0.000000)!
+// 4b. Register-Q + ldmatrix.trans PV GQA-16 CSA2 FlashAttention (M > 96, H_local == 16):
+//     Keeps BOTH Q[16,64] (fq[4]) AND O[16,64] (o_acc[8][4]) 100% in REGISTERS!
+//     Uses hardware ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 for PV (0 scalar LDS.U16!)
+//     Only 26.4 KB static SMEM (down from 44 KB -> 112 KB L1 cache!), 80 regs, 0-ULP bit-exact!
+//     Verified -7.20 ms on GPU3 6.3K Prefill (max_abs_diff = 0.000000)!
 // ============================================================================
 __global__ void __launch_bounds__(256, 3)
 csa2_flash_attn_wmma_gqa16_kernel(
@@ -3967,7 +3955,7 @@ csa2_flash_attn_wmma_gqa16_kernel(
     // 5. In-Register Normalization + Fused In-Register Inverse YaRN RoPE (wid == 7 owns dims 448..511!)
     const float inv0 = 1.0f / s_l[g];
     const float inv8 = 1.0f / s_l[g + 8];
-    const float fpos = static_cast<float>(pos);
+    const double dpos = static_cast<double>(pos);
     __nv_bfloat16* out_row0 = out_bf16 + (static_cast<size_t>(m) * H_local + g) * kHeadDim;
     __nv_bfloat16* out_row8 = out_bf16 + (static_cast<size_t>(m) * H_local + (g + 8)) * kHeadDim;
 
@@ -3981,7 +3969,7 @@ csa2_flash_attn_wmma_gqa16_kernel(
         if (wid == 7) {
             const int p = (d0 - 448) >> 1;
             double sd, cd;
-            sincos(static_cast<double>(fpos) * static_cast<double>(__ldg(inv_freqs + p)), &sd, &cd);
+            sincos(dpos * static_cast<double>(__ldg(inv_freqs + p)), &sd, &cd);
             float s = static_cast<float>(sd), cs = static_cast<float>(cd);
             float rx0 = x0 * cs + x1 * s;
             float rx1 = -x0 * s + x1 * cs;
@@ -4012,10 +4000,10 @@ __device__ __forceinline__ void attn_ldmatrix_x2(uint32_t& r0, uint32_t& r1, con
 }
 
 // ============================================================================
-// 4b-v16. MoNaiZi v16.0 L2-Resident BF16 CompKV Cache + cp.async.ca K32 FlashAttention!
-//     - One-shot 0.015 ms NVFP4 -> contiguous BF16 dequant into free d_deq_scratch (<= 64K comp_kv = 128K ctx!)
-//     - Eliminates 128B redundant per-query NVFP4 dequants & HFMA2 Tensor Core pipe contention!
-//     - Silicon-verified 0.000000 max_abs_diff & -29.4 ms/chunk (-18.3%) on GPU 3!
+// 4b-v16. L2-Resident BF16 CompKV Cache + cp.async.ca K32 FlashAttention!
+//     One-shot 0.015 ms NVFP4 -> contiguous BF16 dequant into free d_deq_scratch (<= 64K comp_kv = 128K ctx!)
+//     Eliminates 128B redundant per-query NVFP4 dequants & HFMA2 Tensor Core pipe contention!
+//     Silicon-verified 0.000000 max_abs_diff & -29.4 ms/chunk (-18.3%) on GPU 3!
 // ============================================================================
 __global__ void csa2_dequant_comp_kv_to_bf16_cache_kernel(
     const uint8_t* __restrict__ comp_kv_gpu,
@@ -4048,9 +4036,9 @@ __device__ __forceinline__ float attn_fast_exp2f(float x) {
     return r;
 }
 
-// MoNaiZi v21.0: Bank-Conflict-Free XOR-Swizzled sTmp[8][16][32] + sP[16][40] + Interleaved QK^T/PV + Uncond cp.async.cg!
-//   - 3 CTAs/SM (50,432 B dyn SMEM = +5.4 KB L1/SM, 80 regs, 0 spills, 0.000000 max_abs_diff!)
-//   - Silicon-proven -19.7 ms (GPU0), -14.4 ms (GPU1), -35.9 ms (GPU2), -38.8 ms (GPU3) per 31K prefill!
+// Bank-Conflict-Free XOR-Swizzled sTmp[8][16][32] + sP[16][40] + Interleaved QK^T/PV + Uncond cp.async.cg!
+//   3 CTAs/SM (50,432 B dyn SMEM = +5.4 KB L1/SM, 80 regs, 0 spills, 0.000000 max_abs_diff!)
+//   Silicon-proven -19.7 ms (GPU0), -14.4 ms (GPU1), -35.9 ms (GPU2), -38.8 ms (GPU3) per 31K prefill!
 __global__ void __launch_bounds__(256, 3)
 csa2_flash_attn_v16_bf16cache_k32_kernel(
     const __nv_bfloat16* __restrict__ q_bf16,
@@ -4285,7 +4273,7 @@ csa2_flash_attn_v16_bf16cache_k32_kernel(
     }
 
     const float inv0 = 1.0f / s_l[g], inv8 = 1.0f / s_l[g + 8];
-    const float fpos = static_cast<float>(pos);
+    const double dpos = static_cast<double>(pos);
     __nv_bfloat16* out_row0 = out_bf16 + (static_cast<size_t>(m) * H_local + g) * kHeadDim;
     __nv_bfloat16* out_row8 = out_bf16 + (static_cast<size_t>(m) * H_local + (g + 8)) * kHeadDim;
     #pragma unroll
@@ -4298,7 +4286,7 @@ csa2_flash_attn_v16_bf16cache_k32_kernel(
             float s = 0.0f, cs = 1.0f;
             if (g == 0) {
                 double sd, cd;
-                sincos(static_cast<double>(fpos) * static_cast<double>(__ldg(inv_freqs + p)), &sd, &cd);
+                sincos(dpos * static_cast<double>(__ldg(inv_freqs + p)), &sd, &cd);
                 s = static_cast<float>(sd);
                 cs = static_cast<float>(cd);
             }
@@ -4314,9 +4302,9 @@ csa2_flash_attn_v16_bf16cache_k32_kernel(
 }
 
 // ============================================================================
-// 4b-K32. MoNaiZi v12.7 High-Occupancy K_tile=32 FlashAttention (3 CTAs/SM @ 100% SMEM carveout!)
-//     - 32 keys/tile -> 2.5x fewer barriers, 2x fewer softmax & o_acc rescales, 3x SM occupancy!
-//     - Full 32-lane warp shuffle softmax + pipelined next-tile KV pointer lookup!
+// 4b-K32. High-Occupancy K_tile=32 FlashAttention (3 CTAs/SM @ 100% SMEM carveout!)
+//     32 keys/tile -> 2.5x fewer barriers, 2x fewer softmax & o_acc rescales, 3x SM occupancy!
+//     Full 32-lane warp shuffle softmax + pipelined next-tile KV pointer lookup!
 // ============================================================================
 __global__ void __launch_bounds__(256, 3)
 csa2_flash_attn_wmma_gqa16_k32_kernel(
@@ -4490,8 +4478,8 @@ csa2_flash_attn_wmma_gqa16_k32_kernel(
     int buf = 0;
     for (int k0 = 0; k0 < total_keys; k0 += 32, buf ^= 1) {
         // 1. Collaboratively load/dequant 32 KV vectors into sK[32][520]:
-        //    - SWA BF16 keys: cp.async.ca.shared.global (bypasses regfile, stays hot in L1/L2!)
-        //    - Compressed NVFP4 KV: ld.global.cs streaming (never evicts hot SWA window from 40MB L2!)
+        //    SWA BF16 keys: cp.async.ca.shared.global (bypasses regfile, stays hot in L1/L2!)
+        //    Compressed NVFP4 KV: ld.global.cs streaming (never evicts hot SWA window from 40MB L2!)
         bool used_cp_async = false;
         #pragma unroll
         for (int iter = 0; iter < 4; ++iter) {
@@ -4510,7 +4498,7 @@ csa2_flash_attn_wmma_gqa16_k32_kernel(
                 used_cp_async = true;
             } else {
                 const uint8_t* rp = reinterpret_cast<const uint8_t*>(kp);
-                // MoNaiZi v15.0: L2-cached __ldg for prefill (4.6 MB comp_kv at 32K fits 9x in 40 MB L2!)
+                // L2-cached __ldg for prefill (4.6 MB comp_kv at 32K fits 9x in 40 MB L2!)
                 uint2 nib8 = __ldg(reinterpret_cast<const uint2*>(rp + (blk << 3)));
                 float sc   = decode_fp8_e4m3fn(__ldg(rp + 256 + blk));
                 dequant_16_fp4_to_bf16_smem(nib8, sc, &sK[r][d16]);
@@ -4605,7 +4593,7 @@ csa2_flash_attn_wmma_gqa16_k32_kernel(
     // 5. In-Register Normalization + Fused In-Register Inverse YaRN RoPE
     const float inv0 = 1.0f / s_l[g];
     const float inv8 = 1.0f / s_l[g + 8];
-    const float fpos = static_cast<float>(pos);
+    const double dpos = static_cast<double>(pos);
     __nv_bfloat16* out_row0 = out_bf16 + (static_cast<size_t>(m) * H_local + g) * kHeadDim;
     __nv_bfloat16* out_row8 = out_bf16 + (static_cast<size_t>(m) * H_local + (g + 8)) * kHeadDim;
 
@@ -4619,7 +4607,7 @@ csa2_flash_attn_wmma_gqa16_k32_kernel(
         if (wid == 7) {
             const int p = (d0 - 448) >> 1;
             double sd, cd;
-            sincos(static_cast<double>(fpos) * static_cast<double>(__ldg(inv_freqs + p)), &sd, &cd);
+            sincos(dpos * static_cast<double>(__ldg(inv_freqs + p)), &sd, &cd);
             float s = static_cast<float>(sd), cs = static_cast<float>(cd);
             float rx0 = x0 * cs + x1 * s;
             float rx1 = -x0 * s + x1 * cs;
@@ -4633,10 +4621,10 @@ csa2_flash_attn_wmma_gqa16_k32_kernel(
 }
 
 // ============================================================================
-// 4c. MoNaiZi v8.0 108-SM Register-Q + ldmatrix.trans Split-KV FlashDecoding (M <= 144, H_local == 16):
-//     - Static 26.4 KB SMEM (__launch_bounds__(256, 3) -> 3 CTAs/SM = 324 slots on GPU3 108 SMs!)
-//     - Register-resident Q (fq[0..3]) + hardware ldmatrix.sync.aligned.m8n8.x2.trans PV!
-//     - Live-verified on GPU3: 1.18x@M=16, 1.26x@M=24, 1.32x@M=32, 1.50x@M=64, 1.51x@M=128!
+// 4c. 108-SM Register-Q + ldmatrix.trans Split-KV FlashDecoding (M <= 144, H_local == 16):
+//     Static 26.4 KB SMEM (__launch_bounds__(256, 3) -> 3 CTAs/SM = 324 slots on GPU3 108 SMs!)
+//     Register-resident Q (fq[0..3]) + hardware ldmatrix.sync.aligned.m8n8.x2.trans PV!
+//     Live-verified on GPU3: 1.18x@M=16, 1.26x@M=24, 1.32x@M=32, 1.50x@M=64, 1.51x@M=128!
 // ============================================================================
 __global__ void __launch_bounds__(256, 3)
 csa2_flash_attn_splitkv_wmma_kernel(
@@ -4929,8 +4917,7 @@ csa2_flash_attn_splitkv_combine_kernel(
 }
 
 void init_csa2_attn_attrs_current_device() {
-    // MoNaiZi v20.0: Eager per-device SMEM & carveout init (eliminates multi-GPU thread_local race!).
-    cudaFuncSetAttribute(csa2_indexer_select_topk_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    // Eager per-device SMEM & carveout init
     cudaFuncSetAttribute(csa2_indexer_score_v15_regrelu_4tok_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
     cudaFuncSetAttribute(csa2_flash_attn_v16_bf16cache_k32_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 50432);
     cudaFuncSetAttribute(csa2_flash_attn_v16_bf16cache_k32_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -5080,9 +5067,9 @@ int mz_csa2_indexer_topk_bf16(
     const uint8_t* ik_h = reinterpret_cast<const uint8_t*>(index_k_host);
 
     // Path A (Prefill M >= 16, eff_stride > 8192): Slabbed L2-Resident Pre-Dequantized BF16 Indexer!
-    //   - Reads Host UVA & dequants MXFP4 ONCE per chunk across all 512+ queries (128x less PCIe UVA traffic!)
-    //   - 4 MiB BF16 keys + 32 MiB slab scores fit 100% inside GA100's 40 MiB L2 cache!
-    //   - 100.000% bit-exact full-history Top-512 & L20 Top-2048!
+    //   Reads Host UVA & dequants MXFP4 ONCE per chunk across all 512+ queries (128x less PCIe UVA traffic!)
+    //   4 MiB BF16 keys + 32 MiB slab scores fit 100% inside GA100's 40 MiB L2 cache!
+    //   100.000% bit-exact full-history Top-512 & L20 Top-2048!
     const bool use_slab_prefill = (!use_cand_mask)
         && (M >= 16)
         && (eff_stride > 1024)
@@ -5276,8 +5263,8 @@ int mz_csa2_indexer_topk_bf16(
     }
 
     const size_t max_m_fit = max_score_floats / static_cast<size_t>(eff_stride);
-    const int m_fit = (max_m_fit < static_cast<size_t>(M)) ? static_cast<int>(max_m_fit) : M;
-    const int m_chunk = (m_fit > 1) ? m_fit : 1;
+    if (max_m_fit == 0) return static_cast<int>(cudaErrorInvalidValue);
+    const int m_chunk = (max_m_fit < static_cast<size_t>(M)) ? static_cast<int>(max_m_fit) : M;
 
     for (int m_off = 0; m_off < M; m_off += m_chunk) {
         const int mc = min(m_chunk, M - m_off);
@@ -5318,7 +5305,7 @@ int mz_csa2_indexer_topk_bf16(
         }
         csa2_indexer_select_topk_kernel<<<mc, 256, 0, stream>>>(
             scratch_scores_f32, po_c, tk_c, cb_c,
-            mc, max_comp_len, eff_stride, ratio, index_topk, is_cand_src, use_cand_mask,
+            mc, kv_src_idx, max_comp_len, eff_stride, ratio, index_topk, is_cand_src, use_cand_mask,
             cand_topk_blocks, cand_block_size
         );
     }
@@ -5367,10 +5354,7 @@ int mz_csa2_flash_attn_bf16(
     int swa_min_pos, int ctx_bucket, int single_slot, int single_c_len, cudaStream_t stream
 ) {
     if (M <= 0) return 0;
-    // MoNaiZi v12.0 Context-Bucketed Adaptive Single-Kernel vs Split-KV FlashDecoding:
-    //   - ctx_bucket == 0 (pos < 256): total_keys <= 256 (<=16 tiles) -> single-kernel WMMA for M>=24, num_splits=4 for M<=12!
-    //   - ctx_bucket == 1 (256..511):  single-kernel for M>=48 or (ratio==0 && M>=24), num_splits=8/4!
-    //   - ctx_bucket >= 2 (>=512..1M): full Split-KV FlashDecoding (16/12/8/4/3) for M<80, single-kernel for M>=80 or (ratio==0 && M>=24)!
+    swa_window = min(swa_window, kSwaWin);
     const int cache_flags = ctx_bucket & 0xF00;
     const int ctx_b = ctx_bucket & 0xFF;
     const bool prefer_single =
@@ -5412,7 +5396,7 @@ int mz_csa2_flash_attn_bf16(
         return (int)cudaGetLastError();
     }
     if (M > 16 && H_local == 16) {
-        // MoNaiZi v21.0: Bank-Conflict-Free K32 BF16-Cache FlashAttention (50,432 B SMEM, 3 CTAs/SM, +5.4 KB L1/SM!)
+        // Bank-Conflict-Free K32 BF16-Cache FlashAttention (50,432 B SMEM, 3 CTAs/SM, +5.4 KB L1/SM!)
         // Covers BOTH ratio==0 SWA-128 layers (L0/L1) AND ratio>0 L2-Resident BF16 CompKV Cache (<=128K ctx)!
         if (M >= 128 && ratio == 0) {
             csa2_flash_attn_v16_bf16cache_k32_kernel<<<M, 256, 50432, stream>>>(
@@ -5432,39 +5416,41 @@ int mz_csa2_flash_attn_bf16(
             const int cap = (kv_src_idx < 3) ? (max_comp_len >> 1) : max_comp_len;
             const int c_len_eff = min(single_c_len, cap);
             if (c_len_eff > 0) {
-                // MoNaiZi v18.2: Persistent comp_kv_bf16 cache in upper split_scratch (0x700 mask!):
-                //   - Standard TBO: +39M u16 (78..96 MB) for c_len_eff <= 17,500 (39M + 8.96M = 47.96M <= 48M u16)
-                //   - L20..39 M<=128 tail (0x400): +30M u16 (60..96 MB) for c_len_eff <= 32,768 (30M + 16.78M = 46.78M <= 48M u16;
+                // Persistent comp_kv_bf16 cache in upper split_scratch (0x700 mask!):
+                //   Standard TBO: +39M u16 (78..96 MB) for c_len_eff <= 17,500 (39M + 8.96M = 47.96M <= 48M u16)
+                //   L20..39 M<=128 tail (0x400): +30M u16 (60..96 MB) for c_len_eff <= 32,768 (30M + 16.78M = 46.78M <= 48M u16;
                 //     main_stream uses [0..20M) and side_stream shared_w1w3 uses [20M..27.21M) -> 100% disjoint with 2.44 MB headroom!)
                 const bool use_cand_bf16_cache = ((cache_flags & 0x800) != 0) && (persist_stage != nullptr);
                 const bool use_l20_tail_cache = (!use_cand_bf16_cache) && ((cache_flags & 0x400) != 0) && (c_len_eff <= 32768);
                 const bool use_upper_cache = use_cand_bf16_cache || use_l20_tail_cache || ((cache_flags != 0) && (c_len_eff <= 17500));
-                __nv_bfloat16* bf16_cache = use_cand_bf16_cache
-                    ? const_cast<__nv_bfloat16*>(reinterpret_cast<const __nv_bfloat16*>(persist_stage))
-                    : (use_l20_tail_cache
-                        ? (reinterpret_cast<__nv_bfloat16*>(split_scratch) + 30000000ULL)
-                        : (use_upper_cache
-                            ? (reinterpret_cast<__nv_bfloat16*>(split_scratch) + 39000000ULL)
-                            : reinterpret_cast<__nv_bfloat16*>(split_scratch)));
-                const bool skip_deq = use_upper_cache && ((cache_flags & 0x100) != 0);
-                if (!skip_deq) {
-                    csa2_dequant_comp_kv_to_bf16_cache_kernel<<<(c_len_eff + 7) / 8, 256, 0, stream>>>(
-                        reinterpret_cast<const uint8_t*>(comp_kv_gpu),
-                        reinterpret_cast<const uint8_t*>(comp_kv_host),
-                        gpu_comp_blocks, kv_block_table,
-                        single_slot, kv_src_idx, max_kv_blocks, c_len_eff, bf16_cache
+                if (cache_flags == 0 || use_upper_cache) {
+                    __nv_bfloat16* bf16_cache = use_cand_bf16_cache
+                        ? const_cast<__nv_bfloat16*>(reinterpret_cast<const __nv_bfloat16*>(persist_stage))
+                        : (use_l20_tail_cache
+                            ? (reinterpret_cast<__nv_bfloat16*>(split_scratch) + 30000000ULL)
+                            : (use_upper_cache
+                                ? (reinterpret_cast<__nv_bfloat16*>(split_scratch) + 39000000ULL)
+                                : reinterpret_cast<__nv_bfloat16*>(split_scratch)));
+                    const bool skip_deq = use_upper_cache && ((cache_flags & 0x100) != 0);
+                    if (!skip_deq) {
+                        csa2_dequant_comp_kv_to_bf16_cache_kernel<<<(c_len_eff + 7) / 8, 256, 0, stream>>>(
+                            reinterpret_cast<const uint8_t*>(comp_kv_gpu),
+                            reinterpret_cast<const uint8_t*>(comp_kv_host),
+                            gpu_comp_blocks, kv_block_table,
+                            single_slot, kv_src_idx, max_kv_blocks, c_len_eff, bf16_cache
+                        );
+                    }
+                    csa2_flash_attn_v16_bf16cache_k32_kernel<<<M, 256, 50432, stream>>>(
+                        reinterpret_cast<const __nv_bfloat16*>(q_bf16),
+                        reinterpret_cast<const __nv_bfloat16*>(kv_win_cur),
+                        reinterpret_cast<const __nv_bfloat16*>(win_ring_bf16),
+                        bf16_cache, c_len_eff,
+                        topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
+                        reinterpret_cast<__nv_bfloat16*>(out_bf16),
+                        M, H_local, layer_id, num_layers, ratio, index_topk, swa_window, swa_min_pos
                     );
+                    return (int)cudaGetLastError();
                 }
-                csa2_flash_attn_v16_bf16cache_k32_kernel<<<M, 256, 50432, stream>>>(
-                    reinterpret_cast<const __nv_bfloat16*>(q_bf16),
-                    reinterpret_cast<const __nv_bfloat16*>(kv_win_cur),
-                    reinterpret_cast<const __nv_bfloat16*>(win_ring_bf16),
-                    bf16_cache, c_len_eff,
-                    topk_idxs, attn_sink, slot_ids, positions, inv_freqs,
-                    reinterpret_cast<__nv_bfloat16*>(out_bf16),
-                    M, H_local, layer_id, num_layers, ratio, index_topk, swa_window, swa_min_pos
-                );
-                return (int)cudaGetLastError();
             }
         }
         const int32_t* p_table  = nullptr;

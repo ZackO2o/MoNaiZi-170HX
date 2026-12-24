@@ -1,12 +1,12 @@
 //! MoNaiZi 1.0.0 — Persistent NVMe CoW KV Snapshot Store + Sub-Millisecond `/v1/state/fork`
 //!
 //! Architecture for DeepSeek-V4.1-Flash NVFP4 CSA2 1M KV:
-//! - In-memory CoW entries hold refcounted `Arc<Ddr4KvBlob>` so `/v1/state/fork` clones only
+//! In-memory CoW entries hold refcounted `Arc<Ddr4KvBlob>` so `/v1/state/fork` clones only
 //!   lightweight metadata (< 0.1 ms, zero KV byte copy!).
-//! - Bounded LRU memory eviction (`MAX_MEM_ENTRIES`, `MAX_MEM_BYTES`) prevents unbounded Host RAM growth.
-//! - `/v1/state/{id}/save` persists a 4 KiB-aligned `kv_pages.spill` file (`MZKV128\0` magic)
+//! Bounded LRU memory eviction (`MAX_MEM_ENTRIES`, `MAX_MEM_BYTES`) prevents unbounded Host RAM growth.
+//! `/v1/state/{id}/save` persists a 4 KiB-aligned `kv_pages.spill` file (`MZKV128\0` magic)
 //!   plus a BLAKE3-verified `manifest.json` under `<root_dir>/<id>/`.
-//! - `/v1/state/load` strictly validates `state_id` (zero path traversal), enforces section-size caps,
+//! `/v1/state/load` strictly validates `state_id` (zero path traversal), enforces section-size caps,
 //!   and verifies the BLAKE3 digest bit-for-bit before hydrating into memory.
 
 use crate::engine::Ddr4KvBlob;
@@ -266,8 +266,9 @@ impl KvSnapshotStore {
         fs::create_dir_all(&snap_dir)
             .with_context(|| format!("create snapshot dir {}", snap_dir.display()))?;
 
+        let tmp_seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let spill_path = snap_dir.join("kv_pages.spill");
-        let tmp_spill = snap_dir.join("kv_pages.spill.tmp");
+        let tmp_spill = snap_dir.join(format!("kv_pages.spill.tmp.{}", tmp_seq));
         let blob = &entry.blob;
 
         let tok_bytes_len = blob.tokens.len() * 4;
@@ -344,7 +345,7 @@ impl KvSnapshotStore {
         };
 
         let manifest_path = snap_dir.join("manifest.json");
-        let tmp_manifest = snap_dir.join("manifest.json.tmp");
+        let tmp_manifest = snap_dir.join(format!("manifest.json.tmp.{}", tmp_seq));
         fs::write(&tmp_manifest, serde_json::to_vec_pretty(&manifest)?)?;
         fs::rename(&tmp_manifest, &manifest_path)?;
 

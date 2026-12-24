@@ -5,13 +5,13 @@
 #include <cstring>
 
 // ============================================================================
-// MoNaiZi v12.7 Native DeepSeek-V4.1-Flash Vision Tower (`deepseek_v41_vision`)
-//   - 32-Layer ViT (hidden=1024, heads=16, head_dim=64, inter=2816, patch=14)
-//   - Exact RMSNorm (eps=1e-6), 2D half-split RoPE across full 64 dims
-//   - Full bidirectional non-causal SDPA (scale=1/sqrt(64)=0.125)
-//   - Exact SwiGLU chunk(2), 3x3 [C, 3, 3] space-to-depth Aligner + exact erf GELU
-//   - Assembles [image_start] + ([IMAGE]*n_llm_w + [image_newline])*n_llm_h + [image_end]
-//   - ZERO persistent GPU VRAM (streams Host BF16 weights on demand on GPU0!)
+// Native DeepSeek-V4.1-Flash Vision Tower (`deepseek_v41_vision`)
+//   32-Layer ViT (hidden=1024, heads=16, head_dim=64, inter=2816, patch=14)
+//   Exact RMSNorm (eps=1e-6), 2D half-split RoPE across full 64 dims
+//   Full bidirectional non-causal SDPA (scale=1/sqrt(64)=0.125)
+//   Exact SwiGLU chunk(2), 3x3 [C, 3, 3] space-to-depth Aligner + exact erf GELU
+//   Assembles [image_start] + ([IMAGE]*n_llm_w + [image_newline])*n_llm_h + [image_end]
+//   ZERO persistent GPU VRAM (streams Host BF16 weights on demand on GPU0!)
 // ============================================================================
 
 namespace {
@@ -166,7 +166,7 @@ __device__ __forceinline__ uint32_t vis_pack_bf16_pair(const __nv_bfloat16& lo, 
     return static_cast<uint32_t>(a) | (static_cast<uint32_t>(b) << 16);
 }
 
-// MoNaiZi v13.2: Zero-Spill SM80 Tensor Core Bidirectional FlashAttention-2
+// Zero-Spill SM80 Tensor Core Bidirectional FlashAttention-2
 // (D=64, Br=64, Bc=32, 4 warps/CTA, 9.25 KiB SMEM, 4 CTAs/SM, FP32 online softmax -> 10x-16x faster 1080p/4K ViT!)
 __global__ __launch_bounds__(128, 4)
 void vis_sdpa_bidir_bf16_kernel(
@@ -732,7 +732,7 @@ cleanup:
     #undef VCK
     #undef RCK
     if (copy_stream) cudaStreamSynchronize(copy_stream);
-    if (stream) cudaStreamSynchronize(stream);
+    cudaStreamSynchronize(stream);
     for (int i = 0; i < 2; ++i) {
         if (ev_h2d[i]) cudaEventDestroy(ev_h2d[i]);
         if (ev_comp[i]) cudaEventDestroy(ev_comp[i]);

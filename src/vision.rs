@@ -20,8 +20,8 @@ const MAX_DECODE_ALLOC_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB decompression-
 
 /// All 266 `deepseek_v41_vision` + `aligner` + `image_start/newline/end` BF16 weights
 /// stored contiguously in page-locked (pinned) Host RAM (~925.58 MiB):
-///   - 0.00 MiB persistent GPU VRAM!
-///   - Full ~25 GB/s PCIe Gen4 async DMA (4-6x faster than pageable bounce copies!)
+///   0.00 MiB persistent GPU VRAM!
+///   Full ~25 GB/s PCIe Gen4 async DMA (4-6x faster than pageable bounce copies!)
 pub struct VisionHostWeights {
     arena_ptr: *mut u8,
     arena_pinned: bool,
@@ -204,20 +204,25 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
                 || v6.is_multicast()
                 || (seg[0] & 0xFE00) == 0xFC00 // ULA fc00::/7
                 || (seg[0] & 0xFFC0) == 0xFE80 // link-local fe80::/10
+                || (seg[0] & 0xFFC0) == 0xFEC0 // deprecated site-local fec0::/10
                 || v6.to_ipv4_mapped().map(|v4| is_disallowed_ip(IpAddr::V4(v4))).unwrap_or(false)
+                || v6.to_ipv4().map(|v4| is_disallowed_ip(IpAddr::V4(v4))).unwrap_or(false)
         }
     }
 }
 
 /// Fail-closed SSRF guard for remote `http(s)://` image URLs.
-pub fn validate_remote_image_url(url: &str) -> Result<()> {
-    let rest = if let Some(r) = url.strip_prefix("https://") {
-        r
-    } else if let Some(r) = url.strip_prefix("http://") {
-        r
+/// Returns `Some((host, port, ip))` for domain names so `curl --resolve` pins the exact validated IP
+/// (eliminating DNS-rebinding TOCTOU), or `None` when the URL already uses a literal IP.
+pub fn validate_remote_image_url(url: &str) -> Result<Option<(String, u16, IpAddr)>> {
+    let (is_https, rest) = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        (true, &url[8..])
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        (false, &url[7..])
     } else {
         bail!("Unsupported image URL scheme (only http:// and https:// allowed)");
     };
+    let default_port = if is_https { 443u16 } else { 80u16 };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         bail!("Invalid or credentialed image URL authority");
@@ -226,16 +231,19 @@ pub fn validate_remote_image_url(url: &str) -> Result<()> {
         let (ip_str, after) = h
             .split_once(']')
             .ok_or_else(|| anyhow::anyhow!("Malformed IPv6 host in image URL"))?;
-        let port = after
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(if url.starts_with("https://") { 443 } else { 80 });
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>().context("Invalid IPv6 port in image URL")?
+        } else {
+            bail!("Malformed trailing characters after IPv6 host in image URL");
+        };
         (ip_str, port)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
         let port = p.parse::<u16>().context("Invalid port in image URL")?;
         (h, port)
     } else {
-        (authority, if url.starts_with("https://") { 443 } else { 80 })
+        (authority, default_port)
     };
     let h_low = host.to_ascii_lowercase();
     if h_low.is_empty()
@@ -250,22 +258,36 @@ pub fn validate_remote_image_url(url: &str) -> Result<()> {
         if is_disallowed_ip(ip) {
             bail!("Blocked private/loopback/metadata IP '{}'", ip);
         }
-        return Ok(());
+        return Ok(None);
     }
     let addrs = (host, port)
         .to_socket_addrs()
         .with_context(|| format!("Failed to resolve image URL host '{}'", host))?;
-    let mut any = false;
+    let mut first_ip: Option<IpAddr> = None;
     for sa in addrs {
-        any = true;
         if is_disallowed_ip(sa.ip()) {
             bail!("Image URL host '{}' resolved to disallowed IP {}", host, sa.ip());
         }
+        if first_ip.is_none() {
+            first_ip = Some(sa.ip());
+        }
     }
-    if !any {
-        bail!("Image URL host '{}' resolved to no addresses", host);
+    let ip = first_ip.ok_or_else(|| anyhow::anyhow!("Image URL host '{}' resolved to no addresses", host))?;
+    Ok(Some((host.to_string(), port, ip)))
+}
+
+fn decode_base64_capped(b64: &str, label: &str) -> Result<Vec<u8>> {
+    if b64.len() > (MAX_RAW_IMAGE_BYTES * 4) / 3 + 1024 {
+        bail!("Base64 image exceeds {} MiB limit", MAX_RAW_IMAGE_BYTES / (1024 * 1024));
     }
-    Ok(())
+    let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .with_context(|| format!("Failed to base64-decode {}", label))?;
+    if raw.len() > MAX_RAW_IMAGE_BYTES {
+        bail!("Decoded image exceeds {} MiB limit", MAX_RAW_IMAGE_BYTES / (1024 * 1024));
+    }
+    Ok(raw)
 }
 
 fn decode_image_bytes(url_or_b64: &str) -> Result<Vec<u8>> {
@@ -274,39 +296,37 @@ fn decode_image_bytes(url_or_b64: &str) -> Result<Vec<u8>> {
         let (_, b64_part) = rest
             .split_once(',')
             .ok_or_else(|| anyhow::anyhow!("Malformed data: image URL"))?;
-        if b64_part.len() > (MAX_RAW_IMAGE_BYTES * 4) / 3 + 1024 {
-            bail!("Base64 image exceeds {} MiB limit", MAX_RAW_IMAGE_BYTES / (1024 * 1024));
-        }
-        let cleaned: String = b64_part.chars().filter(|c| !c.is_whitespace()).collect();
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(cleaned)
-            .context("Failed to base64-decode data: image URL")?;
-        if raw.len() > MAX_RAW_IMAGE_BYTES {
-            bail!("Decoded image exceeds {} MiB limit", MAX_RAW_IMAGE_BYTES / (1024 * 1024));
-        }
-        return Ok(raw);
+        return decode_base64_capped(b64_part, "data: image URL");
     }
-    if s.starts_with("http://") || s.starts_with("https://") {
-        validate_remote_image_url(s)?;
-        // Disable HTTP redirects (--max-redirs 0, no -L) so a validated public host cannot 302-redirect into loopback/metadata!
-        let out = Command::new("curl")
-            .args([
-                "-fsS",
-                "--proto",
-                "=http,https",
-                "--max-redirs",
-                "0",
-                "--max-filesize",
-                &MAX_RAW_IMAGE_BYTES.to_string(),
-                "--connect-timeout",
-                "10",
-                "--max-time",
-                "20",
-                "--",
-                s,
-            ])
-            .output()
-            .context("Failed to invoke curl for image URL")?;
+    if (s.len() >= 7 && s[..7].eq_ignore_ascii_case("http://"))
+        || (s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://"))
+    {
+        let pinned = validate_remote_image_url(s)?;
+        let max_sz = MAX_RAW_IMAGE_BYTES.to_string();
+        let mut cmd = Command::new("curl");
+        // Disable HTTP redirects (--max-redirs 0) and pin resolved IP (--resolve) to block SSRF & DNS rebinding.
+        cmd.args([
+            "-fsS",
+            "--proto",
+            "=http,https",
+            "--max-redirs",
+            "0",
+            "--max-filesize",
+            &max_sz,
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "20",
+        ]);
+        if let Some((host, port, ip)) = pinned {
+            let ip_str = match ip {
+                IpAddr::V4(v4) => v4.to_string(),
+                IpAddr::V6(v6) => format!("[{}]", v6),
+            };
+            cmd.args(["--resolve", &format!("{}:{}:{}", host, port, ip_str)]);
+        }
+        cmd.args(["--", s]);
+        let out = cmd.output().context("Failed to invoke curl for image URL")?;
         if !out.status.success() {
             bail!(
                 "Image URL fetch failed: {}",
@@ -321,25 +341,14 @@ fn decode_image_bytes(url_or_b64: &str) -> Result<Vec<u8>> {
     if s.contains("://") {
         bail!("Unsupported image URL scheme");
     }
-    if s.len() > (MAX_RAW_IMAGE_BYTES * 4) / 3 + 1024 {
-        bail!("Base64 image exceeds {} MiB limit", MAX_RAW_IMAGE_BYTES / (1024 * 1024));
-    }
-    let cleaned: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(cleaned)
-        .context("Failed to base64-decode image payload")?;
-    if raw.len() > MAX_RAW_IMAGE_BYTES {
-        bail!("Decoded image exceeds {} MiB limit", MAX_RAW_IMAGE_BYTES / (1024 * 1024));
-    }
-    Ok(raw)
+    decode_base64_capped(s, "image payload")
 }
 
-/// MoNaiZi v13.1 Hardened Pure-Rust DeepSeek-V4.1-Flash `image_processor.py` preprocessing:
-///   - Zero Python subprocess spawn, zero pure-Python pixel loop (~10-50x faster on 200x200..4K!)
-///   - SSRF protection on remote URLs + 25 MiB payload cap + 16K/512 MiB decompression-bomb cap
-///   - Exact `plan_image_grid` (min_pixels=295936, patch_size=14, downsample_ratio=3, max_image_tokens=1024)
-///   - Exact Bicubic (CatmullRom) aspect-preserving center pad with gray (127, 127, 127)
-///   - Precomputed 256-entry u8->BF16 LUT + Rayon parallel patchify [n_vit_h, n_vit_w, 3, 14, 14]
+/// Pure-Rust DeepSeek-V4.1-Flash vision preprocessing (zero Python):
+///   SSRF + DNS-rebinding protection, 25 MiB payload cap, 16K/512 MiB decompression-bomb cap
+///   Exact `plan_image_grid` (min_pixels=295936, patch_size=14, downsample_ratio=3, max_image_tokens=1024)
+///   Exact Bicubic (CatmullRom) aspect-preserving center pad with gray (127, 127, 127)
+///   Precomputed 256-entry u8->BF16 LUT + Rayon parallel patchify [n_vit_h, n_vit_w, 3, 14, 14]
 pub fn preprocess_image_to_patches(url_or_b64: &str) -> Result<PreprocessedImage> {
     let raw = decode_image_bytes(url_or_b64)?;
     let mut reader = ImageReader::new(Cursor::new(&raw))
@@ -464,10 +473,14 @@ mod tests {
         assert!(validate_remote_image_url("http://192.168.1.10/a.png").is_err());
         assert!(validate_remote_image_url("http://10.0.0.1/a.png").is_err());
         assert!(validate_remote_image_url("http://[::1]:8100/a.png").is_err());
+        assert!(validate_remote_image_url("http://[::127.0.0.1]/a.png").is_err());
+        assert!(validate_remote_image_url("http://[8.8.8.8]evil/a.png").is_err());
+        assert!(validate_remote_image_url("http://[2001:db8::1]:notaport/a.png").is_err());
         assert!(validate_remote_image_url("http://localhost/a.png").is_err());
         assert!(validate_remote_image_url("file:///etc/passwd").is_err());
         assert!(validate_remote_image_url("http://user:pass@1.1.1.1/a.png").is_err());
         assert!(validate_remote_image_url("https://8.8.8.8/img.png").is_ok());
+        assert!(validate_remote_image_url("HTTPS://8.8.8.8/img.png").is_ok());
     }
 
     #[test]

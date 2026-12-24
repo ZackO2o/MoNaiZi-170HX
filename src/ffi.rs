@@ -1,5 +1,3 @@
-#![allow(dead_code, non_camel_case_types)]
-
 use libc::{c_float, c_int, c_void, size_t};
 
 pub type CudaStream = *mut c_void;
@@ -18,8 +16,8 @@ pub const CUDA_STREAM_NON_BLOCKING: libc::c_uint = 1;
 pub const CUDA_EVENT_DISABLE_TIMING: libc::c_uint = 2;
 
 extern "C" {
-    // ---- CUDA Runtime API ----
-    pub fn cudaGetDeviceCount(count: *mut c_int) -> c_int;
+    // --- CUDA Runtime API ----
+    pub fn cudaGetDevice(device: *mut c_int) -> c_int;
     pub fn cudaDeviceGetPCIBusId(pci_bus_id: *mut libc::c_char, len: c_int, device: c_int) -> c_int;
     pub fn cudaSetDevice(device: c_int) -> c_int;
     pub fn cudaDeviceSynchronize() -> c_int;
@@ -32,7 +30,6 @@ extern "C" {
     pub fn cudaMemsetAsync(dev_ptr: *mut c_void, value: c_int, count: size_t, stream: CudaStream) -> c_int;
     pub fn cudaMemcpy(dst: *mut c_void, src: *const c_void, count: size_t, kind: c_int) -> c_int;
     pub fn cudaMemcpyAsync(dst: *mut c_void, src: *const c_void, count: size_t, kind: c_int, stream: CudaStream) -> c_int;
-    pub fn cudaStreamCreate(stream: *mut CudaStream) -> c_int;
     pub fn cudaStreamCreateWithFlags(stream: *mut CudaStream, flags: libc::c_uint) -> c_int;
     pub fn cudaDeviceGetStreamPriorityRange(least: *mut c_int, greatest: *mut c_int) -> c_int;
     pub fn cudaStreamCreateWithPriority(stream: *mut CudaStream, flags: libc::c_uint, priority: c_int) -> c_int;
@@ -49,7 +46,7 @@ extern "C" {
     pub fn cudaMemGetInfo(free: *mut size_t, total: *mut size_t) -> c_int;
     pub fn cudaGetErrorString(error: c_int) -> *const libc::c_char;
 
-    // ---- CUDA Graphs ----
+    // --- CUDA Graphs ----
     pub fn cudaStreamBeginCapture(stream: CudaStream, mode: c_int) -> c_int;
     pub fn cudaStreamEndCapture(stream: CudaStream, graph: *mut CudaGraph) -> c_int;
     pub fn cudaGraphInstantiateWithFlags(graph_exec: *mut CudaGraphExec, graph: CudaGraph, flags: u64) -> c_int;
@@ -57,12 +54,11 @@ extern "C" {
     pub fn cudaGraphDestroy(graph: CudaGraph) -> c_int;
     pub fn cudaGraphExecDestroy(graph_exec: CudaGraphExec) -> c_int;
 
-    // ---- cuBLAS API ----
+    // --- cuBLAS API ----
     pub fn cublasCreate_v2(handle: *mut CublasHandle) -> c_int;
     pub fn cublasDestroy_v2(handle: CublasHandle) -> c_int;
-    pub fn cublasSetStream_v2(handle: CublasHandle, stream: CudaStream) -> c_int;
 
-    // ---- MoNaiZi Custom sm_80 CUDA Kernels ----
+    // --- MoNaiZi Custom sm_80 CUDA Kernels ----
     pub fn mz_init_luts_on_current_device() -> c_int;
     pub fn mz_init_p2p(num_gpus: c_int) -> c_int;
 
@@ -330,18 +326,6 @@ extern "C" {
         stream: CudaStream,
     ) -> c_int;
 
-    pub fn mz_mxfp4_moe_prealign_prescale(
-        x_bf16: *const c_void,
-        topk_ids: *const i32,
-        deq_scratch_bf16: *mut c_void,
-        tok_scratch: *mut c_void,
-        m: i32,
-        topk: i32,
-        num_experts: i32,
-        do_prescale: i32,
-        stream: CudaStream,
-    ) -> i32;
-
     pub fn mz_mxfp4_moe_tp4_forward(
         cublas: CublasHandle,
         x_bf16: *const c_void,
@@ -514,15 +498,6 @@ extern "C" {
         num_experts: c_int,
         topk: c_int,
         route_scale: c_float,
-        stream: CudaStream,
-    ) -> c_int;
-
-    pub fn mz_clamped_swiglu_bf16(
-        gate_bf16: *const c_void,
-        up_bf16: *const c_void,
-        out_bf16: *mut c_void,
-        num_elems: c_int,
-        limit: c_float,
         stream: CudaStream,
     ) -> c_int;
 
@@ -829,16 +804,6 @@ extern "C" {
         stream: CudaStream,
     ) -> c_int;
 
-    pub fn mz_argmax_rows_f32(
-        logits_f32: *const f32,
-        part_scratch: *mut c_void,
-        out_pairs_8b: *mut c_void,
-        m: c_int,
-        v_local: c_int,
-        vocab_off: c_int,
-        stream: CudaStream,
-    ) -> c_int;
-
     pub fn mz_spec_win_ring_snapshot_bf16(
         win_ring_bf16: *const c_void,
         snap_ring_bf16: *mut c_void,
@@ -1094,6 +1059,7 @@ pub fn align_up(v: usize, align: usize) -> usize {
 /// so CUDA Driver backs 100% of allocations with 2 MiB GPU MMU leaf PTEs (zero 4 KiB/64 KiB
 /// small-page fragmentation & TLB thrash on sparse 384-expert MoE + CSA2 Top-512 KV reads).
 pub struct VramSlabArena {
+    device_id: c_int,
     chunk_bytes: usize,
     slabs: Vec<*mut u8>,
     cur_base: *mut u8,
@@ -1105,10 +1071,29 @@ pub struct VramSlabArena {
 
 unsafe impl Send for VramSlabArena {}
 
+impl Drop for VramSlabArena {
+    fn drop(&mut self) {
+        if self.slabs.is_empty() {
+            return;
+        }
+        unsafe {
+            let _ = cudaSetDevice(self.device_id);
+            for &ptr in &self.slabs {
+                if !ptr.is_null() {
+                    let _ = cudaFree(ptr as *mut c_void);
+                }
+            }
+        }
+    }
+}
+
 impl VramSlabArena {
     pub fn new(chunk_bytes: usize) -> Self {
+        let mut device_id: c_int = 0;
+        let _ = unsafe { cudaGetDevice(&mut device_id) };
         let chunk = align_up(chunk_bytes.max(GPU_BIG_PAGE), GPU_BIG_PAGE);
         Self {
+            device_id,
             chunk_bytes: chunk,
             slabs: Vec::new(),
             cur_base: std::ptr::null_mut(),
@@ -1123,7 +1108,7 @@ impl VramSlabArena {
         let req = bytes.max(16);
         let a = align.max(256);
         self.alloc_count += 1;
-        // Large tensors (> half chunk) get their own exact 2 MiB-multiple slab directly
+        // Large tensors (>= half chunk) get their own exact 2 MiB-multiple slab directly
         if req >= self.chunk_bytes / 2 {
             let sz = align_up(req, GPU_BIG_PAGE);
             let ptr = cuda_alloc::<u8>(sz);
@@ -1131,7 +1116,7 @@ impl VramSlabArena {
             self.total_reserved += sz;
             return ptr;
         }
-        let off = align_up(self.cur_off, a);
+        let mut off = align_up(self.cur_off, a);
         if self.cur_base.is_null() || off + req > self.cur_cap {
             let sz = align_up(self.chunk_bytes.max(req), GPU_BIG_PAGE);
             let ptr = cuda_alloc::<u8>(sz);
@@ -1140,10 +1125,10 @@ impl VramSlabArena {
             self.cur_off = 0;
             self.cur_cap = sz;
             self.total_reserved += sz;
+            off = 0;
         }
-        let off2 = align_up(self.cur_off, a);
-        self.cur_off = off2 + req;
-        unsafe { self.cur_base.add(off2) }
+        self.cur_off = off + req;
+        unsafe { self.cur_base.add(off) }
     }
 
     pub fn alloc<T>(&mut self, count: usize) -> *mut T {
@@ -1176,10 +1161,8 @@ impl VramSlabArena {
         let bytes = count * std::mem::size_of::<T>();
         let sz = align_up(bytes.max(16), GPU_BIG_PAGE);
         let ptr = cuda_alloc::<u8>(sz);
-        if sz > 0 {
-            let rc = unsafe { cudaMemset(ptr as *mut c_void, 0, sz) };
-            cuda_check(rc, "VramSlabArena::bigpage cudaMemset(0)");
-        }
+        let rc = unsafe { cudaMemset(ptr as *mut c_void, 0, sz) };
+        cuda_check(rc, "VramSlabArena::bigpage cudaMemset(0)");
         self.slabs.push(ptr);
         self.total_reserved += sz;
         self.alloc_count += 1;

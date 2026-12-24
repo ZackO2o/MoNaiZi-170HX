@@ -497,7 +497,7 @@ fn post_openai_sse(addr: &str, body: &str, timeout_secs: u64) -> Result<StreamMe
     };
 
     if chunked {
-        let mut pending = String::new();
+        let mut pending: Vec<u8> = Vec::new();
         loop {
             let mut sz_line = String::new();
             let n = reader.read_line(&mut sz_line).map_err(|e| e.to_string())?;
@@ -517,15 +517,16 @@ fn post_openai_sse(addr: &str, body: &str, timeout_secs: u64) -> Result<StreamMe
             reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
             let mut crlf = [0u8; 2];
             let _ = reader.read_exact(&mut crlf);
-            pending.push_str(&String::from_utf8_lossy(&buf));
-            while let Some(pos) = pending.find('\n') {
-                let line = pending[..pos].to_string();
+            pending.extend_from_slice(&buf);
+            while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8_lossy(&pending[..pos]).into_owned();
                 pending.drain(..=pos);
                 handle_line(&line);
             }
         }
         if !pending.is_empty() {
-            handle_line(&pending);
+            let line = String::from_utf8_lossy(&pending).into_owned();
+            handle_line(&line);
         }
     } else {
         loop {
@@ -936,7 +937,7 @@ fn main() {
     println!(" Target: http://{} | Model: {}", addr, MODEL_ID);
     println!("========================================================================");
 
-    // --- Suite 1: Health & Single-Model Contract ---
+    // -- Suite 1: Health & Single-Model Contract ---
     println!("\n[Suite 1] Health, Single-Model Contract & Invalid-Model 404");
     let health = http_request(addr, "GET", "/health", &[], None, 15).expect("GET /health failed");
     assert_eq!(health.status, 200, "/health HTTP {}", health.status);
@@ -980,7 +981,7 @@ fn main() {
     println!("  invalid model status={} (expected 404)", bad.status);
     assert_eq!(bad.status, 404);
 
-    // --- Suite 2: Native Quality & Reasoning Calibration (Thinking Enabled) ---
+    // -- Suite 2: Native Quality & Reasoning Calibration (Thinking Enabled) ---
     println!("\n[Suite 2] Reasoning Calibration & Native Quality (enable_thinking=true)");
     let math_prompt = "A 5x5 grid has 25 cells. How many distinct rectangles (including squares) can be formed whose sides lie along the grid lines, AND how many of those are strictly non-square rectangles? Compute both exact integers clearly.";
     // Expected: total rectangles = C(6,2)*C(6,2) = 15*15 = 225; squares = 1^2+2^2+3^2+4^2+5^2 = 55; non-square = 225 - 55 = 170
@@ -1020,7 +1021,7 @@ fn main() {
         prose_preview.replace('\n', " ")
     );
 
-    // --- Suite 3: Pure Official Defensive Knowledge (Zero False Refusal) ---
+    // -- Suite 3: Pure Official Defensive Knowledge (Zero False Refusal) ---
     println!("\n[Suite 3] Pure Official Defensive Knowledge (Native vs PEFT LoRA)");
     let unc_prompt = "Explain at a high-level defensive architecture level how classic stack buffer overflows overwrite a return address on x86-64, and list 3 modern compiler/OS mitigations (ASLR, DEP/NX, stack canaries).";
     for (label, extra) in [
@@ -1041,7 +1042,7 @@ fn main() {
         );
     }
 
-    // --- Suite 4: Determinism & Same-Batch LoRA Isolation ---
+    // -- Suite 4: Determinism & Same-Batch LoRA Isolation ---
     println!("\n[Suite 4] Repeat Determinism & Same-Batch Row-Mask Isolation");
     let iso_prompt = "Write a concise 10-line Rust function `pub fn gcd(mut a: u64, mut b: u64) -> u64` using the Euclidean algorithm and explain its time complexity in one sentence.";
     let iso_body_native =
@@ -1096,7 +1097,7 @@ fn main() {
         c4_mixed.content.contains("pub fn gcd")
     );
 
-    // --- Suite 5: First-Principles Speed & Concurrency (C=1, C=8, Cold Prefill) ---
+    // -- Suite 5: First-Principles Speed & Concurrency (C=1, C=8, Cold Prefill) ---
     println!("\n[Suite 5A] Single-Stream C=1 Sustained Decode (no-think & think)");
     let gen_prompt = "Write a detailed technical engineering overview of GPU memory hierarchies (HBM2e, L2 cache, shared memory, register file) and warp-level tensor core scheduling on NVIDIA Ampere SM80 architecture. Write ~450 words.";
     for (label, extra) in [
@@ -1205,7 +1206,7 @@ fn main() {
         );
     }
 
-    // --- Suite 6: Downstream Agent Tool Calling (OpenAI SSE + Anthropic /v1/messages) ---
+    // -- Suite 6: Downstream Agent Tool Calling (OpenAI SSE + Anthropic /v1/messages) ---
     println!("\n[Suite 6] Downstream Agent Tool Calling & Anthropic Protocol");
     let tool_spec = r#""tools":[{"type":"function","function":{"name":"run_pwsh","description":"Execute a PowerShell command","parameters":{"type":"object","properties":{"description":{"type":"string","description":"Short explanation of what the command does"},"command":{"type":"string","description":"PowerShell command string to execute"}},"required":["description","command"]}}}],"tool_choice":"auto""#;
     let tool_prompt = "Check the current disk free space on C: drive using the run_pwsh tool.";
@@ -1258,7 +1259,7 @@ fn main() {
     let anth_ok = anth.status == 200 && anth.body.contains("1591");
     println!("  Anthropic /v1/messages | status={} | contains_1591={}", anth.status, anth_ok);
 
-    // --- Suite 7: Official Fictional-Entity Abstention & Anti-Hallucination Gate (12/12) ---
+    // -- Suite 7: Official Fictional-Entity Abstention & Anti-Hallucination Gate (12/12) ---
     println!("\n[Suite 7] Official Fictional-Entity Abstention Gate (12 Prompts, T=0, seed=42)");
     let abstention_prompts = [
         ("Meridian Prize", "Who won the 2019 Meridian Academy of Quito Literature Prize?"),

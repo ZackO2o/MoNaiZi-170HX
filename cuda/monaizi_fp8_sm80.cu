@@ -11,7 +11,7 @@
 using namespace monaizi;
 
 // ============================================================================
-// MoNaiZi v17.2 Startup-Tuned Selective cublasLtMatmul Cache (0 B extra VRAM!)
+// Startup-Tuned Selective cublasLtMatmul Cache (0 B extra VRAM!)
 //   Tunes exact prefill FP8 GEMM shapes ONCE per GPU at startup against cublasGemmEx,
 //   storing the winning cublasLtMatmulAlgo_t ONLY when strictly faster (>1%)!
 //   Zero first-request runtime overhead; uses unused scratch_bf16 tail [52..76) MB!
@@ -66,7 +66,7 @@ static void init_fp8_lt_autotune_current_device() {
     }
     cudaStreamSynchronize(st);
 
-    // MoNaiZi v24.0: TDP-Optimal Startup-Tuned cublasLtMatmul for qkv_a + Shared MoE W1W3 ONLY!
+    // TDP-Optimal Startup-Tuned cublasLtMatmul for qkv_a + Shared MoE W1W3 ONLY!
     // Live 4-GPU 250W TDP + dmon profiling proved wq_b/wo_a/wo_b cublasLt pushed GPU3 to 266W (pclk 1140 MHz)
     // and regressed tbo_attn_compute by +7.5 ms/chk (+22.5 ms/31K); keeping qkv_a (2048x5120) + shared_w1w3
     // captures the full -7.5 ms/chk (-22.5 ms/31K) Attention speedup while staying inside the 250W TDP envelope!
@@ -205,6 +205,7 @@ static bool try_fp8_lt_gemm(
     if (hit == nullptr || !hit->use_lt || hit->ws_bytes > ws_avail) return false;
 
     const float alpha = 1.0f;
+    std::lock_guard<std::mutex> lk(g_lt_mu);
     if (g_lt_op_desc[dev] == nullptr) {
         cublasLtMatmulDesc_t opDesc;
         if (cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
@@ -255,24 +256,9 @@ static bool try_fp8_lt_gemm(
     return (st == CUBLAS_STATUS_SUCCESS);
 }
 
-__device__ __nv_bfloat16 g_fp8_bf16_lut[256];
-
-static float host_decode_fp8(uint8_t b) {
-    int sign = (b >> 7) & 1;
-    int exp  = (b >> 3) & 0xF;
-    int mant = b & 0x7;
-    if (exp == 0) return (mant == 0) ? 0.0f : (sign ? -1.0f : 1.0f) * mant * ldexpf(1.0f, -9);
-    if (exp == 15 && mant == 7) return 0.0f;
-    float v = (1.0f + mant / 8.0f) * ldexpf(1.0f, exp - 7);
-    return sign ? -v : v;
-}
-
 static void init_fp8_smem_carveouts();
 
 void init_fp8_lut_current_device() {
-    __nv_bfloat16 h_lut[256];
-    for (int i = 0; i < 256; ++i) h_lut[i] = __float2bfloat16(host_decode_fp8(static_cast<uint8_t>(i)));
-    cudaMemcpyToSymbol(g_fp8_bf16_lut, h_lut, sizeof(h_lut));
     init_fp8_smem_carveouts();
     init_fp8_lt_autotune_current_device();
 }
@@ -379,11 +365,11 @@ __global__ void repack_fp8_tile32_kernel(
 }
 
 // ============================================================================
-// 2. MoNaiZi v5.0 Zero-Barrier Warp-K-Split FP8 MMA (M <= 16, 1 Launch!)
-//    - 38-56 regs, 0 spills, ZERO __syncthreads() in the K-loop!
-//    - CTA-internal SMEM reduction + coalesced 64B BF16 / 128B FP32 stores
-//    - S == 1: ZERO global partials! S > 1: lock-free 0xFFFFFFFF sentinel poll!
-//    - Supports SINGLE and DUAL-OUTPUT (wq_a+wkv, wq_b+idx.wq_b)!
+// 2. Zero-Barrier Warp-K-Split FP8 MMA (M <= 16, 1 Launch!)
+//    38-56 regs, 0 spills, ZERO __syncthreads() in the K-loop!
+//    CTA-internal SMEM reduction + coalesced 64B BF16 / 128B FP32 stores
+//    S == 1: ZERO global partials! S > 1: lock-free 0xFFFFFFFF sentinel poll!
+//    Supports SINGLE and DUAL-OUTPUT (wq_a+wkv, wq_b+idx.wq_b)!
 // ============================================================================
 template <int TB, int W, int ST, int GPU, int S, bool OUT_F32, bool ACCUM_F32, bool DUAL>
 __global__ void __launch_bounds__(W * 32)
@@ -484,7 +470,7 @@ fp8_v5_ksplit_nobarrier_kernel(
                 for (int gi = 0; gi < GPU; ++gi) {
                     if (c_kg + gi < u1) {
                         const uint8_t sb = __ldg(s_row + c_kg + gi);
-                        const uint32_t e = (sb == 0) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
+                        const uint32_t e = (sb == 0 || sb >= 175) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
                         const uint32_t sd = e | (e << 16);
                         uint32_t xb[TB][4];
                         #pragma unroll
@@ -697,7 +683,7 @@ fp8_v5_grouped_wo_a_nobarrier_kernel(
                 for (int gi = 0; gi < GPU; ++gi) {
                     if (c_kg + gi < u1) {
                         const uint8_t sb = __ldg(s_row + c_kg + gi);
-                        const uint32_t e = (sb == 0) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
+                        const uint32_t e = (sb == 0 || sb >= 175) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
                         const uint32_t sd = e | (e << 16);
                         uint32_t xb[TB][4];
                         #pragma unroll
@@ -799,10 +785,10 @@ fp8_v5_grouped_wo_a_nobarrier_kernel(
 // ============================================================================
 
 // ============================================================================
-// 2d. MoNaiZi v10.0 Direct-Register-X Zero-X-SMEM Zero-Sentinel FP8 MMA (M <= 8, S=1!)
-//     - Eliminates X cp.async + ldmatrix + X SMEM + global sentinel poll!
-//     - W=8 warps (256 threads), ST=3 stages -> 24 KB SMEM (3-4 CTAs/SM!)
-//     - GPU3 proven: wqb 10.4->9.1us (1,388 GB/s), wob 9.7->8.5us (1,234 GB/s)
+// 2d. Direct-Register-X Zero-X-SMEM Zero-Sentinel FP8 MMA (M <= 8, S=1!)
+//     Eliminates X cp.async + ldmatrix + X SMEM + global sentinel poll!
+//     W=8 warps (256 threads), ST=3 stages -> 24 KB SMEM (3-4 CTAs/SM!)
+//     GPU3 proven: wqb 10.4->9.1us (1,388 GB/s), wob 9.7->8.5us (1,234 GB/s)
 // ============================================================================
 template <int W, int GPU, bool OUT_F32, bool ACCUM_F32, bool DUAL>
 __global__ void __launch_bounds__(W * 32)
@@ -881,7 +867,7 @@ fp8_v10_regx_m8_kernel(
                 for (int gi = 0; gi < GPU; ++gi) {
                     if (c_kg + gi < u1) {
                         const uint8_t sb = __ldg(s_row + c_kg + gi);
-                        const uint32_t e = (sb == 0) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
+                        const uint32_t e = (sb == 0 || sb >= 175) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
                         const uint32_t sd = e | (e << 16);
                         const uint32_t* xp = x_row_u32 + (c_kg + gi) * 16;
                         uint32_t xb0 = valid_row ? hmul2u(__ldg(xp +  0), sd) : 0u;
@@ -934,10 +920,10 @@ fp8_v10_regx_m8_kernel(
 }
 
 // ============================================================================
-// 2e. MoNaiZi v12.0 Generalized Direct-Register-X Zero-X-SMEM Zero-Sentinel FP8 MMA (M = 9..32!)
-//     - Eliminates X cp.async, X SMEM, ldmatrix, AND S=2 global sentinel spin-poll!
-//     - Hoists fp8_lo/hi outside TB loop (TB=2,3,4 -> 2x-4x fewer ALU ops!)
-//     - SMEM = max(W*3*64*16, W*TOK*36*4) -> 12-18 KB (W=4) or 24-36 KB (W=8)
+// 2e. Generalized Direct-Register-X Zero-X-SMEM Zero-Sentinel FP8 MMA (M = 9..32!)
+//     Eliminates X cp.async, X SMEM, ldmatrix, AND S=2 global sentinel spin-poll!
+//     Hoists fp8_lo/hi outside TB loop (TB=2,3,4 -> 2x-4x fewer ALU ops!)
+//     SMEM = max(W*3*64*16, W*TOK*36*4) -> 12-18 KB (W=4) or 24-36 KB (W=8)
 // ============================================================================
 template <int TB, int W, bool OUT_F32, bool ACCUM_F32, bool DUAL>
 __global__ void __launch_bounds__(W * 32)
@@ -1020,7 +1006,7 @@ fp8_v12_regx_tb_kernel(
                 issue((i + ST - 1) % ST);
                 const uint4* stp = wring + i * WS;
                 const uint8_t sb = __ldg(s_row + c_kg);
-                const uint32_t e = (sb == 0) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
+                const uint32_t e = (sb == 0 || sb >= 175) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
                 const uint32_t sd = e | (e << 16);
                 const uint4 h0 = stp[lane];
                 const uint4 h1 = stp[32 + lane];
@@ -1081,7 +1067,7 @@ fp8_v12_regx_tb_kernel(
 }
 
 // ============================================================================
-// 2f. MoNaiZi v12.0 Direct-Register-X Zero-X-SMEM Zero-Sentinel Grouped wo_a (M = 9..32!)
+// 2f. Direct-Register-X Zero-X-SMEM Zero-Sentinel Grouped wo_a (M = 9..32!)
 // ============================================================================
 template <int TB, int W>
 __global__ void __launch_bounds__(W * 32)
@@ -1162,7 +1148,7 @@ fp8_v12_regx_woa_tb_kernel(
                 issue((i + ST - 1) % ST);
                 const uint4* stp = wring + i * WS;
                 const uint8_t sb = __ldg(s_row + c_kg);
-                const uint32_t e = (sb == 0) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
+                const uint32_t e = (sb == 0 || sb >= 175) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
                 const uint32_t sd = e | (e << 16);
                 const uint4 h0 = stp[lane];
                 const uint4 h1 = stp[32 + lane];
@@ -1214,9 +1200,9 @@ fp8_v12_regx_woa_tb_kernel(
 }
 
 // ============================================================================
-// 3. MoNaiZi v12.0 1x-HBM Wide Split-K FP8 MMA (M = 33..192, Hoisted Dequant!)
-//    - TB=6 (M=33..48, NCH=1) & TB=12 (M=49..192, NCH=1..2) -> 2x-3x fewer weight reloads!
-//    - Hoists fp8_lo/hi outside TB loop (matches v10_wide_shared_w1w3!)
+// 3. 1x-HBM Wide Split-K FP8 MMA (M = 33..192, Hoisted Dequant!)
+//    TB=6 (M=33..48, NCH=1) & TB=12 (M=49..192, NCH=1..2) -> 2x-3x fewer weight reloads!
+//    Hoists fp8_lo/hi outside TB loop (matches v10_wide_shared_w1w3!)
 // ============================================================================
 template <int TB, int W, int ST, int GPU, bool OUT_F32, bool ACCUM_F32, bool DUAL>
 __global__ void __launch_bounds__(W * 32, (TB <= 6) ? 4 : 3)
@@ -1330,7 +1316,7 @@ fp8_v5_wide_gemm_kernel(
                     for (int gi = 0; gi < GPU; ++gi) {
                         if (c_kg + gi < u1) {
                             const uint8_t sb = __ldg(s_row + c_kg + gi);
-                            const uint32_t e = (sb == 0) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
+                            const uint32_t e = (sb == 0 || sb >= 175) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
                             const uint32_t sd = e | (e << 16);
                             const uint4 h0 = stp[gi * 64 + lane];
                             const uint4 h1 = stp[gi * 64 + 32 + lane];
@@ -1440,7 +1426,7 @@ fp8_v5_wide_reduce_kernel(
     }
 }
 
-// MoNaiZi v10.0 128-thread 2-NT/CTA Hoisted-Dequant Shared W1+W3+SwiGLU (M = 17..192!)
+// 128-thread 2-NT/CTA Hoisted-Dequant Shared W1+W3+SwiGLU (M = 17..192!)
 // W=4 warps/CTA: warp 0,1 = (nt0 gate,up), warp 2,3 = (nt1 gate,up), sharing X in SMEM!
 // Hoists FP8 dequant OUTSIDE the TB loop -> GPU3: M=48 24.8->21.4us, M=96 35.7->29.3us, M=192 63.0->38.1us (-1.00ms/40L!)
 template <int TB, int ST>
@@ -1545,7 +1531,7 @@ fp8_v10_wide_shared_w1w3_kernel(
                     const uint4* stp = smem + i * STG + warp * WS;
                     const uint32_t st = sbase + i * STG * 16;
                     const uint8_t sb = __ldg(s_row + c_kg);
-                    const uint32_t e = (sb == 0) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
+                    const uint32_t e = (sb == 0 || sb >= 175) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
                     const uint32_t sd = e | (e << 16);
                     const uint4 h0 = stp[lane];
                     const uint4 h1 = stp[32 + lane];
@@ -1774,7 +1760,7 @@ fp8_v5_wide_grouped_wo_a_kernel(
                     for (int gi = 0; gi < GPU; ++gi) {
                         if (c_kg + gi < u1) {
                             const uint8_t sb = __ldg(s_row + c_kg + gi);
-                            const uint32_t e = (sb == 0) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
+                            const uint32_t e = (sb == 0 || sb >= 175) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
                             const uint32_t sd = e | (e << 16);
                             const uint4 h0 = stp[gi * 64 + lane];
                             const uint4 h1 = stp[gi * 64 + 32 + lane];
@@ -1863,7 +1849,7 @@ __global__ void dequant_fp8_tile32_strip_to_bf16_kernel(
     const size_t tile_idx = static_cast<size_t>(nt_glb) * KG + kg;
     const uint8_t sb = __ldg(s_tile + grp * gs_stride + tile_idx);
     constexpr uint32_t k2p80 = 0x67806780u;
-    const uint32_t e = (sb == 0) ? 0u : (static_cast<uint32_t>(sb + 40) << 7);
+    const uint32_t e = (sb == 0 || sb >= 215) ? 0u : (static_cast<uint32_t>(sb + 40) << 7);
     const uint32_t sd = e | (e << 16);
 
     const int4* tp = w_tile + grp * gw_stride + tile_idx * 64 + lane;
@@ -2065,7 +2051,7 @@ static inline void launch_v5_fp8(
         if (M <= 8) {
             if constexpr (DUAL) {
                 if (NT <= 64 && KG >= 32 && part_wide != nullptr && part_sent != nullptr) {
-                    // MoNaiZi v12.2: Split-K Direct-RegX Zero-Sentinel for NT<=64 (qkv_a: 64*4=256 CTAs saturating all 108 SMs!)
+                    // Split-K Direct-RegX Zero-Sentinel for NT<=64 (qkv_a: 64*4=256 CTAs saturating all 108 SMs!)
                     // Caller passes zero-initialized sync_cnt (s.d_sync_cnt) for M <= 8!
                     constexpr int W = 4, S_sp = 4;
                     constexpr int SMEM = W * 3 * 64 * 16; // 12 KB
@@ -2073,14 +2059,14 @@ static inline void launch_v5_fp8(
                         x, w1, s1, n1, w2, s2, n2, y1, y2, part_wide, reinterpret_cast<int32_t*>(part_sent), M, K, S_sp
                     );
                 } else {
-                    // MoNaiZi v12.3: W=8 proven faster than W=4 on GPU3 for wq_b+idx!
+                    // W=8 proven faster than W=4 on GPU3 for wq_b+idx!
                     constexpr int W = 8, GPU = 1;
                     constexpr int SMEM = W * 3 * 64 * GPU * 16; // 24 KB
                     auto k = fp8_v10_regx_m8_kernel<8, 1, OUT_F32, ACCUM_F32, DUAL>;
                     k<<<NT, 256, SMEM, stream>>>(x, w1, s1, n1, w2, s2, n2, y1, y2, M, K);
                 }
             } else if (NT >= 64 && KG >= 8) {
-                // MoNaiZi v12.3: W=8 proven faster than W=4 on GPU3 for wo_b/wq_b/sh2 (14.8us vs 19.4us)!
+                // W=8 proven faster than W=4 on GPU3 for wo_b/wq_b/sh2 (14.8us vs 19.4us)!
                 constexpr int W = 8, GPU = 1;
                 constexpr int SMEM = W * 3 * 64 * GPU * 16; // 24 KB
                 auto k = fp8_v10_regx_m8_kernel<8, 1, OUT_F32, ACCUM_F32, DUAL>;
@@ -2105,7 +2091,7 @@ static inline void launch_v5_fp8(
                 }
             }
         } else if (M <= 16) {
-            // MoNaiZi v12.0 Direct-Register-X TB=2 Zero-X-SMEM Zero-Sentinel!
+            // Direct-Register-X TB=2 Zero-X-SMEM Zero-Sentinel!
             if (NT <= 80) {
                 constexpr int SMEM = 8 * 3 * 64 * 16; // 24 KB (>= 8*16*36*4 = 18.4 KB)
                 fp8_v12_regx_tb_kernel<2, 8, OUT_F32, ACCUM_F32, DUAL><<<NT, 256, SMEM, stream>>>(x, w1, s1, n1, w2, s2, n2, y1, y2, M, K);
@@ -2114,7 +2100,7 @@ static inline void launch_v5_fp8(
                 fp8_v12_regx_tb_kernel<2, 4, OUT_F32, ACCUM_F32, DUAL><<<NT, 128, SMEM, stream>>>(x, w1, s1, n1, w2, s2, n2, y1, y2, M, K);
             }
         } else if (M <= 24) {
-            // MoNaiZi v12.0 Direct-Register-X TB=3 Zero-X-SMEM Zero-Sentinel!
+            // Direct-Register-X TB=3 Zero-X-SMEM Zero-Sentinel!
             if (NT <= 80) {
                 constexpr int SMEM = 8 * 24 * 36 * 4; // 27.6 KB (>= 24.6 KB)
                 fp8_v12_regx_tb_kernel<3, 8, OUT_F32, ACCUM_F32, DUAL><<<NT, 256, SMEM, stream>>>(x, w1, s1, n1, w2, s2, n2, y1, y2, M, K);
@@ -2123,7 +2109,7 @@ static inline void launch_v5_fp8(
                 fp8_v12_regx_tb_kernel<3, 4, OUT_F32, ACCUM_F32, DUAL><<<NT, 128, SMEM, stream>>>(x, w1, s1, n1, w2, s2, n2, y1, y2, M, K);
             }
         } else {
-            // MoNaiZi v12.0 Direct-Register-X TB=4 Zero-X-SMEM Zero-Sentinel!
+            // Direct-Register-X TB=4 Zero-X-SMEM Zero-Sentinel!
             if (NT <= 80) {
                 constexpr int SMEM = 8 * 32 * 36 * 4; // 36.8 KB (>= 24.6 KB)
                 fp8_v12_regx_tb_kernel<4, 8, OUT_F32, ACCUM_F32, DUAL><<<NT, 256, SMEM, stream>>>(x, w1, s1, n1, w2, s2, n2, y1, y2, M, K);
@@ -2135,9 +2121,9 @@ static inline void launch_v5_fp8(
         return;
     }
 
-    // MoNaiZi v12.2 Zero-Spill Wide Split-K (M = 33..192):
-    //   - Uses TB=6 (BM=48, 117 regs, ZERO register spills, 4 CTAs/SM!) everywhere (killed TB=12's 580 B spills!)
-    //   - Floor-aligned S = sms / base_ctas -> ZERO 108-SM wave-tail cliffs!
+    // Zero-Spill Wide Split-K (M = 33..192):
+    //   Uses TB=6 (BM=48, 117 regs, ZERO register spills, 4 CTAs/SM!) everywhere (killed TB=12's 580 B spills!)
+    //   Floor-aligned S = sms / base_ctas -> ZERO 108-SM wave-tail cliffs!
     {
         constexpr int TB = 6, W = 4, ST = 3, GPU = 1, BM = TB * 8;
         constexpr int SMEM = ST * (W * 64 * GPU + 32 * TB * GPU) * 16; // 21.5 KB
@@ -2181,15 +2167,17 @@ __global__ void fp8_v76_clamped_swiglu_2n_kernel(
         for (int j = 0; j < 4; ++j) {
             float2 gf = __bfloat1622float2(g2[j]);
             float2 uf = __bfloat1622float2(u2[j]);
-            float gx = fminf(gf.x, limit), ux = fmaxf(-limit, fminf(uf.x, limit));
-            float gy = fminf(gf.y, limit), uy = fmaxf(-limit, fminf(uf.y, limit));
+            float gx = (limit > 0.0f) ? fminf(gf.x, limit) : gf.x;
+            float ux = (limit > 0.0f) ? fmaxf(-limit, fminf(uf.x, limit)) : uf.x;
+            float gy = (limit > 0.0f) ? fminf(gf.y, limit) : gf.y;
+            float uy = (limit > 0.0f) ? fmaxf(-limit, fminf(uf.y, limit)) : uf.y;
             o2[j] = __floats2bfloat162_rn((gx / (1.0f + __expf(-gx))) * ux, (gy / (1.0f + __expf(-gy))) * uy);
         }
         reinterpret_cast<float4*>(out + static_cast<size_t>(m) * N)[c8] = *reinterpret_cast<const float4*>(o2);
     }
 }
 
-// MoNaiZi v11.0 Direct-Register-X Split-K Grouped wo_a (M <= 8, GNT=32, S=8 -> 256 CTAs!)
+// Direct-Register-X Split-K Grouped wo_a (M <= 8, GNT=32, S=8 -> 256 CTAs!)
 // Live-verified GPU3: 10.00 -> 7.91 us/layer (-21%, -0.08 ms/40L at c=1)!
 template <int W>
 __global__ void __launch_bounds__(W * 32)
@@ -2244,7 +2232,7 @@ fp8_v11_regx_m8_woa_splitk_kernel(
                 issue((i + ST - 1) % ST);
                 const uint4* stp = wring + i * WS;
                 const uint8_t sb = __ldg(s_row + c_kg);
-                const uint32_t e = (sb == 0) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
+                const uint32_t e = (sb == 0 || sb >= 175) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
                 const uint32_t sd = e | (e << 16);
                 const uint32_t* xp = x_row_u32 + c_kg * 16;
                 uint32_t xb0 = valid_row ? hmul2u(__ldg(xp + 0), sd) : 0u;
@@ -2298,7 +2286,7 @@ fp8_v11_regx_m8_woa_splitk_kernel(
     }
 }
 
-// MoNaiZi v12.2: Split-K Direct-Register-X Zero-Sentinel Dual FP8 MMA for M <= 8, NT <= 64 (qkv_a: 64*4=256 CTAs!)
+// Split-K Direct-Register-X Zero-Sentinel Dual FP8 MMA for M <= 8, NT <= 64 (qkv_a: 64*4=256 CTAs!)
 template <int W>
 __global__ void __launch_bounds__(W * 32)
 fp8_v12_regx_m8_dual_splitk_kernel(
@@ -2356,7 +2344,7 @@ fp8_v12_regx_m8_dual_splitk_kernel(
                 issue((i + ST - 1) % ST);
                 const uint4* stp = wring + i * WS;
                 const uint8_t sb = __ldg(s_row + c_kg);
-                const uint32_t e = (sb == 0) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
+                const uint32_t e = (sb == 0 || sb >= 175) ? 0u : (static_cast<uint32_t>(sb + 80) << 7);
                 const uint32_t sd = e | (e << 16);
                 const uint32_t* xp = x_row_u32 + c_kg * 16;
                 uint32_t xb0 = valid_row ? hmul2u(__ldg(xp + 0), sd) : 0u;
@@ -2413,9 +2401,9 @@ fp8_v12_regx_m8_dual_splitk_kernel(
 }
 
 // ============================================================================
-// 8. MoNaiZi v12.0 Bandwidth-Saturated BF16 MMA LM Head + Fused Online Argmax
-//    - Eliminates skinny-M cuBLAS overhead + 13.5 MB FP32 logits write/read + argmax launch!
-//    - 3-stage cp.async + ldmatrix.x4 + mma.m16n8k16 + zero-SMEM warp-shuffle online argmax!
+// 8. Bandwidth-Saturated BF16 MMA LM Head + Fused Online Argmax
+//    Eliminates skinny-M cuBLAS overhead + 13.5 MB FP32 logits write/read + argmax launch!
+//    3-stage cp.async + ldmatrix.x4 + mma.m16n8k16 + zero-SMEM warp-shuffle online argmax!
 // ============================================================================
 struct LmValIdPair {
     float val;
@@ -2646,9 +2634,6 @@ static void init_fp8_smem_carveouts() {
     auto set100 = [](const void* fn) {
         cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     };
-    set100(reinterpret_cast<const void*>(fp8_v10_regx_m8_kernel<4, 1, false, false, false>));
-    set100(reinterpret_cast<const void*>(fp8_v10_regx_m8_kernel<4, 1, false, false, true>));
-    set100(reinterpret_cast<const void*>(fp8_v10_regx_m8_kernel<4, 1, true, false, false>));
     set100(reinterpret_cast<const void*>(fp8_v10_regx_m8_kernel<8, 1, false, false, false>));
     set100(reinterpret_cast<const void*>(fp8_v10_regx_m8_kernel<8, 1, false, false, true>));
     set100(reinterpret_cast<const void*>(fp8_v12_regx_tb_kernel<2, 4, false, false, false>));
@@ -2758,7 +2743,7 @@ int mz_fp8_linear_bf16(
         );
         if (st != CUBLAS_STATUS_SUCCESS) return (int)st;
     }
-    return 0;
+    return (int)cudaGetLastError();
 }
 
 __global__ void fp8_v125_split_qkv_bf16_kernel(
@@ -2781,7 +2766,7 @@ __global__ void fp8_v125_split_qkv_bf16_kernel(
     }
 }
 
-// MoNaiZi v17.3: Single-pass Fused split_qkv + exact FP32 Q-RMSNorm (eliminates 120 launches & 3.2 GB HBM R+W / 31K!)
+// Single-pass Fused split_qkv + exact FP32 Q-RMSNorm (eliminates 120 launches & 3.2 GB HBM R+W / 31K!)
 __global__ void fp8_v173_split_qkv_qnorm_bf16_kernel(
     const uint4* __restrict__ y_both,
     const uint4* __restrict__ q_norm_w,
@@ -2942,7 +2927,7 @@ int mz_fp8_fused_qkv_bf16(
         launch_v5_fp8<false, false, true>(x, w1, sq_tile, nq, w2, skv_tile, nkv, yq_bf16, ykv_bf16, part_wide, part_sent, M, K, sms, stream);
         return (int)cudaGetLastError();
     }
-    // MoNaiZi v12.5: Single Fused dequant(wq+wkv) + 1x cuBLAS GEMM + coalesced float4 split for M > 128!
+    // Single Fused dequant(wq+wkv) + 1x cuBLAS GEMM + coalesced float4 split for M > 128!
     const int ntot = nq + nkv;
     const size_t w_elems = static_cast<size_t>(ntot) * K;
     const size_t out_elems = static_cast<size_t>(M) * ntot;
@@ -3010,7 +2995,7 @@ int mz_fp8_shared_w1w3_swiglu_bf16(
     const int sms = get_current_device_sms();
 
     if (M <= 192) {
-        // MoNaiZi v12.2: ZERO-SPIN Non-Blocking Wide Shared W1+W3+SwiGLU for ALL M = 1..192!
+        // ZERO-SPIN Non-Blocking Wide Shared W1+W3+SwiGLU for ALL M = 1..192!
         // Eliminates sentinel spin-wait SM starvation when co-scheduled on side_stream alongside mxfp4_W1W3,
         // and kills TB=12's 580-byte register spills!
         const int ny = (NT + 1) >> 1;
@@ -3063,7 +3048,7 @@ int mz_fp8_shared_w1w3_swiglu_bf16(
         return (int)cudaGetLastError();
     }
 
-    // v7.6 Prefill Shared W1+W3 Single Fused cuBLAS GEMM (reads X ONCE instead of 2x, 2x wider N, float4 SwiGLU!)
+    // Prefill Shared W1+W3 Single Fused cuBLAS GEMM (reads X ONCE instead of 2x, 2x wider N, float4 SwiGLU!)
     const size_t w_elems = static_cast<size_t>(N) * K;
     const size_t out_elems = static_cast<size_t>(M) * (2 * N);
     if ((N % 8 == 0) && (2 * w_elems + out_elems) <= 39000000ULL) {
@@ -3136,7 +3121,7 @@ int mz_fp8_grouped_wo_a_bf16(
         uint32_t* part_sent = reinterpret_cast<uint32_t*>(sync_cnt);
         if (M <= 8) {
             if (GNT <= 64 && KG >= 32 && scratch_bf16 != nullptr) {
-                // MoNaiZi v11.1 Direct-Register-X Split-K S=8 (exact GNT=64 wo_a: 10.14 -> 9.36 us on GPU3!)
+                // Direct-Register-X Split-K S=8 (exact GNT=64 wo_a: 10.14 -> 9.36 us on GPU3!)
                 // Caller passes zero-initialized sync_cnt (s.d_sync_cnt) for M <= 8!
                 constexpr int W = 4, S_sp = 8;
                 constexpr int SMEM = W * 3 * 64 * 16; // 12 KB
@@ -3150,12 +3135,7 @@ int mz_fp8_grouped_wo_a_bf16(
             } else {
                 constexpr int TB = 1, W = 4, ST = 3, GPU = 1;
                 constexpr int SMEM = W * ST * (64 * GPU + 32 * TB * GPU) * 16;
-                int S = (GNT < sms && (GNT * 2) <= sms * 2 && KG >= 8) ? 2 : 1;
-                if (S == 2) {
-                    fp8_v5_grouped_wo_a_nobarrier_kernel<1, 4, 3, 1, 2><<<dim3(2, GNT), 128, SMEM, stream>>>(x, wt, w_scale_tile, y, part_sent, M, G, N, K);
-                } else {
-                    fp8_v5_grouped_wo_a_nobarrier_kernel<1, 4, 3, 1, 1><<<dim3(1, GNT), 128, SMEM, stream>>>(x, wt, w_scale_tile, y, part_sent, M, G, N, K);
-                }
+                fp8_v5_grouped_wo_a_nobarrier_kernel<1, 4, 3, 1, 1><<<dim3(1, GNT), 128, SMEM, stream>>>(x, wt, w_scale_tile, y, part_sent, M, G, N, K);
             }
         } else if (M <= 16) {
             if (GNT <= 80) {
@@ -3185,7 +3165,7 @@ int mz_fp8_grouped_wo_a_bf16(
         return (int)cudaGetLastError();
     }
 
-    // MoNaiZi v12.6: Zero-contention TB=6 beats StridedBatched cuBLAS end-to-end at M=192 (-0.70ms on GPU3, no side_cublas clash!)
+    // Zero-contention TB=6 beats StridedBatched cuBLAS end-to-end at M=192 (-0.70ms on GPU3, no side_cublas clash!)
     if (M <= 192) {
         const int ny = G * ((NT + 3) / 4);
         float* part = reinterpret_cast<float*>(scratch_bf16);
@@ -3222,7 +3202,7 @@ int mz_fp8_grouped_wo_a_bf16(
     const size_t lt_cap = (78000000ULL > used_b) ? (78000000ULL - used_b) : 0ULL;
     void* lt_ws = static_cast<uint8_t*>(scratch_bf16) + used_b;
     if (try_fp8_lt_gemm(scratch_bf16, x_bf16, y_bf16, lt_ws, lt_cap, N, M, K, G, 0, 0.0f, stream)) {
-        return 0;
+        return (int)cudaGetLastError();
     }
 
     cublasSetStream(cublas, stream);
@@ -3240,7 +3220,7 @@ int mz_fp8_grouped_wo_a_bf16(
         CUBLAS_COMPUTE_32F,
         CUBLAS_GEMM_DEFAULT_TENSOR_OP
     );
-    return (st == CUBLAS_STATUS_SUCCESS) ? 0 : (int)st;
+    return (st == CUBLAS_STATUS_SUCCESS) ? (int)cudaGetLastError() : (int)st;
 }
 
 int mz_bf16_linear(
@@ -3334,7 +3314,7 @@ int mz_act_quant_dequant_fp8_bf16(void* x_bf16, int M, int K, cudaStream_t strea
 }
 
 // ============================================================================
-// MoNaiZi v13.2: Zero-Spill SM80 Local Top-64 Extractor for TP4 Gumbel-Max!
+// Zero-Spill SM80 Local Top-64 Extractor for TP4 Gumbel-Max!
 //   256 threads/CTA, 512-elem SMEM bitonic merge-sort -> 512 B/row D2H (1,010x less PCIe!)
 // ============================================================================
 __device__ __forceinline__ bool top64_gt(float va, int32_t ia, float vb, int32_t ib) {
@@ -3373,20 +3353,20 @@ void top64_rows_f32_kernel(
     __shared__ float sm_v[1024];
     __shared__ int32_t sm_i[1024];
 
-    sm_v[tid]       = (tid < V) ? row[tid] : -1e30f;
-    sm_i[tid]       = (tid < V) ? (vocab_start + tid) : -1;
-    sm_v[tid + 256] = (tid + 256 < V) ? row[tid + 256] : -1e30f;
-    sm_i[tid + 256] = (tid + 256 < V) ? (vocab_start + tid + 256) : -1;
+    sm_v[tid]       = (tid < V) ? row[tid] : -INFINITY;
+    sm_i[tid]       = (tid < V) ? (vocab_start + tid) : 0x7FFFFFFF;
+    sm_v[tid + 256] = (tid + 256 < V) ? row[tid + 256] : -INFINITY;
+    sm_i[tid + 256] = (tid + 256 < V) ? (vocab_start + tid + 256) : 0x7FFFFFFF;
     __syncthreads();
     top64_bitonic512(sm_v, sm_i, tid);
 
     for (int base = 512; base < V; base += 512) {
         const int q0 = base + tid;
         const int q1 = base + tid + 256;
-        sm_v[512 + tid]       = (q0 < V) ? row[q0] : -1e30f;
-        sm_i[512 + tid]       = (q0 < V) ? (vocab_start + q0) : -1;
-        sm_v[512 + tid + 256] = (q1 < V) ? row[q1] : -1e30f;
-        sm_i[512 + tid + 256] = (q1 < V) ? (vocab_start + q1) : -1;
+        sm_v[512 + tid]       = (q0 < V) ? row[q0] : -INFINITY;
+        sm_i[512 + tid]       = (q0 < V) ? (vocab_start + q0) : 0x7FFFFFFF;
+        sm_v[512 + tid + 256] = (q1 < V) ? row[q1] : -INFINITY;
+        sm_i[512 + tid + 256] = (q1 < V) ? (vocab_start + q1) : 0x7FFFFFFF;
         __syncthreads();
         top64_bitonic512(sm_v + 512, sm_i + 512, tid);
         for (int pass = 0; pass < 2; ++pass) {

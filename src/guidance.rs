@@ -1,4 +1,4 @@
-//! MoNaiZi v12.8 — Native Pure-Rust `llguidance` Structured Outputs Engine
+//! Native Pure-Rust `llguidance` Structured Outputs Engine
 //!
 //! Compiles a `TokTrie` + `ParserFactory` from `tokenizer.json` ONCE at startup, then spawns
 //! lightweight per-request `GuidanceMatcher` instances for OpenAI `response_format`

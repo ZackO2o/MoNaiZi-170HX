@@ -66,7 +66,7 @@ __global__ void capture_mhc_mean_tap_kernel(
 // ============================================================================
 // 2. Fused DSpark KV post-processing:
 //    RMSNorm(kv, kv_norm) -> RoPE(tail 64, theta=10000) -> Block-32 FP8 QDQ
-//    -> scatter into win_kv_pool[slot, pos & 127, 512] (or in-place if null!)
+//    > scatter into win_kv_pool[slot, pos & 127, 512] (or in-place if null!)
 // ============================================================================
 __global__ void dspark_kv_norm_rope_qdq_scatter_kernel(
     __nv_bfloat16* __restrict__ kv_buf,         // [N, 512]
@@ -435,7 +435,7 @@ dspark_bidir_flash_attn_wmma_gqa16_kernel(
 
     const float inv0 = 1.0f / s_l[g];
     const float inv8 = 1.0f / s_l[g + 8];
-    const float fpos = static_cast<float>(draft_positions[m_d]);
+    const double dpos = static_cast<double>(draft_positions[m_d]);
     __nv_bfloat16* out_row0 = o_local + (static_cast<size_t>(m_d) * 16 + g) * kHeadDim;
     __nv_bfloat16* out_row8 = o_local + (static_cast<size_t>(m_d) * 16 + (g + 8)) * kHeadDim;
     #pragma unroll
@@ -448,7 +448,7 @@ dspark_bidir_flash_attn_wmma_gqa16_kernel(
         if (wid == 7) {
             const int p = (d0 - 448) >> 1;
             double sd, cd;
-            sincos(static_cast<double>(fpos) * static_cast<double>(__ldg(freqs32 + p)), &sd, &cd);
+            sincos(dpos * static_cast<double>(__ldg(freqs32 + p)), &sd, &cd);
             float s = static_cast<float>(sd), cs = static_cast<float>(cd);
             float rx0 = x0 * cs + x1 * s, rx1 = -x0 * s + x1 * cs;
             float ry0 = y0 * cs + y1 * s, ry1 = -y0 * s + y1 * cs;
@@ -664,7 +664,7 @@ dspark_markov_batched_part_argmax_kernel(
     }
 }
 
-// MoNaiZi v12.5: Tensor-Core cuBLAS Markov-256 Gather + Coalesced float4 Add+Argmax (28.7x faster at B=32: 0.123ms vs 3.53ms!)
+// Tensor-Core cuBLAS Markov-256 Gather + Coalesced float4 Add+Argmax (28.7x faster at B=32: 0.123ms vs 3.53ms!)
 __global__ void dspark_gather_mk_emb_kernel(
     const int32_t* __restrict__ prev_toks,
     const __nv_bfloat16* __restrict__ mk_embed,
@@ -786,7 +786,7 @@ __global__ void dspark_final_local_argmax_kernel(
     }
 }
 
-// MoNaiZi v12.0: 1-Stage Direct 3-Peer st.release.sys P2P Argmax (ZERO __threadfence_system(), 1 PCIe RTT vs 2!)
+// 1-Stage Direct 3-Peer st.release.sys P2P Argmax (single system fence + 1 PCIe RTT, B <= 64)
 struct DsparkPtrs4 { void* p[4]; };
 struct DsparkFlags4 { uint32_t* f[4]; };
 
@@ -944,7 +944,7 @@ __global__ void spec_win_ring_snapshot_kernel(
     const int j     = blockIdx.z;
     const int layer = blockIdx.y;
     const int d     = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= snap_cnt || layer >= num_layers || d >= kHeadDim) return;
+    if (j >= snap_cnt || j >= kMaxSnap || layer >= num_layers || d >= kHeadDim) return;
     const int ridx = (base_pos + j) & (kSwaWin - 1);
     const size_t src = (((static_cast<size_t>(slot_id) * num_layers + layer) * kSwaWin) + ridx) * kHeadDim + d;
     const size_t dst = ((static_cast<size_t>(layer) * kMaxSnap) + j) * kHeadDim + d;
@@ -1030,7 +1030,7 @@ __global__ void dspark_pack_k_rows_bf16_kernel(
     }
 }
 
-// MoNaiZi v11.0 5x-Less-H2D DSpark Embed Scatter: copies [B, H] root embeds + GPU-resident [H] noise embed -> [B * blk, H]!
+// 5x-Less-H2D DSpark Embed Scatter: copies [B, H] root embeds + GPU-resident [H] noise embed -> [B * blk, H]!
 __global__ void dspark_scatter_embed_bf16_kernel(
     const __nv_bfloat16* __restrict__ root_embeds, // [B, H]
     const __nv_bfloat16* __restrict__ noise_embed, // [H]
@@ -1050,8 +1050,7 @@ __global__ void dspark_scatter_embed_bf16_kernel(
     reinterpret_cast<uint4*>(dst_embeds + static_cast<size_t>(row) * H)[d8] = __ldg(src + d8);
 }
 
-// MoNaiZi v11.0 Single-Launch Batched Speculative KV Rollback (win_ring + even carry for ALL N_rb slots in 1 kernel!)
-// Replaces 2*B (up to 64!) serial kernel launches on prose c=32!
+// Single-launch batched speculative KV rollback (win_ring + even carry for all N_rb slots)
 // meta_i32 layout: [N_rb, 4] = {slot_id, base_pos, new_len, restore_cnt}
 __global__ void spec_rollback_batch_kernel(
     const __nv_bfloat16* __restrict__ snap_ring,       // [max_slots, num_layers, kMaxSnap, 512]
@@ -1069,13 +1068,13 @@ __global__ void spec_rollback_batch_kernel(
     const int base_pos    = meta_i32[bi * 4 + 1];
     const int new_len     = meta_i32[bi * 4 + 2];
     const int restore_cnt = meta_i32[bi * 4 + 3];
-    if (restore_cnt <= 0) return;
 
     const int item = blockIdx.y; // 0..num_layers-1 = win_ring layer; num_layers..num_layers+2 = carry kv_src 0..2
-    const int d8 = threadIdx.x;  // 0..63 (64 * 8 = 512 bf16!)
+    const int d8 = threadIdx.x;  // 0..63 (64 * 8 = 512 bf16)
     if (d8 >= (kHeadDim >> 3)) return;
 
     if (item < num_layers) {
+        if (restore_cnt <= 0) return;
         const int layer = item;
         const size_t snap_slot_base = (static_cast<size_t>(slot_id) * num_layers + layer) * kMaxSnap;
         const size_t win_slot_base  = (static_cast<size_t>(slot_id) * num_layers + layer) * kSwaWin;
@@ -1101,7 +1100,7 @@ __global__ void spec_rollback_batch_kernel(
     }
 }
 
-// MoNaiZi v11.0 Single-Launch Batched Speculative KV Snapshot (meta: [N_sn * 3] = {slot_id, base_pos, snap_cnt})
+// Single-launch batched speculative KV snapshot (meta: [N_sn * 3] = {slot_id, base_pos, snap_cnt})
 __global__ void spec_snapshot_batch_kernel(
     const __nv_bfloat16* __restrict__ win_ring, // [max_slots, num_layers, 128, 512]
     __nv_bfloat16* __restrict__ snap_ring,      // [max_slots, num_layers, kMaxSnap, 512]
@@ -1114,7 +1113,7 @@ __global__ void spec_snapshot_batch_kernel(
     if (bi >= n_sn || layer >= num_layers || d8 >= (kHeadDim >> 3)) return;
     const int slot_id  = meta_i32[bi * 3 + 0];
     const int base_pos = meta_i32[bi * 3 + 1];
-    const int snap_cnt = meta_i32[bi * 3 + 2];
+    const int snap_cnt = min(meta_i32[bi * 3 + 2], kMaxSnap);
     const size_t win_slot_base  = (static_cast<size_t>(slot_id) * num_layers + layer) * kSwaWin;
     const size_t snap_slot_base = (static_cast<size_t>(slot_id) * num_layers + layer) * kMaxSnap;
     for (int j = 0; j < snap_cnt; ++j) {
@@ -1249,11 +1248,13 @@ int mz_dspark_markov_step_p2p_argmax(
     cudaStream_t stream
 ) {
     (void)s1_bufs_0; (void)s1_bufs_1; (void)s2_bufs_1; (void)f1_ptrs;
+    if (B <= 0) return 0;
+    if (B > 64 || D_mk != 256) return static_cast<int>(cudaErrorInvalidValue);
     ValIdPair* part = reinterpret_cast<ValIdPair*>(part_scratch);
     ValIdPair* loc  = reinterpret_cast<ValIdPair*>(local_best_scratch);
     int n_ctas;
     if (cublas != nullptr && dot_scratch != nullptr && B >= 1 && B <= 32 && D_mk == 256 && ((V_local & 3) == 0)) {
-        // MoNaiZi v12.5: Tensor-Core cuBLAS Markov-256 + Coalesced float4 Add+Coupled-Gumbel-Argmax
+        // Tensor-Core cuBLAS Markov-256 + Coalesced float4 Add+Coupled-Gumbel-Argmax
         __nv_bfloat16* gather_buf = reinterpret_cast<__nv_bfloat16*>(dot_scratch);
         float* dots_buf = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(dot_scratch) + 16384);
         dspark_gather_mk_emb_kernel<<<B, 256, 0, stream>>>(
@@ -1280,7 +1281,7 @@ int mz_dspark_markov_step_p2p_argmax(
             base_logits_f32, dots_buf, d_seeds, d_base_pos, d_temps, part, B, K, step_j, V_local, vocab_off
         );
     } else if (B > 1 && B <= 32 && D_mk == 256) {
-        // MoNaiZi v12.3: Batched Markov-256 streams mk_head (16.78 MB) ONCE for all B items (up to 32x less HBM!)
+        // Batched Markov-256 streams mk_head (16.78 MB) ONCE for all B items (up to 32x less HBM!)
         n_ctas = 108;
         if (B <= 4) {
             dspark_markov_batched_part_argmax_kernel<4><<<n_ctas, 256, 0, stream>>>(
@@ -1328,7 +1329,7 @@ int mz_dspark_markov_step_p2p_argmax(
     }
     dspark_final_local_argmax_kernel<<<B, 32, 0, stream>>>(part, loc, B, n_ctas);
 
-    // MoNaiZi v12.0: 1-Stage Direct 3-Peer st.release.sys P2P Argmax (0 __threadfence_system(), 1 PCIe RTT!)
+    // 1-Stage Direct 3-Peer st.release.sys P2P Argmax (single system fence + 1 PCIe RTT)
     DsparkPtrs4 s2_0{{s2_bufs_0[0], s2_bufs_0[1], s2_bufs_0[2], s2_bufs_0[3]}};
     DsparkFlags4 f2{{f2_ptrs[0], f2_ptrs[1], f2_ptrs[2], f2_ptrs[3]}};
     dspark_p2p_argmax_direct1_kernel<<<1, 64, 0, stream>>>(

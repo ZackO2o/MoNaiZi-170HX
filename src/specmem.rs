@@ -1,5 +1,5 @@
-/// MoNaiZi v13.2: Lossless 4-Way LFU Multi-Order N-Gram Speculative Memory (`SpecMem`)
-/// + Exact Stateless Counter-Based Gumbel-Max Sampler over Distributed TP4 Top-256!
+/// Lossless 4-Way LFU Multi-Order N-Gram Speculative Memory (`SpecMem`)
+/// + Exact Stateless Counter-Based Gumbel-Max Sampler over Distributed TP4 Top-256.
 ///
 /// Key properties:
 /// 1. `SpecMem`: Pure Rust (`~16 MiB` Host RAM, `0 B` GPU VRAM, `< 2 us` lookup), 4-way
@@ -40,8 +40,6 @@ impl Default for SpecEntry {
 
 pub struct SpecMem {
     tables: Vec<Vec<[SpecEntry; WAYS]>>,
-    pub total_lookups: u64,
-    pub total_hits: u64,
 }
 
 #[inline]
@@ -63,28 +61,24 @@ impl SpecMem {
         for _ in 0..NUM_ORDERS {
             tables.push(vec![[SpecEntry::default(); WAYS]; SETS_PER_ORDER]);
         }
-        Self {
-            tables,
-            total_lookups: 0,
-            total_hits: 0,
-        }
+        Self { tables }
     }
 
     /// Record n-gram continuations from a clean (non-vision) token slice.
     /// Caps scanned positions so 1M prefill commits stay < 1 ms on CPU.
     pub fn record_slice(&mut self, tokens: &[i32]) {
-        if tokens.len() < 5 {
+        if tokens.len() < 4 {
             return;
         }
         let start = tokens.len().saturating_sub(8192);
         let slice = &tokens[start..];
         let n = slice.len();
         for (oi, &ord) in ORDERS.iter().enumerate() {
-            if n <= ord + 1 {
+            if n <= ord {
                 continue;
             }
             let table = &mut self.tables[oi];
-            for pos in ord..n - 1 {
+            for pos in ord..n {
                 let key = &slice[pos - ord..pos];
                 let cont_len = (n - pos).min(MAX_CONT);
                 let h = hash_ngram(key, oi);
@@ -145,7 +139,7 @@ impl SpecMem {
 
     /// Record just the newest committed tail (O(1) per decode step, < 1 us).
     pub fn record_tail(&mut self, tokens: &[i32], new_count: usize) {
-        if tokens.len() < 5 || new_count == 0 {
+        if tokens.len() < 4 || new_count == 0 {
             return;
         }
         let max_ord = ORDERS[NUM_ORDERS - 1];
@@ -160,7 +154,6 @@ impl SpecMem {
         if max_k == 0 || context.len() < ORDERS[0] {
             return None;
         }
-        self.total_lookups += 1;
         // Prefer longest matching order (12 -> 8 -> 5 -> 3) with strong confidence
         for oi in (0..NUM_ORDERS).rev() {
             let ord = ORDERS[oi];
@@ -185,7 +178,6 @@ impl SpecMem {
                     let take = (e.len as usize).min(max_k);
                     let mut out = Vec::with_capacity(max_k);
                     out.extend_from_slice(&e.cont[..take]);
-                    self.total_hits += 1;
                     return Some((out, oi, h));
                 }
             }
@@ -222,8 +214,8 @@ fn splitmix64_f64(mut x: u64) -> f64 {
 }
 
 /// Exact Stateless Counter-Based Gumbel-Max Sampler over Distributed TP4 Top-256!
-/// - `temp <= 0.01`: exact deterministic greedy argmax (tie-broken by smaller token ID)
-/// - `temp > 0.01`: exact categorical `P(X = i) = p_i` over top-p nucleus, keyed strictly on
+/// `temp <= 0.01`: exact deterministic greedy argmax (tie-broken by smaller token ID)
+/// `temp > 0.01`: exact categorical `P(X = i) = p_i` over top-p nucleus, keyed strictly on
 ///   `(seed, abs_pos, token_id)` -> 0% bias, `same_seed_exact = true`, `diff_seed_diverse = true`,
 ///   and 100% draft-invariant so DSpark + SpecMem run at full speed for `T > 0` & mixed `C=32`!
 pub fn sample_top256_gumbel_max(
@@ -251,14 +243,11 @@ pub fn sample_top256_gumbel_max(
         return 0;
     }
     if temperature <= 0.01 || !temperature.is_finite() {
-        return cands[0].0.max(0);
+        return cands[0].0;
     }
-    let temp = (temperature as f64).clamp(1e-4, 4.0);
+    let temp = (temperature as f64).min(4.0);
     let tp = if top_p.is_finite() { (top_p as f64).clamp(0.01, 1.0) } else { 1.0 };
     let max_lg = cands[0].1 as f64;
-    if !max_lg.is_finite() {
-        return cands[0].0.max(0);
-    }
 
     let mut probs: [(i32, f64); 256] = [(0, 0.0); 256];
     let mut n_p = 0usize;

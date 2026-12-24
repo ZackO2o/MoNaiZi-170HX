@@ -120,7 +120,7 @@ impl GenParams {
         } else {
             match self.lora_mode {
                 LoraMode::Off => 0u64,
-                LoraMode::Full => ((self.lora_epoch.wrapping_mul(31) ^ self.lora_scale_q8 ^ 0x5A) | 1) as u64,
+                LoraMode::Full => ((self.lora_epoch as u64) << 9) | ((self.lora_scale_q8 as u64) << 1) | 1,
             }
         };
         if self.cache_salt_hash == 0 {
@@ -271,7 +271,7 @@ impl AdaptiveSpecPolicy {
         let mut e = 1.0 + p0;
         let mut prev_p = p0;
         for j in 1..k.min(5) {
-            // MoNaiZi v12.3: when p0 >= 0.85 (code/counting), avoid harsh tail decay so K=3 never traps K=5!
+            // when p0 >= 0.85 (code/counting), avoid harsh tail decay so K=3 never traps K=5!
             let prior_j = if p0 >= 0.90 {
                 p0.powf(0.25 * (j as f64))
             } else if p0 >= 0.85 {
@@ -289,7 +289,7 @@ impl AdaptiveSpecPolicy {
     }
 }
 
-/// Online EMA + Calibrated MoNaiZi v6.0 TP4 step latency model (ms/step) for ALL (c, k) in 0..=5!
+/// Online EMA + Calibrated TP4 step latency model (ms/step) for ALL (c, k) in 0..=5!
 struct OnlineCostModel {
     ema_ms: std::collections::HashMap<(usize, usize), f64>,
 }
@@ -372,7 +372,7 @@ fn choose_batch_k_refs(active: &[&ActiveSlot], k_max: usize, allow_k0: bool, cos
     if min_obs < 3.0 {
         return max_k;
     }
-    // MoNaiZi v12.3: High-acceptance batches (code/counting, avg p0 >= 0.90) ALWAYS win at max_k=5
+    // High-acceptance batches (code/counting, avg p0 >= 0.90) ALWAYS win at max_k=5
     // (prevents a stale prose EMA on (8,5) from trapping counting/code c=8 at K=3!).
     if max_k >= 5 {
         let avg_p0: f64 = active
@@ -384,7 +384,7 @@ fn choose_batch_k_refs(active: &[&ActiveSlot], k_max: usize, allow_k0: bool, cos
             return max_k;
         }
     }
-    // MoNaiZi v11.0: Drop dominated K=1 (pays full blk=5 DSpark cost for <=1 extra tok!)
+    // Drop dominated K=1 (pays full blk=5 DSpark cost for <=1 extra tok!)
     // Use K in {3, 5} for c<=2 (high accept efficiency) and {2, 3, 5} for c>=3, with fast K=0 fallback!
     let cands: &[usize] = if c <= 2 { &[3usize, 5] } else { &[2usize, 3, 5] };
     let mut best_k = cands[0].min(max_k);
@@ -466,7 +466,7 @@ impl FastDetokenizer {
             }
         }
         eprintln!(
-            "[MoNaiZi v7.0] FastDetokenizer ready: {}/{} ({:.2}%) O(1) instant-lookup tokens in {:.1} ms!",
+            "[MoNaiZi] FastDetokenizer ready: {}/{} ({:.2}%) O(1) instant-lookup tokens in {:.1} ms!",
             fast_hits,
             n,
             (fast_hits as f64) * 100.0 / (n.max(1) as f64),
@@ -777,9 +777,9 @@ impl ActiveSlot {
     }
 
     /// O(1) incremental step emission with:
-    /// - Thinking budget force-close (injects TOK_THINK_END cleanly, zero KV desync!)
-    /// - Repetition doom-loop guard (closes </think> if inside thinking, stops if outside)
-    /// - Hard context bound guard (never exceeds max_model_len)
+    /// Thinking budget force-close (injects TOK_THINK_END cleanly, zero KV desync!)
+    /// Repetition doom-loop guard (closes </think> if inside thinking, stops if outside)
+    /// Hard context bound guard (never exceeds max_model_len)
     fn emit_step_tokens(
         &mut self,
         toks: &[i32],
@@ -1142,8 +1142,7 @@ fn compute_ddr4_block_hashes(tokens: &[i32]) -> Vec<u64> {
     out
 }
 
-/// MoNaiZi v9.0 + Phase 4A Bounded Host DDR4 256-Token Block-Hash Radix KV Cache
-/// (Tier 3: 12 GiB cap = ~1,000 x 6.4K prefixes, O(1) first-block lookup + 0% hash-collision risk!)
+/// Bounded Host DDR4 256-Token Block-Hash Radix KV Cache (Tier 3: O(1) first-block lookup + exact slice check).
 struct Ddr4KvEntry {
     hash: u64,
     first256_hash: u64,
@@ -1190,7 +1189,7 @@ impl Ddr4KvCache {
                     let e = &self.entries[i];
                     e.hash == h
                         && e.blob.full_40l == full_40l
-                        && (!full_40l || e.cache_tag == cache_tag)
+                        && e.cache_tag == cache_tag
                         && e.blob.tokens == tokens
                 });
             }
@@ -1199,7 +1198,7 @@ impl Ddr4KvCache {
         self.entries.iter().any(|e| {
             e.hash == h
                 && e.blob.full_40l == full_40l
-                && (!full_40l || e.cache_tag == cache_tag)
+                && e.cache_tag == cache_tag
                 && e.blob.tokens == tokens
         })
     }
@@ -1218,7 +1217,7 @@ impl Ddr4KvCache {
                     let e = &self.entries[i];
                     if e.hash == h
                         && e.blob.full_40l == blob.full_40l
-                        && (!blob.full_40l || e.cache_tag == cache_tag)
+                        && e.cache_tag == cache_tag
                         && e.blob.tokens == blob.tokens
                     {
                         self.entries[i].last_used = tick;
@@ -1229,7 +1228,7 @@ impl Ddr4KvCache {
         } else if let Some(existing) = self.entries.iter_mut().find(|e| {
             e.hash == h
                 && e.blob.full_40l == blob.full_40l
-                && (!blob.full_40l || e.cache_tag == cache_tag)
+                && e.cache_tag == cache_tag
                 && e.blob.tokens == blob.tokens
         }) {
             existing.last_used = tick;
@@ -1305,7 +1304,7 @@ impl Ddr4KvCache {
                 } else {
                     (false, 0)
                 }
-            } else if (yoco_prefix_shared || e.cache_tag == cache_tag)
+            } else if (e.cache_tag == cache_tag || (yoco_prefix_shared && e.cache_tag == 0))
                 && vlen >= DDR4_RADIX_BLOCK
                 && vlen <= yoco_tail_start
             {
@@ -1429,7 +1428,7 @@ fn spawn_scheduler_thread(
             let mut free_slots: VecDeque<i32> = (0..max_slots as i32).collect();
             let mut slot_kv: Vec<Option<IdleSlotKv>> = vec![None; max_slots];
             let mut prefix_cache: Vec<PrefixCacheEntry> = Vec::with_capacity(2);
-            // MoNaiZi v9.0 Tier 3 Host DDR4 Paged Radix KV Cache (12 GiB cap = ~1,000 x 6.4K prefixes!)
+            // Tier 3 Host DDR4 Paged Radix KV Cache (12 GiB cap = ~1,000 x 6.4K prefixes!)
             let mut ddr4_cache = Ddr4KvCache::new(12 * 1024 * 1024 * 1024, 1024);
             let mut seen_sys_hashes: VecDeque<u64> = VecDeque::with_capacity(32);
             let mut lru_tick: u64 = 0;
@@ -1467,7 +1466,7 @@ fn spawn_scheduler_thread(
                                     ddr4_cache: &mut Ddr4KvCache,
                                     lru_tick: &mut u64,
                                     metrics: &ServerMetrics| {
-                // MoNaiZi v12.6: Reclaim GPU Tier-0 HBM2e hot blocks (0..767) from idle finished slots
+                // Reclaim GPU Tier-0 HBM2e hot blocks (0..767) from idle finished slots
                 // (offloading them cleanly to ddr4_cache first!) so active 64K-128K requests ALWAYS get HBM2e speed!
                 while engine.free_kv_blocks() < needed_additional
                     || (engine.free_gpu_hot_blocks() < needed_additional.min(crate::engine::GPU_COMP_BLOCKS)
@@ -1777,7 +1776,7 @@ fn spawn_scheduler_thread(
                     let has_images = !req.pending_images.is_empty();
                     let req_cache_tag = req.params.cache_tag();
 
-                    // Tier 0 (MoNaiZi v12.8 Explicit State Hydration): restore directly from `/v1/state/*` CoW snapshot!
+                    // Tier 0 (Explicit State Hydration): restore directly from `/v1/state/*` CoW snapshot!
                     let (slot_id, prefill_pos, kv_tokens, snapshot_prefix_at) = if let Some(blob) = req.state_blob.take() {
                         let pick_fi = free_slots
                             .iter()
@@ -1937,16 +1936,20 @@ fn spawn_scheduler_thread(
                                 }
                             } else {
                                 engine.reset_slot(sl);
-                                // 2nd-occurrence staggered system-prompt auto-cache trigger (ZERO splitting on cold 1st request!)
-                                let snap_at = if let Some(plen) = find_sys_prefix_len(&req.prompt_tokens, yoco_tail) {
-                                    let h = fnv1a_tokens(&req.prompt_tokens[..plen]);
-                                    if seen_sys_hashes.contains(&h) {
-                                        Some(plen)
-                                    } else {
-                                        if seen_sys_hashes.len() >= 32 {
-                                            seen_sys_hashes.pop_front();
+                                // 2nd-occurrence staggered system-prompt auto-cache trigger (shared base prefixes only)
+                                let snap_at = if yoco_prefix_shared {
+                                    if let Some(plen) = find_sys_prefix_len(&req.prompt_tokens, yoco_tail) {
+                                        let h = fnv1a_tokens(&req.prompt_tokens[..plen]);
+                                        if seen_sys_hashes.contains(&h) {
+                                            Some(plen)
+                                        } else {
+                                            if seen_sys_hashes.len() >= 32 {
+                                                seen_sys_hashes.pop_front();
+                                            }
+                                            seen_sys_hashes.push_back(h);
+                                            None
                                         }
-                                        seen_sys_hashes.push_back(h);
+                                    } else {
                                         None
                                     }
                                 } else {
@@ -2371,7 +2374,7 @@ fn spawn_scheduler_thread(
                             // Interleave small <=1024-tok (~74ms) YOCO chunks while active users decode -> -75%+ ITL stall!
                             yoco_budget = yoco_budget.min(1024);
                         } else if prefilling.len() == 1 && yoco_budget >= 10368 && prefilling[0].snapshot_prefix_at.is_none() {
-                            // MoNaiZi v25.0: Cool-Chunk-First GPU3 324-CTA Exact Wave-Aligned Chunking (10,368 = 2 x 5,184)!
+                            // Cool-Chunk-First GPU3 324-CTA Exact Wave-Aligned Chunking (10,368 = 2 x 5,184)!
                             // Places any >10,368 remainder on Chunk 1 (shortest context & coolest GPUs) so the heaviest,
                             // longest-context final chunks (Chunk 2 & Chunk 3) stay <= 10,368 (<= 324 CTAs/MB, 0 tail wave)!
                             let rem_total = prefilling[0].prompt_len.saturating_sub(prefilling[0].prefill_pos);
@@ -2486,7 +2489,7 @@ fn spawn_scheduler_thread(
                                     );
                                 }
                             }
-                            // MoNaiZi v12.6: Auto-snapshot YOCO-21L prefix [..tail_start] into DDR4 KV Cache!
+                            // Auto-snapshot YOCO-21L prefix [..tail_start] into DDR4 KV Cache!
                             // Ends 128 tokens BEFORE TOK_ASSISTANT / <think>, so multi-turn Turn 2..N ALWAYS hits
                             // DDR4 KV Hydrate (~0.7 ms) regardless of enable_thinking or assistant-turn edits!
                             let tail_start = s.prompt_len.saturating_sub(yoco_tail);
@@ -2718,9 +2721,9 @@ fn spawn_scheduler_thread(
                 }
 
                 // 5. All `decoding` slots are ready!
-                //    Fast Path A (MoNaiZi v13.2): 2-Barrier Fused Adaptive-K Batched DSpark + SpecMem + Ping-Pong Overlap!
-                //    - Greedy (T <= 0.01): B = 1..32, On-Device 4-Rank P2P Argmax (0 logits D2H!)
-                //    - Stochastic / Mixed-Temp (e.g. 31xT0 + 1xT0.6): B = 1..32, GPU Top-64 Extract (1,010x less PCIe D2H!)
+                //    Fast Path A (): 2-Barrier Fused Adaptive-K Batched DSpark + SpecMem + Ping-Pong Overlap!
+                //    Greedy (T <= 0.01): B = 1..32, On-Device 4-Rank P2P Argmax (0 logits D2H!)
+                //    Stochastic / Mixed-Temp (e.g. 31xT0 + 1xT0.6): B = 1..32, GPU Top-64 Extract (1,010x less PCIe D2H!)
                 //      + Exact Draft-Invariant Stateless Gumbel-Max over TP4 Top-256 (0% bias, SpecMem active on T>0!)
                 let has_grammar = decoding.iter().any(|s| s.grammar.is_some());
                 let all_greedy_dspark = !has_grammar && decoding.iter().all(|s| s.params.temperature <= 0.01);
@@ -2978,7 +2981,6 @@ fn spawn_scheduler_thread(
 
                             // Overlapped CPU work: Detok + SSE flush + LoopGuard + SpecMem update!
                             let mut finished_indices = Vec::new();
-                            let mut real_alive = Vec::with_capacity(b);
                             let mut forced_close_slots = vec![false; b];
                             for bi in 0..b {
                                 let s = &mut decoding[bi];
@@ -3007,7 +3009,6 @@ fn spawn_scheduler_thread(
                                     } else {
                                         bonus_toks[bi]
                                     };
-                                    real_alive.push(bi);
                                 }
                             }
 
@@ -3015,7 +3016,6 @@ fn spawn_scheduler_thread(
                             let (nd, pv_ms) = engine.finish_post_verify_and_draft_async(out_len, t_pv);
                             // If any slot force-closed </think> on loop-break during ping-pong, discard stale drafts
                             // drafted from bonus_toks[bi] so the next step cleanly drafts from TOK_THINK_END!
-                            let _ = real_alive;
                             let k_next_eff = if forced_close_slots.iter().any(|&f| f) { 0 } else { k_next };
                             (nd, pv_ms, finished_indices, alive_indices, k_next_eff)
                         } else {
@@ -3229,7 +3229,7 @@ fn spawn_scheduler_thread(
                 if timing_enabled || LIVE_TIMING.load(Ordering::Relaxed) {
                     eprintln!("[TIMING] B={} K=0 -> total={:.2}ms", b, k0_ms);
                 }
-                // MoNaiZi v10.5: Decay spec_policy risk during K=0 so NO batch can EVER stay permanently trapped in K=0!
+                // Decay spec_policy risk during K=0 so NO batch can EVER stay permanently trapped in K=0!
                 for s in &mut decoding {
                     for j in 0..5 {
                         s.spec_policy.risk[j] *= 0.85;
@@ -3430,7 +3430,7 @@ async fn format_deepseek_chat_tokens_async(
     .map_err(|e| anyhow::anyhow!("prompt worker join error: {}", e))?
 }
 
-/// MoNaiZi v16.0 Bit-Exact Multi-Threaded BPE Tokenizer via Rayon!
+/// Bit-Exact Multi-Threaded BPE Tokenizer via Rayon!
 /// Splits long texts (>= 16 KiB) strictly right after `'\n'` followed by an ASCII alphanumeric
 /// byte (guaranteed ByteLevel BPE pre-tokenizer boundary: `\n` never merges with `[A-Za-z0-9]`),
 /// accelerating 32K-1M prompt tokenization 8x-16x on 64-core EPYC with 100.000% identical token IDs!
@@ -3455,7 +3455,7 @@ fn encode_text_parallel(tokenizer: &tokenizers::Tokenizer, text: &str) -> Result
         }
         let mut found = None;
         let search_end = (target + 4096).min(n - 1);
-        // MoNaiZi v18.0: Bit-exact split boundaries covering English, CJK, indented code, & minified JSON!
+        // Bit-exact split boundaries covering English, CJK, indented code, & minified JSON!
         for i in target..search_end {
             let b0 = bytes[i];
             let b1 = bytes[i + 1];
@@ -3842,9 +3842,9 @@ struct AnthropicReq {
 }
 
 /// Apply OpenAI / Anthropic `tool_choice` semantics cleanly:
-/// - `"none"` / `{"type":"none"}` -> strip tools (`None`) so ZERO tool calls can be emitted
-/// - `"required"` / `{"type":"any"}` -> keep all tools + inject mandatory-call directive
-/// - named function/tool -> filter tools to ONLY that tool + inject mandatory-call directive
+/// `"none"` / `{"type":"none"}` -> strip tools (`None`) so ZERO tool calls can be emitted
+/// `"required"` / `{"type":"any"}` -> keep all tools + inject mandatory-call directive
+/// named function/tool -> filter tools to ONLY that tool + inject mandatory-call directive
 fn apply_tool_choice(
     tools: Option<&Value>,
     tool_choice: Option<&Value>,
@@ -4111,12 +4111,12 @@ fn clamp_thinking_budget(raw: usize, max_tokens: usize) -> usize {
 
 /// Resolve (enable_thinking, thinking_budget) safely so thinking NEVER starves final output or spirals!
 /// Supports standard OpenAI / DeepSeek / Anthropic thinking and reasoning parameters:
-/// - `enable_thinking: true|false`
-/// - `thinking: true|false | "off"|"fast"|"low"|"medium"|"high" | {"type":"enabled"|"disabled"|"adaptive", "budget_tokens":N, "effort":"..."}`
-/// - `reasoning: true|false | "off"|"fast"|... | {"enabled":bool, "effort":"...", "max_tokens":N}`
-/// - `reasoning_effort: "off"|"none"|"nothink"|"direct"|"minimal"|"fast"|"lite"|"low"|"medium"|"high"|"max"`
-/// - `thinking_budget` / `max_thinking_tokens` (0 = disable thinking, >0 = enable with budget)
-/// - `chat_template_kwargs: {"thinking": bool, "enable_thinking": bool, "thinking_budget": N}`
+/// `enable_thinking: true|false`
+/// `thinking: true|false | "off"|"fast"|"low"|"medium"|"high" | {"type":"enabled"|"disabled"|"adaptive", "budget_tokens":N, "effort":"..."}`
+/// `reasoning: true|false | "off"|"fast"|... | {"enabled":bool, "effort":"...", "max_tokens":N}`
+/// `reasoning_effort: "off"|"none"|"nothink"|"direct"|"minimal"|"fast"|"lite"|"low"|"medium"|"high"|"max"`
+/// `thinking_budget` / `max_thinking_tokens` (0 = disable thinking, >0 = enable with budget)
+/// `chat_template_kwargs: {"thinking": bool, "enable_thinking": bool, "thinking_budget": N}`
 fn resolve_openai_thinking(req: &ChatCompletionReq, max_tokens: usize) -> (bool, usize) {
     let (think_en, think_bud) = req
         .thinking
@@ -4514,23 +4514,26 @@ async fn lora_unload_handler(
 }
 
 async fn health_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    let lora_json = match st.lora_info.read().unwrap().as_ref() {
-        Some(li) => json!({
-            "loaded": true,
-            "epoch": st.lora_epoch.load(Ordering::Acquire),
-            "path": li.path,
-            "rank": li.rank,
-            "alpha": li.alpha,
-            "scale": li.scale,
-            "layers": format!("L{}..L{} ({})", li.min_layer, li.max_layer, li.num_layers),
-            "tensors": li.num_tensors,
-            "yoco_prefix_shared": li.min_layer >= 20,
-            "hotswap": true,
-            "default_mode": default_lora_mode().as_str(),
-        }),
-        None => json!({ "loaded": false, "epoch": st.lora_epoch.load(Ordering::Acquire), "hotswap": true }),
+    let (lora_json, has_lora_now) = {
+        let guard = st.lora_info.read().unwrap();
+        let j = match guard.as_ref() {
+            Some(li) => json!({
+                "loaded": true,
+                "epoch": st.lora_epoch.load(Ordering::Acquire),
+                "path": li.path,
+                "rank": li.rank,
+                "alpha": li.alpha,
+                "scale": li.scale,
+                "layers": format!("L{}..L{} ({})", li.min_layer, li.max_layer, li.num_layers),
+                "tensors": li.num_tensors,
+                "yoco_prefix_shared": li.min_layer >= 20,
+                "hotswap": true,
+                "default_mode": default_lora_mode().as_str(),
+            }),
+            None => json!({ "loaded": false, "epoch": st.lora_epoch.load(Ordering::Acquire), "hotswap": true }),
+        };
+        (j, guard.is_some())
     };
-    let has_lora_now = st.lora_info.read().unwrap().is_some();
     let models_list = if has_lora_now {
         vec![st.cfg.model_name.clone(), uncensored_model_name(&st.cfg.model_name)]
     } else {
@@ -4786,6 +4789,15 @@ async fn chat_completions_handler(
         }
     };
 
+    if prompt_tokens.is_empty() {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "empty_prompt",
+            "Prompt must tokenize to at least 1 token".to_string(),
+        );
+    }
     if prompt_tokens.len() + 2 >= st.max_model_len {
         st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
         return openai_error(
@@ -5399,6 +5411,15 @@ async fn completions_handler(
         _ => (vec![st.bos_id], Some(String::new())),
     };
 
+    if prompt_tokens.is_empty() {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "empty_prompt",
+            "Prompt must tokenize to at least 1 token".to_string(),
+        );
+    }
     if prompt_tokens.len() + 2 >= st.max_model_len {
         st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
         return openai_error(
@@ -5701,6 +5722,15 @@ async fn anthropic_messages_handler(
         }
     };
 
+    if prompt_tokens.is_empty() {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "empty_prompt",
+            "Prompt must tokenize to at least 1 token".to_string(),
+        );
+    }
     if prompt_tokens.len() + 2 >= st.max_model_len {
         st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
         return anthropic_error(
@@ -6164,7 +6194,7 @@ async fn anthropic_count_tokens_handler(
 }
 
 // ============================================================================
-// MoNaiZi v12.8 Persistent NVMe CoW KV Snapshot & Fork REST Endpoints
+// Persistent NVMe CoW KV Snapshot & Fork REST Endpoints
 // ============================================================================
 #[derive(Debug, Deserialize)]
 struct StateSnapshotReq {
@@ -6215,6 +6245,15 @@ async fn state_snapshot_handler(
         return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "missing_input", "provide messages or prompt".to_string());
     };
 
+    if prompt_tokens.is_empty() {
+        st.metrics.rejected_requests.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "empty_prompt",
+            "Prompt must tokenize to at least 1 token".to_string(),
+        );
+    }
     if prompt_tokens.len() + 2 >= st.max_model_len {
         return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "context_length_exceeded", "prompt exceeds max_model_len".to_string());
     }
@@ -6487,7 +6526,7 @@ pub async fn run_http_server(engine: MoNaiZiEngine, cfg: ServerConfig) -> Result
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    // MoNaiZi v10.6: Hold /dev/cpu_dma_latency = 0 open for process lifetime to disable AMD EPYC acpi_idle C-states!
+    // Hold /dev/cpu_dma_latency = 0 open for process lifetime to disable AMD EPYC acpi_idle C-states!
     // Eliminates CPU wake-up jitter (+3% to +7% c=1..32 decode throughput with zero reboot!).
     #[cfg(target_os = "linux")]
     let _cpu_dma_latency_guard = {

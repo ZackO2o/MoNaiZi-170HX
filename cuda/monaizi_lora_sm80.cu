@@ -1,9 +1,9 @@
-// MoNaiZi v14.0 — Pure SM80 Row-Masked BF16 LoRA Kernels (Zero-Spill, Batch-Invariant Split-K)
+// Pure SM80 Row-Masked BF16 LoRA Kernels (Zero-Spill, Batch-Invariant Split-K)
 // Supports:
-//  - Standard BF16/FP32 output add: Out[m, :] += (X[m, :] @ A_T^T) @ B  (for lora_rows[m] != 0)
-//  - Fused wq_a + wkv single-X-read projection: Out_q[m, :] += ..., Out_kv[m, :] += ...
-//  - 0-ULP bit-identical early exit on unmarked rows (lora_rows[m] == 0)
-//  - 100% CUDA Graph safe via static device pointers (d_lora_rows, d_lora_part)
+//  Standard BF16/FP32 output add: Out[m, :] += (X[m, :] @ A_T^T) @ B  (for lora_rows[m] != 0)
+//  Fused wq_a + wkv single-X-read projection: Out_q[m, :] += ..., Out_kv[m, :] += ...
+//  0-ULP bit-identical early exit on unmarked rows (lora_rows[m] == 0)
+//  100% CUDA Graph safe via static device pointers (d_lora_rows, d_lora_part)
 
 #include "monaizi_ops.h"
 #include <cuda_bf16.h>
@@ -107,8 +107,8 @@ lora_down_splitk_bf16_kernel(
 
 // Up-projection & in-place residual add: Out[m, col] += sum_r (sum_sk Part[m, sk, r]) * row_scale * B[r, col]
 // Vectorized BF162 LoRA Up-Projection Kernel
-//  - Dynamic per-row lora_scale encoded in lora_rows[m] (0 = off / 0-ULP exit, 1..=255 = val * 0.01f; 100 = 1.00x!)
-//  - Vectorized BF162 path (2 cols/thread) when N % 2 == 0 -> 2x wider coalesced B loads & 2x fewer CTAs!
+//  Dynamic per-row lora_scale encoded in lora_rows[m] (0 = off / 0-ULP exit, 1..=255 = val * 0.01f; 100 = 1.00x!)
+//  Vectorized BF162 path (2 cols/thread) when N % 2 == 0 -> 2x wider coalesced B loads & 2x fewer CTAs!
 template <bool OUT_F32, bool VEC2>
 __global__ void __launch_bounds__(256, 4)
 lora_up_add_kernel(
@@ -152,18 +152,18 @@ lora_up_add_kernel(
                 acc0 = fmaf(hr, bf.x, acc0);
                 acc1 = fmaf(hr, bf.y, acc1);
             }
-            if (isfinite(acc0) && isfinite(acc1)) {
-                if constexpr (OUT_F32) {
-                    float2* dst2 = reinterpret_cast<float2*>(Out) + static_cast<size_t>(m) * n2 + col2;
-                    float2 cur = *dst2;
-                    cur.x += acc0;
-                    cur.y += acc1;
-                    *dst2 = cur;
-                } else {
-                    __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(Out) + static_cast<size_t>(m) * n2 + col2;
-                    const float2 cur = __bfloat1622float2(*dst2);
-                    *dst2 = __floats2bfloat162_rn(cur.x + acc0, cur.y + acc1);
-                }
+            const float d0 = isfinite(acc0) ? acc0 : 0.0f;
+            const float d1 = isfinite(acc1) ? acc1 : 0.0f;
+            if constexpr (OUT_F32) {
+                float2* dst2 = reinterpret_cast<float2*>(Out) + static_cast<size_t>(m) * n2 + col2;
+                float2 cur = *dst2;
+                cur.x += d0;
+                cur.y += d1;
+                *dst2 = cur;
+            } else {
+                __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(Out) + static_cast<size_t>(m) * n2 + col2;
+                const float2 cur = __bfloat1622float2(*dst2);
+                *dst2 = __floats2bfloat162_rn(cur.x + d0, cur.y + d1);
             }
         }
     } else {
@@ -235,11 +235,11 @@ lora_up_add_qkv_bf16_kernel(
                 acc0 = fmaf(hr, bf.x, acc0);
                 acc1 = fmaf(hr, bf.y, acc1);
             }
-            if (isfinite(acc0) && isfinite(acc1)) {
-                __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(Out_q) + static_cast<size_t>(m) * nq2 + col2;
-                const float2 cur = __bfloat1622float2(*dst2);
-                *dst2 = __floats2bfloat162_rn(cur.x + acc0, cur.y + acc1);
-            }
+            const float d0 = isfinite(acc0) ? acc0 : 0.0f;
+            const float d1 = isfinite(acc1) ? acc1 : 0.0f;
+            __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(Out_q) + static_cast<size_t>(m) * nq2 + col2;
+            const float2 cur = __bfloat1622float2(*dst2);
+            *dst2 = __floats2bfloat162_rn(cur.x + d0, cur.y + d1);
         } else if (col2 < nq2 + nkv2) {
             const int ckv2 = col2 - nq2;
             float acc0 = 0.0f, acc1 = 0.0f;
@@ -250,11 +250,11 @@ lora_up_add_qkv_bf16_kernel(
                 acc0 = fmaf(hr, bf.x, acc0);
                 acc1 = fmaf(hr, bf.y, acc1);
             }
-            if (isfinite(acc0) && isfinite(acc1)) {
-                __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(Out_kv) + static_cast<size_t>(m) * nkv2 + ckv2;
-                const float2 cur = __bfloat1622float2(*dst2);
-                *dst2 = __floats2bfloat162_rn(cur.x + acc0, cur.y + acc1);
-            }
+            const float d0 = isfinite(acc0) ? acc0 : 0.0f;
+            const float d1 = isfinite(acc1) ? acc1 : 0.0f;
+            __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(Out_kv) + static_cast<size_t>(m) * nkv2 + ckv2;
+            const float2 cur = __bfloat1622float2(*dst2);
+            *dst2 = __floats2bfloat162_rn(cur.x + d0, cur.y + d1);
         }
     } else {
         const int col = blockIdx.y * 256 + tid;
@@ -326,9 +326,10 @@ int mz_lora_add_bf16(
     int out_f32,
     cudaStream_t stream
 ) {
-    if (M <= 0 || R <= 0 || R > 64 || N <= 0 || K <= 0) return 0;
+    if (M <= 0 || R <= 0 || N <= 0 || K <= 0) return 0;
+    if (R > 64) return static_cast<int>(cudaErrorInvalidValue);
 
-    // Prefill / TBO Tensor Core fast path (M > 192): uses idle d_deq_scratch (<= 672 KiB), 0 extra VRAM, ~10x faster!
+    // Prefill / TBO Tensor Core fast path (M > 192): uses idle d_deq_scratch (<= 672 KiB), 0 extra VRAM
     if (M > 192 && cublas != nullptr && tmp_bf16 != nullptr) {
         cublasSetStream(cublas, stream);
         const float alpha = 1.0f;
@@ -346,8 +347,8 @@ int mz_lora_add_bf16(
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
         );
         if (st != CUBLAS_STATUS_SUCCESS) return (int)st;
-        const int total_hr = M * R;
-        lora_scale_mask_h_bf16_kernel<<<(total_hr + 255) / 256, 256, 0, stream>>>(
+        const size_t total_hr = static_cast<size_t>(M) * static_cast<size_t>(R);
+        lora_scale_mask_h_bf16_kernel<<<static_cast<unsigned int>((total_hr + 255) / 256), 256, 0, stream>>>(
             reinterpret_cast<__nv_bfloat16*>(tmp_bf16), lora_rows, M, R
         );
         // Row-major Out[M, N] += H[M, R] @ B[R, N]  <=>  Col-major Out_cm[N, M] += B_cm[N, R] * H_cm[R, M]
@@ -364,6 +365,8 @@ int mz_lora_add_bf16(
         if (st != CUBLAS_STATUS_SUCCESS) return (int)st;
         return (int)cudaGetLastError();
     }
+
+    if ((K & 7) != 0) return static_cast<int>(cudaErrorInvalidValue);
 
     // Low-latency fused split-K path (CUDA Graph safe, strip-chunked <= 1024 rows to bound part_scratch_f32!)
     const int SK = select_lora_split_k(K);
@@ -424,7 +427,8 @@ int mz_lora_add_qkv_bf16(
     cudaStream_t stream
 ) {
     const int R_tot = Rq + Rkv;
-    if (M <= 0 || R_tot <= 0 || R_tot > 64 || K <= 0) return 0;
+    if (M <= 0 || R_tot <= 0 || K <= 0) return 0;
+    if (R_tot > 64) return static_cast<int>(cudaErrorInvalidValue);
 
     if (M > 192 && cublas != nullptr && tmp_bf16 != nullptr) {
         cublasSetStream(cublas, stream);
@@ -442,8 +446,8 @@ int mz_lora_add_qkv_bf16(
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
         );
         if (st != CUBLAS_STATUS_SUCCESS) return (int)st;
-        const int total_hr = M * R_tot;
-        lora_scale_mask_h_bf16_kernel<<<(total_hr + 255) / 256, 256, 0, stream>>>(
+        const size_t total_hr = static_cast<size_t>(M) * static_cast<size_t>(R_tot);
+        lora_scale_mask_h_bf16_kernel<<<static_cast<unsigned int>((total_hr + 255) / 256), 256, 0, stream>>>(
             reinterpret_cast<__nv_bfloat16*>(tmp_bf16), lora_rows, M, R_tot
         );
         if (Rq > 0 && Nq > 0) {
@@ -475,6 +479,8 @@ int mz_lora_add_qkv_bf16(
         }
         return (int)cudaGetLastError();
     }
+
+    if ((K & 7) != 0) return static_cast<int>(cudaErrorInvalidValue);
 
     const int SK = select_lora_split_k(K);
     const bool vec2 = (((Nq & 1) == 0) && ((Nkv & 1) == 0));

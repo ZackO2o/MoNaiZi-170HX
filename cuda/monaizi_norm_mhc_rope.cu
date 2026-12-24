@@ -11,9 +11,9 @@ using namespace nvcuda;
 static constexpr int kHcMult = 4;
 
 // ============================================================================
-// 1. MoNaiZi v10.0 Vectorized float4 Register-Resident RMSNorm (BF16 -> BF16)
-//    - Single-pass X read (0 second load!) when D <= 2048 & (D % 8 == 0)
-//    - GPU3 proven: q_norm (D=1536) 5.3 -> 3.9 us across ALL M=1..192!
+// 1. Vectorized float4 Register-Resident RMSNorm (BF16 -> BF16)
+//    Single-pass X read (0 second load!) when D <= 2048 & (D % 8 == 0)
+//    GPU3 proven: q_norm (D=1536) 5.3 -> 3.9 us across ALL M=1..192!
 // ============================================================================
 __global__ void rmsnorm_v10_f4_reg_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -186,11 +186,7 @@ __global__ void mhc_proj_smem_coalesced_kernel(
     }
 }
 
-// ============================================================================
-// 2. Zero-Memset Zero-Atomic BF16 Split-K mHC Projection (M = 9..15)
-// ============================================================================
-
-// 2b. WMMA BF16 Tensor Core mHC Projection + Row Norm-Sq (M >= 16, BF16 hc_fn!)
+// 2. WMMA BF16 Tensor Core mHC Projection + Row Norm-Sq (M >= 16, BF16 hc_fn)
 __global__ void mhc_proj_wmma_bf16_kernel(
     const __nv_bfloat16* __restrict__ h4,    // [M, H4]
     const __nv_bfloat16* __restrict__ hc_fn, // [24, H4] BF16!
@@ -285,7 +281,7 @@ __global__ void mhc_proj_wmma_bf16_kernel(
     }
 }
 
-// Fused Sinkhorn-20 from precomputed h4_sqrsum (MoNaiZi v8.0):
+// Fused Sinkhorn-20 from precomputed h4_sqrsum ():
 // 1 thread/token, ZERO 258 MB h4 HBM2e scan, ZERO cudaMemsetAsync, ZERO atomicAdd!
 __global__ void mhc_sinkhorn20_from_sqrsum_kernel(
     const float* __restrict__ h4_sqrsum,  // [M] precomputed sum(h4^2) from mhc_post / expand_embed!
@@ -527,7 +523,7 @@ __global__ void mhc_sinkhorn20_finish_kernel(
 }
 
 // ============================================================================
-// 3. MoNaiZi v12.0 Zero-SMEM Register-Resident mHC Pre-Collapse + RMSNorm (640 threads = exact h8=640!)
+// 3. Zero-SMEM Register-Resident mHC Pre-Collapse + RMSNorm (640 threads = exact h8=640!)
 // ============================================================================
 __global__ void mhc_pre_collapse_rmsnorm_kernel(
     const __nv_bfloat16* __restrict__ h4,
@@ -685,8 +681,8 @@ __global__ void mhc_post_combine_kernel(
 }
 
 // ============================================================================
-// 4B. MoNaiZi v12.0 Zero-SMEM 640-Thread Register-Resident Fused mHC Post-Combine + Next Pre-RMSNorm!
-//     - Exact 640 threads = 640 float4 (100% active, ZERO 75%-idle tail iter, ZERO s_x[5120] SMEM!)
+// 4B. Zero-SMEM 640-Thread Register-Resident Fused mHC Post-Combine + Next Pre-RMSNorm!
+//     Exact 640 threads = 640 float4 (100% active, ZERO 75%-idle tail iter, ZERO s_x[5120] SMEM!)
 // ============================================================================
 __global__ void mhc_post_combine_pre_rmsnorm_kernel(
     const __nv_bfloat16* __restrict__ res_h4,
@@ -814,11 +810,11 @@ __global__ void mhc_post_combine_pre_rmsnorm_kernel(
 }
 
 // ============================================================================
-// 4C. MoNaiZi v17.1 Single-Pass 3-Stage Fused mHC Post-Combine + Pre-Collapse + Next Sinkhorn20!
-//     - Eliminates 100% of h4_new HBM2e re-read (215 MB/call) AND 74/80 cuBLAS Sinkhorn20 GEMMs/chunk!
-//     - 128B-coalesced BM=16, 128 threads (4 warps: 2 token groups x 2 K-warps), 4 CTAs/SM, 0 spills!
-//     - 3-stage cp.async sW[3][2][24][72] (30,208 B SMEM): 1 syncthreads/stream, 100% race-free!
-//     - Supports race-free in-place out_next_post == post_mix & out_next_comb == comb_mix!
+// 4C. Single-Pass 3-Stage Fused mHC Post-Combine + Pre-Collapse + Next Sinkhorn20!
+//     Eliminates 100% of h4_new HBM2e re-read (215 MB/call) AND 74/80 cuBLAS Sinkhorn20 GEMMs/chunk!
+//     128B-coalesced BM=16, 128 threads (4 warps: 2 token groups x 2 K-warps), 4 CTAs/SM, 0 spills!
+//     3-stage cp.async sW[3][2][24][72] (30,208 B SMEM): 1 syncthreads/stream, 100% race-free!
+//     Supports race-free in-place out_next_post == post_mix & out_next_comb == comb_mix!
 // ============================================================================
 __device__ __forceinline__ void mhc_mma_m16n8k16_bf16(
     float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1
@@ -1116,7 +1112,7 @@ mhc_v17_fused_bm16_c128_kernel(
     }
     if (do_xnorm) {
         __syncthreads();
-        // MoNaiZi v17.3: L2-Hot Single-Launch in-place RMSNorm scale of this CTA's 16 rows (160 KB hot in L2!)
+        // L2-Hot Single-Launch in-place RMSNorm scale of this CTA's 16 rows (160 KB hot in L2!)
         const int h8 = H >> 3;
         const float4* nw4 = reinterpret_cast<const float4*>(cur_norm_w);
         #pragma unroll 1
@@ -1149,10 +1145,10 @@ mhc_v17_fused_bm16_c128_kernel(
 
 
 // ============================================================================
-// 5b. MoNaiZi v12.7 TP4 Key-Stream Sharded Engram Gate + Val Add + Fused h4_sqrsum!
-//     - Cuts engram_wkv GEMM 2.5x (N=25600 -> 10240: [K_rank, V]), frees 94 MiB/GPU!
-//     - Zeroes gate when img_mask != nullptr && img_mask[m] != 0 (exact DeepSeek-V4.1 VL Engram mask!)
-//     - Computes d_h4_sqrsum[m] in-place so L1/L14 Sinkhorn-20 stays on fast cuBLAS!
+// 5b. TP4 Key-Stream Sharded Engram Gate + Val Add + Fused h4_sqrsum!
+//     Cuts engram_wkv GEMM 2.5x (N=25600 -> 10240: [K_rank, V]), frees 94 MiB/GPU!
+//     Zeroes gate when img_mask != nullptr && img_mask[m] != 0 (exact DeepSeek-V4.1 VL Engram mask!)
+//     Computes d_h4_sqrsum[m] in-place so L1/L14 Sinkhorn-20 stays on fast cuBLAS!
 // ============================================================================
 __global__ void engram_tp4_key_gate_kernel(
     const __nv_bfloat16* __restrict__ h4,
@@ -1283,7 +1279,7 @@ __global__ void engram_tp4_val_add_sqrsum_kernel(
 // ============================================================================
 // 6. YaRN Interleaved Complex RoPE + Horizontally-Fused Q-RoPE + KV-Prep!
 // ============================================================================
-// MoNaiZi v18.0: 1-CTA/token YaRN Interleaved Complex RoPE (computes sincosf ONCE/token -> 32x fewer SFU ops!)
+// 1-CTA/token YaRN Interleaved Complex RoPE (computes sincosf ONCE/token -> 32x fewer SFU ops!)
 __global__ void apply_rope_yarn_kernel(
     __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ positions,
@@ -1347,9 +1343,9 @@ __global__ void apply_rope_cpos_kernel(
     ptr[1] = __float2bfloat16(x0 * s + x1 * c);
 }
 
-// MoNaiZi v18.0: 1-CTA/token (256t = 8 warps) Fused Q-RoPE + KV RMSNorm/RoPE/QDQ/RingCommit!
-//   - Cuts CTAs 17x (89,216 -> 5,248) and sincosf SFU ops 16x (computed ONCE per token into SMEM)!
-//   - Zero wasted threads (all 8 warps rotate 16 Q heads in parallel; warps 0..3 process KV simultaneously)!
+// 1-CTA/token (256t = 8 warps) Fused Q-RoPE + KV RMSNorm/RoPE/QDQ/RingCommit!
+//   Cuts CTAs 17x (89,216 -> 5,248) and sincosf SFU ops 16x (computed ONCE per token into SMEM)!
+//   Zero wasted threads (all 8 warps rotate 16 Q heads in parallel; warps 0..3 process KV simultaneously)!
 __global__ void fused_qrope_kv_prep_kernel(
     __nv_bfloat16* __restrict__ q_bf16,
     __nv_bfloat16* __restrict__ kv_win,
@@ -1445,9 +1441,11 @@ __global__ void fused_qrope_kv_prep_kernel(
 
         if (commit_ring && win_ring != nullptr) {
             const int slot = slot_ids[m];
-            const int ring_slot = pos & 127;
-            const size_t dst = (((static_cast<size_t>(slot) * num_layers + layer_id) * 128) + ring_slot) * 512 + d0;
-            *reinterpret_cast<uint2*>(win_ring + dst) = *reinterpret_cast<const uint2*>(out4);
+            if (slot >= 0) {
+                const int ring_slot = pos & 127;
+                const size_t dst = (((static_cast<size_t>(slot) * num_layers + layer_id) * 128) + ring_slot) * 512 + d0;
+                *reinterpret_cast<uint2*>(win_ring + dst) = *reinterpret_cast<const uint2*>(out4);
+            }
         }
     }
 }
@@ -1519,7 +1517,7 @@ __global__ void moe_gate_ldg_fast_kernel(
     }
 }
 
-// 4-Warp (128-thread) Zero-Spill Exact SqrtSoftplus + TopK Finish (MoNaiZi v15.0 Pure Lossless)
+// 4-Warp (128-thread) Zero-Spill Exact SqrtSoftplus + TopK Finish (Pure Lossless)
 __global__ void moe_router_topk_finish_kernel(
     const float* __restrict__ logits,
     const float* __restrict__ gate_bias,
@@ -1735,10 +1733,10 @@ int mz_mhc_sinkhorn20_bf16(
             out_pre, out_post, out_comb, M, H4, k_splits, rms_eps, hc_eps, iters
         );
     } else if (h4_sqrsum_opt != nullptr || M <= 256) {
-        // MoNaiZi v12.0: Route M >= 9 (incl. M=9..15!) to 312-TFLOPS cuBLAS BF16 GEMM + 5-us sqrsum Sinkhorn!
+        // Route M >= 9 to cuBLAS BF16 GEMM + sqrsum Sinkhorn
         cublasSetStream(cublas, stream);
         const float alpha = 1.0f, beta = 0.0f;
-        cublasGemmEx(
+        cublasStatus_t st = cublasGemmEx(
             cublas, CUBLAS_OP_T, CUBLAS_OP_N,
             24, M, H4,
             &alpha,
@@ -1749,6 +1747,7 @@ int mz_mhc_sinkhorn20_bf16(
             CUBLAS_COMPUTE_32F,
             CUBLAS_GEMM_DEFAULT_TENSOR_OP
         );
+        if (st != CUBLAS_STATUS_SUCCESS) return (int)st;
         if (h4_sqrsum_opt != nullptr) {
             mhc_sinkhorn20_from_sqrsum_kernel<<<(M + 255) / 256, 256, 0, stream>>>(
                 h4_sqrsum_opt, scratch_mix_25, hc_scale_f32, hc_base_f32,
@@ -1761,8 +1760,9 @@ int mz_mhc_sinkhorn20_bf16(
             );
         }
     } else {
-        // Fallback when h4_sqrsum_opt == nullptr at M > 256 (only 2/80 calls right after Engram L1/L14!)
-        cudaMemsetAsync(scratch_mix_25, 0, static_cast<size_t>(M) * 25 * sizeof(float), stream);
+        // Fallback when h4_sqrsum_opt == nullptr at M > 256
+        cudaError_t err = cudaMemsetAsync(scratch_mix_25, 0, static_cast<size_t>(M) * 25 * sizeof(float), stream);
+        if (err != cudaSuccess) return (int)err;
         const int m_tiles = (M + 31) / 32;
         const int k_splits = (M >= 1024) ? 2 : 4;
         mhc_proj_wmma_bf16_kernel<<<dim3(k_splits, m_tiles), 256, 0, stream>>>(
@@ -1887,6 +1887,7 @@ int mz_apply_rope_yarn_bf16(
     int M, int num_heads, int head_dim, int rope_dim, int inverse, cudaStream_t stream
 ) {
     if (M <= 0) return 0;
+    if (rope_dim <= 0 || rope_dim > 128 || (rope_dim & 1) != 0) return static_cast<int>(cudaErrorInvalidValue);
     apply_rope_yarn_kernel<<<M, 256, 0, stream>>>(
         reinterpret_cast<__nv_bfloat16*>(x_bf16),
         positions, inv_freqs,
@@ -1939,6 +1940,9 @@ int mz_moe_router_sqrtsoftplus_topk6(
 ) {
     if (M <= 0) return 0;
     const int k_abs = (topk < 0) ? -topk : topk;
+    if (num_experts <= 0 || num_experts > 384 || k_abs <= 0 || k_abs > 10) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     int n_splits = 1;
     if (M <= 8) {
         n_splits = 4;
@@ -1951,7 +1955,7 @@ int mz_moe_router_sqrtsoftplus_topk6(
     } else {
         cublasSetStream(cublas, stream);
         const float alpha = 1.0f, beta = 0.0f;
-        cublasGemmEx(
+        cublasStatus_t st = cublasGemmEx(
             cublas, CUBLAS_OP_T, CUBLAS_OP_N,
             num_experts, M, H,
             &alpha, gate_w_bf16, CUDA_R_16BF, H,
@@ -1959,6 +1963,7 @@ int mz_moe_router_sqrtsoftplus_topk6(
             &beta, scratch_logits_f32, CUDA_R_32F, num_experts,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
         );
+        if (st != CUBLAS_STATUS_SUCCESS) return (int)st;
     }
     moe_router_topk_finish_kernel<<<M, 128, 0, stream>>>(
         scratch_logits_f32, gate_bias, out_ids, out_weights,
@@ -1981,8 +1986,7 @@ int mz_clamped_swiglu_bf16(
     return (int)cudaGetLastError();
 }
 
-// GPU-side Branchless lop3+__umulhi Bias-Folded Engram FP8 E4M3FN + UE8M0 -> BF16 dequantizer (v8.0)!
-// Zero branches, zero LUT gathers, exact subnormal handling, 16-byte coalesced uint4 stores!
+// GPU-side lop3 Bias-Folded Engram FP8 E4M3FN + UE8M0 -> BF16 dequantizer (8-byte coalesced uint2 stores)
 __global__ void engram_deq_fp8_ue8m0_kernel(
     const uint8_t* __restrict__ raw_w, // [M, 6144]
     const uint8_t* __restrict__ raw_s, // [M, 192] (1 UE8M0 scale per 32 elems)
@@ -2082,7 +2086,7 @@ int mz_engram_tp4_val_add_sqrsum_bf16(
     return (int)cudaGetLastError();
 }
 
-// MoNaiZi Phase 2 SP4 Engram: extract contiguous K_rank[M, H] from kv_10240[M, 2, H]
+// SP4 Engram: extract contiguous K_rank[M, H] from kv_10240[M, 2, H]
 __global__ void engram_sp4_extract_k_kernel(
     const __nv_bfloat16* __restrict__ kv_10240,
     __nv_bfloat16* __restrict__ out_k,
@@ -2098,7 +2102,7 @@ __global__ void engram_sp4_extract_k_kernel(
     }
 }
 
-// MoNaiZi Phase 2 SP4 Engram: compute all 4 stream gates + val add + h4_sqrsum locally on rank's quadrant!
+// SP4 Engram: compute all 4 stream gates + val add + h4_sqrsum locally on rank's quadrant!
 // Inputs:
 //   h4[M_valid, 4, H]         : local quadrant residual streams (updated in-place!)
 //   k4[4, q_rows, H]          : gathered K_0..K_3 for local quadrant
@@ -2211,7 +2215,7 @@ __global__ void engram_sp4_apply_kernel(
     float wsq = warp_reduce_sum(sq_sum);
     if ((tid & 31) == 0) sm_h[tid >> 5] = wsq;
     __syncthreads();
-    if (tid == 0) {
+    if (tid == 0 && out_h4_sqrsum != nullptr) {
         float tot = 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) tot += sm_h[i];

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-// ---- Device / LUT / P2P / Weight Repack management ----
+// --- Device / LUT / P2P / Weight Repack management ----
 int mz_init_luts_on_current_device(void);
 int mz_init_p2p(int num_gpus);
 
@@ -25,9 +25,9 @@ int mz_repack_fp8_tile32(
 );
 
 // NUMA-aware Hybrid AllReduce v3:
-//   - M <= 12:  Multi-SM Butterfly-2N (1.77ms @ M=1, 3.50ms @ M=6, CUDA Graph safe)
-//   - M 13..64: Multi-SM NUMA-RSAG-1.5N (HALF cross-NUMA traffic! 13.6ms @ M=48, 16.1ms @ M=64, CUDA Graph safe)
-//   - M > 64:   NUMA-RSAG-1.5N Block-32 INT8 Copy-Engine DMA (0.265N cross-NUMA xGMI traffic!)
+//   M <= 2:    Pipelined 2-hop Exact-BF16 Butterfly (flags-in-data, CUDA Graph safe)
+//   M <= 192:  Multi-SM Exact-BF16 2-Hop Butterfly (0-ULP, CUDA Graph safe)
+//   M > 192:   6-Hop Unidirectional Ring Block-32 INT8 Copy-Engine DMA
 int mz_p2p_allreduce_v3_bf16(
     int rank,
     const void* local_in_bf16,
@@ -43,7 +43,7 @@ int mz_p2p_allreduce_v3_bf16(
     cudaStream_t stream
 );
 
-// Fused FP32-input -> BF16 P2P AllReduce v3 (eliminates separate mz_f32_to_bf16 launch & HBM roundtrip!)
+// Fused FP32-input -> BF16 P2P AllReduce v3 (eliminates HBM roundtrip)
 int mz_p2p_allreduce_v3_f32in_bf16(
     int rank,
     const float* local_in_f32,
@@ -89,7 +89,7 @@ int mz_p2p_argmax_4rank(
     cudaStream_t stream
 );
 
-// MoNaiZi v8.0 3-Hop Unidirectional Fast-Ring AllGather (u32) for TP4 Indexer Query-Row Sharding!
+// 3-Hop Unidirectional Fast-Ring AllGather (u32) for TP4 Indexer Query-Row Sharding
 int mz_p2p_allgather_u32(
     int rank,
     void** s1_bufs_0, void** s1_bufs_1,
@@ -100,7 +100,7 @@ int mz_p2p_allgather_u32(
     cudaStream_t stream
 );
 
-// MoNaiZi v17.2: GPU Column-Sharded Exact-BF16 Embeddings + 3-Hop P2P Fast-Ring AllGather!
+// GPU Column-Sharded Exact-BF16 Embeddings + 3-Hop P2P Fast-Ring AllGather
 int mz_p2p_embed_colshard_allgather_bf16(
     int rank,
     const void* embed_shard_bf16,
@@ -115,7 +115,7 @@ int mz_p2p_embed_colshard_allgather_bf16(
     cudaStream_t stream
 );
 
-// ---- FP8 E4M3 + UE8M0 Block-[32,32] Tiled 1x-HBM lop3 Tensor Core Ops ----
+// --- FP8 E4M3 + UE8M0 Block-[32,32] Tiled 1x-HBM lop3 Tensor Core Ops ----
 int mz_fp8_linear_bf16(
     cublasHandle_t cublas,
     const void* x_bf16,
@@ -203,17 +203,9 @@ int mz_bf16_lm_head_argmax(
 int mz_act_quant_dequant_fp8_bf16(void* x_bf16, int M, int K, cudaStream_t stream);
 int mz_act_quant_dequant_fp4_bf16(void* x_bf16, int M, int K, int block_size, int use_e4m3_scale, cudaStream_t stream);
 
-// ---- MXFP4 E2M1 + UE8M0 Asymmetric Pure TP4 (EP=1) dq=3 PTX mma.sync Routed Experts ----
-int mz_mxfp4_moe_prealign_prescale(
-    const void* x_bf16,
-    const int32_t* topk_ids,
-    void* deq_scratch_bf16,
-    void* tok_scratch,
-    int M, int topk,
-    int num_experts,
-    int do_prescale,
-    cudaStream_t stream
-);
+// --- MXFP4 E2M1 + UE8M0 Asymmetric Pure TP4 (EP=1) PTX mma.sync Routed Experts ----
+void mz_set_deterministic_w2(int enabled);
+int mz_get_deterministic_w2(void);
 
 int mz_mxfp4_moe_tp4_forward(
     cublasHandle_t cublas,
@@ -235,14 +227,14 @@ int mz_mxfp4_moe_tp4_forward(
     cudaStream_t stream
 );
 
-// ---- Norm, mHC Sinkhorn-20, Engram, RoPE, Router, SwiGLU ----
+// --- Norm, mHC Sinkhorn-20, Engram, RoPE, Router, SwiGLU ----
 int mz_rmsnorm_bf16(const void* x_bf16, const void* w_bf16, void* y_bf16, int M, int D, float eps, cudaStream_t stream);
 
 int mz_mhc_sinkhorn20_bf16(
     cublasHandle_t cublas,
     const void* h4_bf16, const void* hc_fn_bf16, const float* hc_scale_f32, const float* hc_base_f32,
     const float* h4_sqrsum_opt,
-    float* scratch_mix_25,     // [M * 8 * 25] FP32 scratch (zero-memset split-K!)
+    float* scratch_mix_25,     // [M * 8 * 25 + 64 * 8 * 25] FP32 scratch (zero-memset split-K)
     float* out_pre, float* out_post, float* out_comb,
     int M, int H, float rms_eps, float hc_eps, int iters, cudaStream_t stream
 );
@@ -308,7 +300,7 @@ int mz_moe_router_sqrtsoftplus_topk6(
     int M, int H, int num_experts, int topk, float route_scale, cudaStream_t stream
 );
 
-// ---- MoNaiZi v14.0 SM80 Row-Masked BF16 LoRA Ops ----
+// --- SM80 Row-Masked BF16 LoRA Ops ----
 int mz_lora_add_bf16(
     cublasHandle_t cublas,
     const void* x_bf16,
@@ -344,7 +336,7 @@ int mz_expand_embed_mhc4_bf16(const void* emb_bf16, void* out_h4_bf16, float* ou
 
 int mz_engram_deq_fp8_ue8m0_bf16(const uint8_t* raw_w, const uint8_t* raw_s, void* out_bf16, int M, cudaStream_t stream);
 
-// ---- CSA2 Attention & KV Cache Ops ----
+// --- CSA2 Attention & KV Cache Ops ----
 int mz_kv_win_commit_bf16(
     const void* kv_win_bf16, const int32_t* slot_ids, const int32_t* positions,
     void* win_ring_bf16, int M, int layer_id, int num_layers, cudaStream_t stream
@@ -411,7 +403,7 @@ int mz_csa2_flash_attn_bf16(
     int swa_min_pos, int ctx_bucket, int single_slot, int single_c_len, cudaStream_t stream
 );
 
-// ---- DSpark 5-Token Speculative Decoding & Exact KV Rollback ----
+// --- DSpark 5-Token Speculative Decoding & Exact KV Rollback ----
 int mz_dspark_pack_k_rows_bf16(
     const void* src_bf16, void* dst_bf16,
     const float* src_pre_f32, float* dst_pre_f32,
@@ -575,7 +567,7 @@ int mz_top64_rows_f32(
     int M, int V, int vocab_start, cudaStream_t stream
 );
 
-// Phase 2 SP4 Split Collectives, SP4 Engram & L2 Discard
+// SP4 Split Collectives, SP4 Engram & L2 Discard
 int mz_p2p_reducescatter_v5_bf16(
     int rank,
     const void* local_in_bf16,

@@ -195,7 +195,7 @@ pub struct IndexerWeights {
 }
 
 pub struct EngramGpuWeights {
-    pub wkv: Fp8Weight,           // MoNaiZi v12.7 TP4 Key-Stream Sharded F8 [10240, 6144] = [K_rank (5120); V (5120)]
+    pub wkv: Fp8Weight,           // TP4 Key-Stream Sharded FP8 [10240, 6144] = [K_rank (5120); V (5120)]
     pub q_weight: *mut u16,       // BF16 [4, 5120]
     pub k_weight: *mut u16,       // BF16 [4, 5120]
 }
@@ -304,6 +304,7 @@ struct HostLayerLora {
 
 /// Standalone RAII owner for hot-swappable LoRA GPU buffers (freed cleanly via cudaFree on Drop!).
 pub struct LoraGpuAlloc {
+    device_id: i32,
     ptrs: Vec<*mut c_void>,
     pub bytes: usize,
 }
@@ -312,8 +313,8 @@ unsafe impl Send for LoraGpuAlloc {}
 unsafe impl Sync for LoraGpuAlloc {}
 
 impl LoraGpuAlloc {
-    fn new() -> Self {
-        Self { ptrs: Vec::new(), bytes: 0 }
+    fn new(device_id: i32) -> Self {
+        Self { device_id, ptrs: Vec::new(), bytes: 0 }
     }
 
     fn alloc_bf16(&mut self, vals: &[f32]) -> Result<*mut u16> {
@@ -333,6 +334,12 @@ impl LoraGpuAlloc {
 
 impl Drop for LoraGpuAlloc {
     fn drop(&mut self) {
+        if self.ptrs.is_empty() {
+            return;
+        }
+        unsafe {
+            let _ = cudaSetDevice(self.device_id);
+        }
         for ptr in self.ptrs.drain(..) {
             if !ptr.is_null() {
                 unsafe { let _ = cudaFree(ptr); }
@@ -487,12 +494,21 @@ impl LoraHostBundle {
             (rank as f32, 1.0f32)
         };
         let eff_scale = base_scale * scale_mult;
+        if !eff_scale.is_finite() {
+            bail!("Non-finite effective LoRA scale (alpha={}, rank={}, scale_mult={})", alpha, rank, scale_mult);
+        }
 
         let file = File::open(&st_path)?;
         let mmap = unsafe { Mmap::map(&file)? };
+        if mmap.len() < 8 {
+            bail!("Truncated LoRA safetensors file: {}", st_path.display());
+        }
         let hdr_len = u64::from_le_bytes(mmap[0..8].try_into()?) as usize;
-        let raw_hdr: serde_json::Value = serde_json::from_slice(&mmap[8..8 + hdr_len])?;
-        let data_base = 8 + hdr_len;
+        let data_base = 8usize
+            .checked_add(hdr_len)
+            .filter(|&b| b <= mmap.len())
+            .ok_or_else(|| anyhow::anyhow!("Invalid LoRA safetensors header in {}", st_path.display()))?;
+        let raw_hdr: serde_json::Value = serde_json::from_slice(&mmap[8..data_base])?;
 
         let mut raw_pairs: HashMap<(usize, &'static str), (Option<(Vec<f32>, Vec<usize>)>, Option<(Vec<f32>, Vec<usize>)>)> = HashMap::new();
         let mut num_tensors = 0usize;
@@ -539,7 +555,11 @@ impl LoraHostBundle {
             let mut b_scaled = vec![0.0f32; rank * n_dim];
             for ni in 0..n_dim {
                 for ri in 0..rank {
-                    b_scaled[ri * n_dim + ni] = b_vals[ni * rank + ri] * eff_scale;
+                    let v = b_vals[ni * rank + ri] * eff_scale;
+                    if !v.is_finite() {
+                        bail!("Scaled LoRA weight overflowed to non-finite in L{}.{}", lid, target);
+                    }
+                    b_scaled[ri * n_dim + ni] = v;
                 }
             }
             let pair = HostLoraPair { a_t, b: b_scaled, r: rank, k: k_dim, n: n_dim };
@@ -626,7 +646,7 @@ impl LoraHostBundle {
     ) -> Result<(Vec<Option<LayerLoraGpuWeights>>, LoraGpuAlloc)> {
         self.validate_for_model(cfg)?;
         let n_layers = cfg.text_config.num_hidden_layers;
-        let mut alloc = LoraGpuAlloc::new();
+        let mut alloc = LoraGpuAlloc::new(rank as i32);
         let mut out: Vec<Option<LayerLoraGpuWeights>> = Vec::with_capacity(n_layers);
 
         let slice_b_cols = |p: &HostLoraPair, col_start: usize, col_cnt: usize| -> Vec<f32> {
@@ -844,25 +864,20 @@ pub struct DsparkGpuWeights {
     pub markov_rank: i32,         // 256
 }
 
-#[allow(dead_code)]
 pub struct GpuModelWeights {
     pub rank: usize,
-    pub world_size: usize,
-    pub ni_start: usize,
     pub ni_local: usize,
     pub layers: Vec<LayerGpuWeights>,
     pub dspark: Option<DsparkGpuWeights>,
     pub final_norm: *mut u16,     // BF16 [5120]
-    pub head_w: *mut u16,         // BF16 [vocab_local, 5120] bandwidth-matched asymmetric TP4!
+    pub head_w: *mut u16,         // BF16 [vocab_local, 5120] bandwidth-matched asymmetric TP4
     pub vocab_start: usize,
     pub vocab_local: usize,
-    pub embed_shard: *mut u16,    // MoNaiZi v17.2: BF16 [vocab_size, embed_col_len] VRAM-matched col-sharded!
-    pub embed_col_start: usize,
-    pub embed_col_len: usize,
+    pub embed_shard: *mut u16,    // BF16 [vocab_size, embed_col_len] VRAM-matched col-sharded
     pub inv_freqs_swa: *mut f32,  // [32]
     pub inv_freqs_comp: *mut f32, // [32]
-    pub lora_alloc: Option<LoraGpuAlloc>, // Standalone RAII owner for hot-swappable LoRA VRAM!
-    pub _arena: VramSlabArena,    // Owns 2 MiB GPU MMU big-page slabs for ALL base model weights!
+    pub lora_alloc: Option<LoraGpuAlloc>, // Standalone RAII owner for hot-swappable LoRA VRAM
+    pub _arena: VramSlabArena,    // Owns 2 MiB GPU MMU big-page slabs for base model weights
 }
 
 unsafe impl Send for GpuModelWeights {}
@@ -1045,7 +1060,7 @@ fn upload_fp8_col_sharded(store: &SafetensorsStore, arena: &mut VramSlabArena, p
     Ok(Fp8Weight { w, s, n: n_total as i32, k: k_local as i32 })
 }
 
-/// MoNaiZi v12.7 OPT-5: TP4 Key-Stream Sharded Engram WKV [25600, 6144] -> [10240, 6144]:
+/// TP4 Key-Stream Sharded Engram WKV [25600, 6144] -> [10240, 6144]:
 ///   Rows [0..H)   = K_rank = original rows [rank*H .. (rank+1)*H)
 ///   Rows [H..2*H) = V      = original rows [4*H .. 5*H)
 /// Cuts Engram GEMM 2.5x and frees 94 MiB/GPU VRAM with 0-ULP bit-exactness!
@@ -1514,7 +1529,7 @@ pub fn load_gpu_weights(
     cuda_copy_h2d(inv_freqs_swa, &freqs_swa);
     cuda_copy_h2d(inv_freqs_comp, &freqs_comp);
 
-    // MoNaiZi v17.2: Upload VRAM-matched column-sharded exact-BF16 embed.weight [vocab_size, embed_col_len]
+    // Upload VRAM-matched column-sharded exact-BF16 embed.weight [vocab_size, embed_col_len]
     let (embed_col_start, embed_col_len) = cfg.tp4_embed_col_range(rank);
     let (emb_bytes, emb_meta) = store.get_bytes("embed.weight")?;
     assert_eq!(emb_meta.shape, vec![tc.vocab_size, h]);
@@ -1544,8 +1559,6 @@ pub fn load_gpu_weights(
 
     Ok(GpuModelWeights {
         rank,
-        world_size,
-        ni_start: dsp_ni_start,
         ni_local: max_ni_local,
         layers,
         dspark,
@@ -1554,8 +1567,6 @@ pub fn load_gpu_weights(
         vocab_start,
         vocab_local,
         embed_shard,
-        embed_col_start,
-        embed_col_len,
         inv_freqs_swa,
         inv_freqs_comp,
         lora_alloc,

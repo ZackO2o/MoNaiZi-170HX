@@ -50,11 +50,6 @@ AFD uint2 ld_cg8(const void* ptr) {
                  : "=r"(v.x), "=r"(v.y) : "l"(ptr) : "memory");
     return v;
 }
-AFD uint32_t ld_cg_u32(const void* ptr) {
-    uint32_t v;
-    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
-    return v;
-}
 AFD uint16_t ld_cg_u16(const void* ptr) {
     uint16_t v;
     asm volatile("ld.global.cg.u16 %0, [%1];" : "=h"(v) : "l"(ptr) : "memory");
@@ -65,10 +60,6 @@ AFD float ld_cg_f32(const void* ptr) {
     asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
     return v;
 }
-AFD void st_volatile16(void* ptr, uint4 v) {
-    asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};"
-                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-}
 AFD void st_relaxed_sys16(void* ptr, uint4 v) {
     asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1,%2,%3,%4};"
                  :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
@@ -77,12 +68,6 @@ AFD uint32_t san_word(uint32_t w) { return (w == kP2pSentinel) ? kP2pCanonicalPa
 AFD uint4 san_pack(uint4 v) { return make_uint4(san_word(v.x), san_word(v.y), san_word(v.z), san_word(v.w)); }
 AFD bool dirty_pack(const uint4& v) {
     return (v.x == kP2pSentinel) | (v.y == kP2pSentinel) | (v.z == kP2pSentinel) | (v.w == kP2pSentinel);
-}
-AFD void* pick_p4(void* p0, void* p1, void* p2, void* p3, int q) {
-    return (q == 0) ? p0 : ((q == 1) ? p1 : ((q == 2) ? p2 : p3));
-}
-AFD uint4 pick_u4(const uint4 (&v)[4], int q) {
-    return (q == 0) ? v[0] : ((q == 1) ? v[1] : ((q == 2) ? v[2] : v[3]));
 }
 
 template <bool F32_IN>
@@ -127,29 +112,13 @@ AFD uint4 add_local_and_rx(const void* local_in, int pack_idx, uint4 rx) {
     return san_pack(pr.u);
 }
 
-AFD uint4 reduce4_owner(const uint4 (&v)[4], int owner) {
-    float acc[8];
-    P2pPack x; x.u = pick_u4(v, owner);
-    #pragma unroll
-    for (int e = 0; e < 8; ++e) acc[e] = __bfloat162float(x.h[e]);
-    #pragma unroll
-    for (int j = 1; j < 4; ++j) {
-        x.u = pick_u4(v, (owner + j) & 3);
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) acc[e] += __bfloat162float(x.h[e]);
-    }
-    #pragma unroll
-    for (int e = 0; e < 8; ++e) x.h[e] = __float2bfloat16(acc[e]);
-    return san_pack(x.u);
-}
-
 
 // ============================================================================
-// 2e. MoNaiZi 1.0.0 Lossless Exact-BF16 Collectives (M = 1..192, 0 B extra VRAM)
+// 2e. Lossless Exact-BF16 Collectives (M = 1..192, 0 B extra VRAM)
 //     Shared 3-stage 11.25 MiB s3_bufs_0 (3 * 245,760 uint4, 0xFF sentinel):
-//       - Mode 0 (M = 1..12):  Burst-Pipelined 2-Hop Butterfly (+ Fused mHC!)
+//       Mode 0 (M = 1..12):  Burst-Pipelined 2-Hop Butterfly (+ Fused mHC!)
 //         Slots: hop0=[0..packs), hop1=[kBf2MaxPacks..kBf2MaxPacks+packs)
-//       - Mode 1 (M = 13..192): 6-Hop Unidirectional Ring (0->3->2->1->0)
+//       Mode 1 (M = 13..192): 6-Hop Unidirectional Ring (0->3->2->1->0)
 //         Slots: hop h in 0..5 = [h*kRingMaxQ .. h*kRingMaxQ + q_packs)
 //         Total 6 * 30,720 = 184,320 uint4 <= 245,760 uint4 stage capacity!
 //     100% CUDA Graph safe, 0-ULP bit-identical across all 4 TP4 ranks.
@@ -201,8 +170,8 @@ AFD uint4 add_bf16_u4_exact(uint4 a_u, uint4 b_u) {
 }
 
 // Mode 0A: Burst-Pipelined 2-Hop Exact-BF16 Butterfly (unfused, M = 1..12)
-//   - Single-load register-resident local_in (no 2nd HBM load!)
-//   - Full-tensor contiguous warp PCIe write burst per hop + __nanosleep(64) L2-friendly poll
+//   Single-load register-resident local_in (no 2nd HBM load!)
+//   Full-tensor contiguous warp PCIe write burst per hop + __nanosleep(64) L2-friendly poll
 template <bool F32_IN>
 __global__ void p2p_bf2_burst_u4_kernel(
     P2pPtrs4 bufs,
@@ -285,9 +254,9 @@ __global__ void p2p_bf2_burst_u4_kernel(
 }
 
 // Mode 0B: Single-Launch Burst-Pipelined 2-Hop Butterfly + Fused mHC Post-Combine + Next Pre-RMSNorm!
-//   - grid = M (M <= 64, 1 CTA/row), blockDim = 640 (exact H/8 = 640 threads @ H=5120)
-//   - Eliminates 77 kernel launches + 77 HBM sub_out roundtrips on C=1..2 decode!
-//   - 0-ULP bit-identical to unfused Exact-BF16 P2P + mhc_post_combine_pre_rmsnorm_kernel!
+//   grid = M (M <= 64, 1 CTA/row), blockDim = 640 (exact H/8 = 640 threads @ H=5120)
+//   Eliminates 77 kernel launches + 77 HBM sub_out roundtrips on C=1..2 decode!
+//   0-ULP bit-identical to unfused Exact-BF16 P2P + mhc_post_combine_pre_rmsnorm_kernel!
 template <bool F32_IN>
 __global__ void __launch_bounds__(640, 1)
 p2p_bf2_burst_mhc_fused_kernel(
@@ -480,9 +449,9 @@ p2p_bf2_burst_mhc_fused_kernel(
 }
 
 // Mode 1: 0-ULP Exact-BF16 6-Hop Unidirectional Fast-Ring (0->3->2->1->0, M = 13..192!)
-//   - Strictly 1-to-1 unidirectional traffic (1.5N bytes) -> eliminates dual-socket NBIO stall!
-//   - 4 KiB contiguous tile bursts across up to 64 resident CTAs (<= 70 SMs -> zero deadlock!)
-//   - Owning rank computes final exact FP32->BF16 and broadcasts verbatim across AG hops -> 0-ULP rank parity!
+//   Strictly 1-to-1 unidirectional traffic (1.5N bytes) -> eliminates dual-socket NBIO stall!
+//   4 KiB contiguous tile bursts across up to 64 resident CTAs (<= 70 SMs -> zero deadlock!)
+//   Owning rank computes final exact FP32->BF16 and broadcasts verbatim across AG hops -> 0-ULP rank parity!
 template <bool F32_IN>
 __global__ void __launch_bounds__(256, 2)
 p2p_unidir_ring_bf16_exact_kernel(
@@ -580,10 +549,10 @@ static int p2p_ring_min_m() {
 
 
 // ============================================================================
-// 3d. MoNaiZi v25.0 Zero-SMEM Vectorized Block-32 INT8 Copy-Engine DMA Kernels
-//     - 0 B SMEM, 0 __ballot_sync, 100% coalesced uint2/uint4 vector ops!
-//     - Silicon-proven 2.4x faster SM time (-33 ms/31K contention off FlashAttn/W1W3)
-//     - 4x higher numerical precision ([-127, 127] vs [-31, 31]) & 2.31ms 4-GPU Ring!
+// 3d. Zero-SMEM Vectorized Block-32 INT8 Copy-Engine DMA Kernels
+//     0 B SMEM, 0 __ballot_sync, 100% coalesced uint2/uint4 vector ops!
+//     Silicon-proven 2.4x faster SM time (-33 ms/31K contention off FlashAttn/W1W3)
+//     4x higher numerical precision ([-127, 127] vs [-31, 31]) & 2.31ms 4-GPU Ring!
 // ============================================================================
 __device__ __forceinline__ uint2 v25_pack8_f32_to_i8(const float v[8], float inv_sc) {
     const uint32_t q0 = (static_cast<uint32_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(v[0] * inv_sc))))) & 0xFFu)
@@ -897,20 +866,18 @@ static int p2p_allreduce_v5_dispatch(
     int rank,
     const void* local_in,
     void** s1_bufs_0, void** s1_bufs_1,   // DMA Ring rx buffers (M > 192)
-    void** s2_bufs_0, void** s2_bufs_1,   // Two-Shot Flags-in-Data 3-stage buffer [s2_bufs_0] (M == 1)
-    void** s3_bufs_0, void** s3_bufs_1,   // UnidirRingZ Flags-in-Data 3-stage buffer [s3_bufs_0] (M = 2..192)
-    uint32_t** f1_ptrs, uint32_t** f2_ptrs, uint32_t** f3_ptrs,
-    uint32_t* d_seq_counter,              // [0..31]: DMA/argmax seq; [64..79]: ep_2s; [80..95]: ep_rz
+    void** s3_bufs_0,                     // Flags-in-Data 3-stage buffer (M = 1..192)
+    uint32_t** f1_ptrs,
+    uint32_t* d_seq_counter,              // [32..39]: DMA seq; [80..95]: ep_rz
     void* out_bf16,
     int num_elems,
     cudaStream_t stream
 ) {
-    (void)s2_bufs_1; (void)f2_ptrs; (void)f3_ptrs;
     if (num_elems <= 0) return 0;
 
     // Regime 0 (M = 1..192 @ H=5120, <= 983,040 elems): 0-ULP Exact-BF16 on 11.25 MiB s3_bufs_0!
-    //   - M >= ring_min_m (default 13): 6-Hop Unidirectional Fast-Ring (0->3->2->1->0, 1.5N unidir, zero NBIO stall!)
-    //   - M <  ring_min_m (M = 1..12):  Burst-Pipelined 2-Hop Butterfly (zero 2nd HBM load, 512B warp bursts!)
+    //   M >= ring_min_m (default 13): 6-Hop Unidirectional Fast-Ring (0->3->2->1->0, 1.5N unidir, zero NBIO stall!)
+    //   M <  ring_min_m (M = 1..12):  Burst-Pipelined 2-Hop Butterfly (zero 2nd HBM load, 512B warp bursts!)
     // Covers 100% of CUDA-Graph Decode/DSpark/Verify up to C=32, K=5 (M=192) & M=128 YOCO tail!
     if (num_elems <= 983040 && (num_elems % 32 == 0)) {
         const int packs = num_elems >> 3;
@@ -939,9 +906,10 @@ static int p2p_allreduce_v5_dispatch(
     const int nxt  = (rank + 3) & 3;
     const int prev = (rank + 1) & 3;
     const int q_elems = num_elems >> 2;
-    if ((q_elems & 31) != 0) return (int)cudaErrorInvalidValue;
+    if ((q_elems & 31) != 0 || local_in == out_bf16) return (int)cudaErrorInvalidValue;
     const int n_blks = q_elems >> 5;
     const size_t q_packed_bytes = static_cast<size_t>(n_blks) * 34ULL;
+    if (q_packed_bytes > 36ULL * 1024ULL * 1024ULL) return (int)cudaErrorInvalidValue;
     const size_t elem_bytes = F32_IN ? 4 : 2;
 
     const uint8_t* in_bytes = reinterpret_cast<const uint8_t*>(local_in);
@@ -1083,9 +1051,10 @@ int mz_p2p_allreduce_v3_bf16(
     int num_elems,
     cudaStream_t stream
 ) {
+    (void)s2_bufs_0; (void)s2_bufs_1; (void)s3_bufs_1; (void)f2_ptrs; (void)f3_ptrs;
     return p2p_allreduce_v5_dispatch<false>(
-        rank, local_in_bf16, s1_bufs_0, s1_bufs_1, s2_bufs_0, s2_bufs_1, s3_bufs_0, s3_bufs_1,
-        f1_ptrs, f2_ptrs, f3_ptrs, d_seq_counter, out_bf16, num_elems, stream
+        rank, local_in_bf16, s1_bufs_0, s1_bufs_1, s3_bufs_0,
+        f1_ptrs, d_seq_counter, out_bf16, num_elems, stream
     );
 }
 
@@ -1101,9 +1070,10 @@ int mz_p2p_allreduce_v3_f32in_bf16(
     int num_elems,
     cudaStream_t stream
 ) {
+    (void)s2_bufs_0; (void)s2_bufs_1; (void)s3_bufs_1; (void)f2_ptrs; (void)f3_ptrs;
     return p2p_allreduce_v5_dispatch<true>(
-        rank, local_in_f32, s1_bufs_0, s1_bufs_1, s2_bufs_0, s2_bufs_1, s3_bufs_0, s3_bufs_1,
-        f1_ptrs, f2_ptrs, f3_ptrs, d_seq_counter, out_bf16, num_elems, stream
+        rank, local_in_f32, s1_bufs_0, s1_bufs_1, s3_bufs_0,
+        f1_ptrs, d_seq_counter, out_bf16, num_elems, stream
     );
 }
 
@@ -1153,13 +1123,14 @@ int mz_p2p_allreduce_mhc_post_pre_bf16(
     }
     // M >= ring_min_m (M=13..192 -> 0-ULP Exact-BF16 Unidirectional Fast-Ring; M>192 -> DMA Ring)
     // followed by exact FP32 mHC post-combine + pre-RMSNorm!
+    (void)s2_bufs_0; (void)s2_bufs_1; (void)s3_bufs_1; (void)f2_ptrs; (void)f3_ptrs;
     int rc = f32_in
         ? p2p_allreduce_v5_dispatch<true>(
-            rank, local_in_bf16, s1_bufs_0, s1_bufs_1, s2_bufs_0, s2_bufs_1, s3_bufs_0, s3_bufs_1,
-            f1_ptrs, f2_ptrs, f3_ptrs, d_seq_counter, scratch_sub_out_bf16, M * H, stream)
+            rank, local_in_bf16, s1_bufs_0, s1_bufs_1, s3_bufs_0,
+            f1_ptrs, d_seq_counter, scratch_sub_out_bf16, M * H, stream)
         : p2p_allreduce_v5_dispatch<false>(
-            rank, local_in_bf16, s1_bufs_0, s1_bufs_1, s2_bufs_0, s2_bufs_1, s3_bufs_0, s3_bufs_1,
-            f1_ptrs, f2_ptrs, f3_ptrs, d_seq_counter, scratch_sub_out_bf16, M * H, stream);
+            rank, local_in_bf16, s1_bufs_0, s1_bufs_1, s3_bufs_0,
+            f1_ptrs, d_seq_counter, scratch_sub_out_bf16, M * H, stream);
     if (rc != 0) return rc;
     return mz_mhc_post_combine_pre_rmsnorm_bf16(
         residual_h4, scratch_sub_out_bf16, post_mix, comb_mix,
@@ -1180,7 +1151,7 @@ int mz_p2p_argmax_4rank(
     cudaStream_t stream
 ) {
     if (M <= 0) return 0;
-    // Hardware-matched Fast-Pair Butterfly Argmax:
+    if (M > 256) return static_cast<int>(cudaErrorInvalidValue);
     // Stage 1 uses the 23.83 GB/s full-duplex direct pairs (0<->3, 1<->2 = rank ^ 3)!
     // Stage 2 uses separate-socket pairs (0<->1 on Socket 0, 2<->3 on Socket 1 = rank ^ 1)!
     const int p1 = rank ^ 3;
@@ -1197,7 +1168,7 @@ int mz_p2p_argmax_4rank(
     return (int)cudaGetLastError();
 }
 
-// MoNaiZi v8.0 3-Hop Unidirectional Fast-Ring AllGather (0->3->2->1->0) for TP4 Indexer Query-Row Sharding!
+// 3-Hop Unidirectional Fast-Ring AllGather (0->3->2->1->0) for TP4 Indexer Query-Row Sharding!
 // Reuses s1_bufs_0 / s1_bufs_1 (disjoint 3-slot offsets: hop0=s1_0+0, hop1=s1_1+0, hop2=s1_0+chunk_bytes -> 0 races!)
 // ZERO extra VRAM! At 6.3K/64K/128K cuts csa2_indexer_topk compute by 4x!
 int mz_p2p_allgather_u32(
@@ -1210,12 +1181,13 @@ int mz_p2p_allgather_u32(
     cudaStream_t stream
 ) {
     if (chunk_u32 <= 0) return 0;
-    const int nxt = (rank + 3) & 3; // 0->3->2->1->0 fastest links!
+    const int nxt = (rank + 3) & 3; // 0->3->2->1->0 fastest links
     const size_t bytes = static_cast<size_t>(chunk_u32) * sizeof(uint32_t);
+    if (bytes > 18ULL * 1024ULL * 1024ULL) return static_cast<int>(cudaErrorInvalidValue);
     uint32_t* d_ag_seq = d_seq_counter + 40;
 
-    // MoNaiZi v25.0: Use upper region of s1_bufs (+15 MiB) when bytes <= 10.5 MiB (covers TBO M<=5248
-    // Indexer AllGather: 1312*2048*4 = 10.25 MiB -> 15 + 2*10.25 = 35.5 MiB <= 36 MiB!) -> 100% DISJOINT from INT8 TBO p2p_stream [0..15 MiB)!
+    // Use upper region of s1_bufs (+15 MiB) when bytes <= 10.5 MiB (15 + 2*10.5 = 36 MiB)
+    // so Indexer AllGather is 100% disjoint from INT8 TBO p2p_stream [0..15 MiB).
     const size_t base_off = (bytes <= 10752ULL * 1024ULL) ? (15ULL * 1024ULL * 1024ULL) : 0ULL;
     auto hop_ptr = [&](int dev, int hop) -> void* {
         if (hop == 0) return static_cast<uint8_t*>(s1_bufs_0[dev]) + base_off;
@@ -1248,9 +1220,9 @@ int mz_p2p_allgather_u32(
     return (int)cudaGetLastError();
 }
 
-// MoNaiZi v17.0: 2x-Smaller Lossless U16-Packed Fast-Ring Indexer AllGather (contexts <= 128K, c_pos < 65535)!
+// 2x-Smaller Lossless U16-Packed Fast-Ring Indexer AllGather (contexts <= 128K, c_pos < 65535)!
 // Packs i32 (-1 -> 0xFFFF, [0..65534] -> u16) -> 3 back-to-back PCIe DMAs (5.125 MiB vs 10.25 MiB @ M=5248!)
-// -> 1 fused unpack3 kernel directly into buf_u32 (0 intermediate D2D copies, 100% bit-exact, 0 extra VRAM!).
+// > 1 fused unpack3 kernel directly into buf_u32 (0 intermediate D2D copies, 100% bit-exact, 0 extra VRAM!).
 __global__ void p2p_pack_i32_to_u16_kernel(const int32_t* __restrict__ src, uint16_t* __restrict__ dst, int n) {
     const int n4 = n >> 2;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1338,7 +1310,7 @@ int mz_p2p_allgather_u16_idx(
     return (int)cudaGetLastError();
 }
 
-// MoNaiZi v12.7: Ultra-fast 1-CTA CUDA-Graph-safe 4-GPU FP32 AllGather for Engram TP4 scalar gates!
+// Ultra-fast 1-CTA CUDA-Graph-safe 4-GPU FP32 AllGather for Engram TP4 scalar gates!
 // Double-buffered inside s2_bufs_1 (256 KiB = 2 stages x 32,768 f32 -> supports M up to 8192!)
 __global__ void p2p_allgather_f32_4rank_kernel(
     int rank,
@@ -1412,6 +1384,7 @@ int mz_p2p_allgather_f32_4rank(
     cudaStream_t stream
 ) {
     if (M <= 0) return 0;
+    if (M > 8192) return static_cast<int>(cudaErrorInvalidValue);
     P2pPtrs4 p4{{s2_bufs_1[0], s2_bufs_1[1], s2_bufs_1[2], s2_bufs_1[3]}};
     p2p_allgather_f32_4rank_kernel<<<1, 256, 0, stream>>>(
         rank, g_local, p4,
@@ -1422,10 +1395,10 @@ int mz_p2p_allgather_f32_4rank(
 }
 
 // ============================================================================
-// MoNaiZi v17.2: GPU Column-Sharded Exact-BF16 Embeddings + 3-Hop P2P Fast-Ring
-//   - H_shards = [1536, 896, 1408, 1280] (sum=5120, 0.000000 bit-exact!)
-//   - Eliminates 430 MB PCIe H2D + 5.8 ms CPU gather -> 3.9 ms/chk (-46 ms / 31K!)
-//   - Reuses s1_bufs_0/1 (36 MiB >= 30.75 MiB max shard @ M=10496) & disjoint f1_ptrs[56..61]!
+// GPU Column-Sharded Exact-BF16 Embeddings + 3-Hop P2P Fast-Ring
+//   H_shards = [1536, 896, 1408, 1280] (sum=5120, 0.000000 bit-exact!)
+//   Eliminates 430 MB PCIe H2D + 5.8 ms CPU gather -> 3.9 ms/chk (-46 ms / 31K!)
+//   Reuses s1_bufs_0/1 (36 MiB >= 30.75 MiB max shard @ M=10496) & disjoint f1_ptrs[56..61]!
 // ============================================================================
 __global__ void p2p_embed_gather_colshard_bf16_kernel(
     const uint4* __restrict__ embed_shard, // [vocab_size, col_len/8]
@@ -1477,7 +1450,8 @@ int mz_p2p_embed_colshard_allgather_bf16(
     cudaStream_t stream
 ) {
     if (M <= 0) return 0;
-    const int nxt  = (rank + 3) & 3; // 0->3->2->1->0 fastest links!
+    if (vocab_size <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    const int nxt  = (rank + 3) & 3; // 0->3->2->1->0 fastest links
     const int prev = (rank + 1) & 3;
     uint32_t* d_es = d_seq_counter + 56;
     const int h8 = H >> 3;
@@ -1527,13 +1501,13 @@ int mz_p2p_embed_colshard_allgather_bf16(
 } // extern "C"
 
 // ============================================================================
-// 6. MoNaiZi Phase 2 SP4 Split Collectives & L2 Cache-Line Discard:
-//    - mz_p2p_reducescatter_v5_{bf16,f32in_bf16}: 3-Hop INT8-blk32 Fast-Ring RS
+// 6. SP4 Split Collectives & L2 Cache-Line Discard:
+//    mz_p2p_reducescatter_v5_{bf16,f32in_bf16}: 3-Hop INT8-blk32 Fast-Ring RS
 //      into rank's owned quadrant my_q = (5 - rank) & 3 (skips hop-2 INT8 repack!)
-//    - mz_p2p_allgather_v5_bf16: 0-ULP Exact-BF16 3-Hop Ping-Pong Ring AG
+//    mz_p2p_allgather_v5_bf16: 0-ULP Exact-BF16 3-Hop Ping-Pong Ring AG
 //      in lower 15 MiB of s1_bufs_0/1 (auto-stripped <= 14 MiB per strip!)
-//    - mz_p2p_alltoall_4rank_bf16: 1-step full-mesh All-to-All for SP4 Engram K_rank
-//    - mz_l2_discard_range: SM80 PTX discard.global.L2 [%0], 128 on dead scratch
+//    mz_p2p_alltoall_4rank_bf16: 1-step full-mesh All-to-All for SP4 Engram K_rank
+//    mz_l2_discard_range: SM80 PTX discard.global.L2 [%0], 128 on dead scratch
 //    Uses completely disjoint f1_ptrs[0..15] and d_seq_counter[0..15]!
 // ============================================================================
 __global__ void p2p_sp4_wait_free_kernel(const uint32_t* my_ack, uint32_t* d_seq, int inc_seq, uint32_t mul, uint32_t add) {
