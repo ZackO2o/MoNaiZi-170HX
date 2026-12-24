@@ -1792,7 +1792,7 @@ fn spawn_scheduler_thread(
                     let mut prompt_len = req.prompt_tokens.len();
                     let yoco_tail = if yoco_ced_enabled() { swa + 18 * (swa - 1) } else { swa };
                     let tail_start = prompt_len.saturating_sub(swa);
-                    let yoco_tail_start = prompt_len.saturating_sub(yoco_tail);
+                    let yoco_tail_start = prompt_len.saturating_sub(yoco_tail) & !1;
                     let has_images = !req.pending_images.is_empty();
                     let req_cache_tag = req.params.cache_tag();
 
@@ -2368,7 +2368,7 @@ fn spawn_scheduler_thread(
                     let mut pack_slots_count = 0usize;
                     let first_needs_tail = {
                         let s0 = &prefilling[0];
-                        let t0 = s0.prompt_len.saturating_sub(yoco_tail);
+                        let t0 = s0.prompt_len.saturating_sub(yoco_tail) & !1;
                         let rem_y = t0.saturating_sub(s0.prefill_pos);
                         s0.prefill_pos >= t0
                             || (s0.snapshot_prefix_at.is_none()
@@ -2413,7 +2413,7 @@ fn spawn_scheduler_thread(
                             if s.tx.is_closed() {
                                 continue;
                             }
-                            let tail_start = s.prompt_len.saturating_sub(yoco_tail);
+                            let tail_start = s.prompt_len.saturating_sub(yoco_tail) & !1;
                             if s.prefill_pos >= tail_start {
                                 continue;
                             }
@@ -2509,10 +2509,10 @@ fn spawn_scheduler_thread(
                                     );
                                 }
                             }
-                            // Auto-snapshot YOCO-21L prefix [..tail_start] into DDR4 KV Cache!
-                            // Ends 128 tokens BEFORE TOK_ASSISTANT / <think>, so multi-turn Turn 2..N ALWAYS hits
-                            // DDR4 KV Hydrate (~0.7 ms) regardless of enable_thinking or assistant-turn edits!
-                            let tail_start = s.prompt_len.saturating_sub(yoco_tail);
+                            // Auto-snapshot even-aligned YOCO-21L prefix [..tail_start] into DDR4 KV Cache!
+                            // Ends >=128 tokens BEFORE TOK_ASSISTANT / <think>, so multi-turn Turn 2..N ALWAYS hits
+                            // DDR4 KV Hydrate (~0.7 ms) for BOTH even and odd prompt lengths!
+                            let tail_start = s.prompt_len.saturating_sub(yoco_tail) & !1;
                             if !s.has_images && end == tail_start && tail_start >= 256 && tail_start <= 65_536 {
                                 let sl = s.slot_id;
                                 let ctag = s.params.cache_tag();
@@ -2541,7 +2541,7 @@ fn spawn_scheduler_thread(
                         if s.tx.is_closed() {
                             continue;
                         }
-                        let tail_start = s.prompt_len.saturating_sub(yoco_tail);
+                        let tail_start = s.prompt_len.saturating_sub(yoco_tail) & !1;
                         let rem_yoco = tail_start.saturating_sub(s.prefill_pos);
                         let eligible = s.prefill_pos >= tail_start
                             || (s.snapshot_prefix_at.is_none()
@@ -3674,6 +3674,7 @@ fn format_deepseek_chat_tokens(
             }
             "assistant" => {
                 ids.push(TOK_ASSISTANT);
+                ids.push(TOK_THINK_START);
                 ids.push(TOK_THINK_END);
                 let (raw_txt, anthropic_tool_uses, _) = extract_message_parts(&m.content);
                 let mut txt = strip_leaked_thinking(&raw_txt);
