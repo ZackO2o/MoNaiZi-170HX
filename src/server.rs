@@ -4000,6 +4000,17 @@ fn default_thinking_enabled() -> bool {
     }
 }
 
+/// Minimum `max_tokens` required for implicit default `reasoning_effort="high"` (4096 thinking + >=2048 answer headroom).
+/// Requests omitting `max_tokens` default to 8192 (>= 6144 -> high thinking ON);
+/// requests with explicit tight `max_tokens < 6144` (e.g. 60/200/400/1500/4096) and no explicit thinking flag
+/// stay in clean chat mode so high-effort thinking never starves short/fixed-budget outputs.
+fn default_thinking_min_max_tokens() -> usize {
+    std::env::var("MONAIZI_DEFAULT_THINKING_MIN_MAX_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(6144)
+}
+
 /// Official DeepSeek-V4.1-Flash-1214 `effort_map` for `Reasoning Effort: {budget} (range 1-100, ...)`.
 fn resolve_effort_score(effort: Option<&str>, thinking: Option<&Value>, reasoning: Option<&Value>) -> u8 {
     let from_str = |s: &str| -> Option<u8> {
@@ -4182,9 +4193,11 @@ fn resolve_openai_thinking(req: &ChatCompletionReq, max_tokens: usize) -> (bool,
         return (false, 0);
     }
 
-    // Default to official DeepSeek-V4.1-Flash-1214 high-effort thinking mode when no explicit thinking flag is sent,
-    // except for ultra-short max_tokens <= 32 connectivity/label probes (so 1-token "OK" checks stay instant).
-    let default_en = default_thinking_enabled() && max_tokens > 32;
+    // Default to official DeepSeek-V4.1-Flash-1214 high-effort thinking mode when no explicit thinking flag is sent
+    // and output budget has room for both 4096 reasoning + >=2048 answer tokens (omitted max_tokens defaults to 8192).
+    // Explicit tight budgets (<6144, e.g. 16/60/200/400/1500/4096) without thinking flags stay in clean chat mode
+    // so reasoning never starves fixed-budget outputs; explicit thinking/reasoning_effort flags are ALWAYS honored.
+    let default_en = default_thinking_enabled() && max_tokens >= default_thinking_min_max_tokens();
     let enable = req
         .enable_thinking
         .or(think_en)
@@ -4227,7 +4240,7 @@ fn resolve_anthropic_thinking(req: &AnthropicReq, max_tokens: usize) -> (bool, u
         return (false, 0);
     }
 
-    let default_en = default_thinking_enabled() && max_tokens > 32;
+    let default_en = default_thinking_enabled() && max_tokens >= default_thinking_min_max_tokens();
     let enable = think_en
         .or(req.enable_thinking)
         .or(eff_en)
@@ -4575,6 +4588,7 @@ async fn health_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "dspark_enabled": st.has_dspark && st.cfg.enable_dspark,
         "default_thinking": default_thinking_enabled(),
         "default_reasoning_effort": if default_thinking_enabled() { "high" } else { "off" },
+        "default_thinking_min_max_tokens": default_thinking_min_max_tokens(),
         "engram_ddr4_warm": st.engram_warm.load(Ordering::Relaxed),
         "max_slots": st.max_slots,
         "max_model_len": st.max_model_len,
@@ -4638,6 +4652,7 @@ fn build_model_card(st: &AppState, model_id: &str, is_uncensored: bool) -> Value
         "modalities": ["text", "image"],
         "default_lora_mode": if is_uncensored { "on" } else { "off" },
         "default_reasoning_effort": if default_thinking_enabled() { "high" } else { "off" },
+        "default_thinking_min_max_tokens": default_thinking_min_max_tokens(),
         "capabilities": {
             "tools": true,
             "tool_choice": true,
@@ -6677,11 +6692,14 @@ mod tests {
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "nothink"})), 512), (false, 0));
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "thinking_budget": 0})), 512), (false, 0));
 
-        // Default (no thinking flags): reasoning_effort="high" (budget 4096, score 75),
-        // except ultra-short max_tokens <= 32 connectivity probes (set MONAIZI_DEFAULT_THINKING=off to disable).
+        // Default (no thinking flags): budget-aware reasoning_effort="high" (budget 4096, score 75)
+        // when max_tokens >= 6144 (or omitted -> 8192); explicit tight budgets < 6144 stay in clean chat mode.
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 16), (false, 0));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 400), (false, 0));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 4096), (false, 0));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 6144), (true, 4096));
         assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 8192), (true, 4096));
-        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": []})), 4096), (true, 3072));
+        assert_eq!(resolve_openai_thinking(&mk(json!({"messages": [], "reasoning_effort": "high"})), 4096), (true, 3072));
         assert_eq!(resolve_effort_score(Some("low"), None, None), 50);
         assert_eq!(resolve_effort_score(Some("high"), None, None), 75);
         assert_eq!(resolve_effort_score(Some("max"), None, None), 100);
@@ -6769,10 +6787,15 @@ mod tests {
     fn test_anthropic_thinking_params() {
         let mk = |v: Value| -> AnthropicReq { serde_json::from_value(v).unwrap() };
         assert_eq!(resolve_anthropic_thinking(&mk(json!({"messages": []})), 16), (false, 0));
+        assert_eq!(resolve_anthropic_thinking(&mk(json!({"messages": []})), 2048), (false, 0));
+        assert_eq!(resolve_anthropic_thinking(&mk(json!({"messages": []})), 4096), (false, 0));
         assert_eq!(resolve_anthropic_thinking(&mk(json!({"messages": []})), 8192), (true, 4096));
-        assert_eq!(resolve_anthropic_thinking(&mk(json!({"messages": []})), 2048), (true, 1536));
         assert_eq!(
-            resolve_anthropic_thinking(&mk(json!({"messages": [], "thinking": {"type": "disabled"}})), 2048),
+            resolve_anthropic_thinking(&mk(json!({"messages": [], "reasoning_effort": "high"})), 4096),
+            (true, 3072)
+        );
+        assert_eq!(
+            resolve_anthropic_thinking(&mk(json!({"messages": [], "thinking": {"type": "disabled"}})), 8192),
             (false, 0)
         );
         assert_eq!(

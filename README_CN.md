@@ -207,7 +207,8 @@ curl -s http://127.0.0.1:8100/v1/chat/completions \
 | `MONAIZI_L2_DISCARD` | `1` | 启用 Ampere `discard.global.L2` 丢弃已失效预填充中间缓冲，节省 HBM2e 写回带宽 |
 | `MONAIZI_MOE_PAIR` | `0` | `0` 启用实测最快的零溢出 `v17/v25 + v21` MoE 核；`1` 切换为配对 `v27/v26` |
 | `MONAIZI_DEFAULT_LORA_MODE` | `off` | 基座模型默认 LoRA 开关（`off` = 纯原版；`-Uncensored` 恒默认 `on`） |
-| `MONAIZI_DEFAULT_THINKING` | `on`（`high`） | 请求未指定思考参数时的默认思考模式（默认开启 `reasoning_effort="high"`，官方分值 `75`，预算 `4096`；设 `off`/`0` 可默认关闭） |
+| `MONAIZI_DEFAULT_THINKING` | `on`（`high`） | 请求未指定思考参数时的默认思考模式（未传 `max_tokens` 或 `>= 6144` 时自动开启 `reasoning_effort="high"`，官方分值 `75`，预算 `4096`；设 `off`/`0` 可全局关闭） |
+| `MONAIZI_DEFAULT_THINKING_MIN_MAX_TOKENS` | `6144` | 隐式默认思考所需的最小 `max_tokens` 阈值（防止在 `60/400/4096` 等显式紧预算下思考挤爆输出；显式传 `reasoning_effort` 时始终生效） |
 | `MONAIZI_MAX_CUDA_GRAPHS` | `12`（`SP4`+LoRA） | 四卡一致的 40L CUDA Graph LRU 缓存槽数上限（`2..32`）；SP4+LoRA 默认 `12`，纯基座默认 `14` |
 | `MONAIZI_MAX_THINKING_BUDGET` | `16384` | 单次请求思考 Token 硬上限保护 |
 | `MONAIZI_MAX_OUTPUT_TOKENS` | `200000` | 单次请求 `max_tokens` / `max_completion_tokens` 上限校验（越界直接返回 HTTP `400`） |

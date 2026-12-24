@@ -207,7 +207,8 @@ curl -s http://127.0.0.1:8100/v1/chat/completions \
 | `MONAIZI_L2_DISCARD` | `1` | Ampere `discard.global.L2` on dead prefill temporaries to eliminate HBM2e writeback waste |
 | `MONAIZI_MOE_PAIR` | `0` | `0` selects zero-spill `v17/v25 + v21` MoE kernels (fastest on CMP 170HX); `1` enables paired `v27/v26` |
 | `MONAIZI_DEFAULT_LORA_MODE` | `off` | Default LoRA state on base model (`off` = pure base; `-Uncensored` model always defaults `on`) |
-| `MONAIZI_DEFAULT_THINKING` | `on` (`high`) | Default thinking state when request omits thinking/effort flags (`reasoning_effort="high"`, score `75`, budget `4096`; set `off`/`0` to disable) |
+| `MONAIZI_DEFAULT_THINKING` | `on` (`high`) | Default thinking state when request omits thinking/effort flags (`reasoning_effort="high"`, score `75`, budget `4096` when `max_tokens` omitted or `>= 6144`; set `off`/`0` to disable) |
+| `MONAIZI_DEFAULT_THINKING_MIN_MAX_TOKENS` | `6144` | Minimum `max_tokens` for implicit default thinking (prevents reasoning from starving explicit tight budgets like `60/400/4096`; explicit `reasoning_effort` flags are always honored) |
 | `MONAIZI_MAX_CUDA_GRAPHS` | `12` (`SP4`+LoRA) | Rank-invariant 40L CUDA Graph LRU slot cap (`2..32`); defaults to `12` with SP4+LoRA / `14` base |
 | `MONAIZI_MAX_THINKING_BUDGET` | `16384` | Hard safety ceiling on per-request thinking tokens |
 | `MONAIZI_MAX_OUTPUT_TOKENS` | `200000` | Maximum allowed `max_tokens` / `max_completion_tokens` (requests exceeding this return HTTP `400`) |
