@@ -929,6 +929,11 @@ extern "C" {
 
     pub fn mz_set_deterministic_w2(enabled: c_int);
     pub fn mz_get_deterministic_w2() -> c_int;
+    #[allow(dead_code)]
+    pub fn mz_set_moe_decode_opt(enabled: c_int);
+    #[allow(dead_code)]
+    pub fn mz_get_moe_decode_opt() -> c_int;
+    pub fn mz_is_uniform_80g_nv8_topology() -> c_int;
 
     pub fn mz_p2p_reducescatter_v5_bf16(
         rank: c_int,

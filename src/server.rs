@@ -309,22 +309,57 @@ impl AdaptiveSpecPolicy {
     }
 }
 
+/// Resolve whether the calibrated 4x A800 NV8 cost-model prior should be used:
+/// - `MONAIZI_COST_MODEL=a800|nv8`: force A800 NV8 prior
+/// - `MONAIZI_COST_MODEL=170hx|pcie`: force upstream 4x CMP 170HX prior
+/// - `auto` or unset (default): use A800 NV8 prior iff uniform >=75 GiB + NV8-TwoShot topology is active
+fn resolve_cost_model_a800(env_val: Option<&str>, hw_is_80g_nv8: bool) -> bool {
+    if let Some(raw) = env_val {
+        let v = raw.trim().to_ascii_lowercase();
+        match v.as_str() {
+            "a800" | "nv8" | "symmetric" => return true,
+            "170hx" | "pcie" | "asymmetric" => return false,
+            "" | "auto" => {}
+            _ => {}
+        }
+    }
+    hw_is_80g_nv8
+}
+
 /// Online EMA + Calibrated TP4 step latency model (ms/step) for ALL (c, k) in 0..=5!
 struct OnlineCostModel {
     ema_ms: std::collections::HashMap<(usize, usize), f64>,
+    use_a800_nv8: bool,
 }
 
 impl OnlineCostModel {
+    /// Default constructor preserving exact upstream 4x CMP 170HX prior table.
+    #[allow(dead_code)]
     fn new() -> Self {
+        Self::for_topology(false)
+    }
+
+    fn for_topology(use_a800_nv8: bool) -> Self {
         Self {
             ema_ms: std::collections::HashMap::new(),
+            use_a800_nv8,
         }
     }
 
-    fn prior_ms(c: usize, k: usize) -> f64 {
+    fn auto_detect() -> Self {
+        let hw_is_80g_nv8 = unsafe { crate::ffi::mz_is_uniform_80g_nv8_topology() } != 0;
+        let env_val = std::env::var("MONAIZI_COST_MODEL").ok();
+        let use_a800_nv8 = resolve_cost_model_a800(env_val.as_deref(), hw_is_80g_nv8);
+        if use_a800_nv8 {
+            eprintln!("[MoNaiZi] OnlineCostModel: selected calibrated Symmetric 4x80G NV8 prior table");
+        }
+        Self::for_topology(use_a800_nv8)
+    }
+
+    fn prior_ms_table(c: usize, k: usize, use_a800_nv8: bool) -> f64 {
         const C_GRID: [f64; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
-        // MoNaiZi live-calibrated 0-ULP Exact-BF16 Unidir-Ring prior (ms/step) on 4x CMP 170HX
-        const T_MS: [[f64; 6]; 6] = [
+        // Exact upstream 0-ULP Exact-BF16 Unidir-Ring prior (ms/step) on 4x CMP 170HX
+        const T_MS_170HX: [[f64; 6]; 6] = [
             [ 9.20, 10.20, 11.00, 11.80, 13.00, 14.30], // c=1
             [10.20, 12.00, 13.40, 14.80, 16.20, 17.60], // c=2
             [12.00, 15.00, 17.50, 19.50, 21.50, 23.50], // c=4
@@ -332,38 +367,53 @@ impl OnlineCostModel {
             [19.00, 25.00, 30.00, 35.00, 39.50, 44.00], // c=16
             [26.00, 36.00, 45.00, 53.00, 61.00, 70.00], // c=32
         ];
+        // Live-calibrated Symmetric 4x A800 80GB (NV8-First TwoShot + L2-streaming MXFP4 MoE + Async-L14) prior (ms/step)
+        const T_MS_A800_NV8: [[f64; 6]; 6] = [
+            [ 7.50,  8.40,  9.20, 10.10, 10.90, 11.70], // c=1  (live K=5: 11.7ms)
+            [ 8.60, 10.00, 11.40, 12.80, 14.20, 15.60], // c=2
+            [11.00, 14.50, 17.50, 19.50, 21.00, 22.40], // c=4  (live K=5: 22.4ms)
+            [13.00, 16.80, 20.50, 22.20, 23.60, 24.80], // c=8  (live K=5: 24.8ms)
+            [16.80, 22.00, 29.00, 35.00, 36.80, 38.20], // c=16 (live K=3: 35.0ms, K=5: 38.2ms)
+            [22.50, 35.50, 42.50, 47.50, 51.50, 54.50], // c=32 (live K=2: 42.5ms, K=5: 54.5ms)
+        ];
+        let tbl = if use_a800_nv8 { &T_MS_A800_NV8 } else { &T_MS_170HX };
         let cf = c as f64;
         let k_idx = k.min(5);
         if cf <= 1.0 {
-            return T_MS[0][k_idx];
+            return tbl[0][k_idx];
         }
         if cf >= 32.0 {
-            return T_MS[5][k_idx] * (cf / 32.0);
+            return tbl[5][k_idx] * (cf / 32.0);
         }
         for i in 0..5 {
             if cf <= C_GRID[i + 1] {
                 let t = (cf - C_GRID[i]) / (C_GRID[i + 1] - C_GRID[i]);
-                return T_MS[i][k_idx] * (1.0 - t) + T_MS[i + 1][k_idx] * t;
+                return tbl[i][k_idx] * (1.0 - t) + tbl[i + 1][k_idx] * t;
             }
         }
-        T_MS[5][k_idx]
+        tbl[5][k_idx]
+    }
+
+    fn prior_ms(&self, c: usize, k: usize) -> f64 {
+        Self::prior_ms_table(c, k, self.use_a800_nv8)
     }
 
     fn observe(&mut self, c: usize, k: usize, step_ms: f64) {
-        let prior = Self::prior_ms(c, k);
+        let prior = self.prior_ms(c, k);
         // Reject CUDA Graph capture spikes & cold-cache glitches, while tracking true live step times!
         if step_ms < 0.30 * prior || step_ms > 3.50 * prior {
             return;
         }
+        let alpha = if self.use_a800_nv8 { 0.20 } else { 0.15 };
         let entry = self.ema_ms.entry((c, k)).or_insert(prior);
-        *entry = 0.85 * (*entry) + 0.15 * step_ms;
+        *entry = (1.0 - alpha) * (*entry) + alpha * step_ms;
     }
 
     fn predict(&self, c: usize, k: usize) -> f64 {
         if let Some(&v) = self.ema_ms.get(&(c, k)) {
             return v;
         }
-        Self::prior_ms(c, k)
+        self.prior_ms(c, k)
     }
 }
 
@@ -379,15 +429,15 @@ fn max_in_graph_k(c: usize, k_max: usize) -> usize {
     }
 }
 
-fn choose_batch_k_refs(active: &[&ActiveSlot], k_max: usize, allow_k0: bool, cost: &OnlineCostModel) -> usize {
-    let c = active.len();
+fn choose_batch_k_policies(policies: &[&AdaptiveSpecPolicy], k_max: usize, allow_k0: bool, cost: &OnlineCostModel) -> usize {
+    let c = policies.len();
     let max_k = max_in_graph_k(c, k_max);
     if max_k == 0 {
         return 0;
     }
-    let min_obs = active
+    let min_obs = policies
         .iter()
-        .map(|s| s.spec_policy.risk[0])
+        .map(|p| p.risk[0])
         .fold(f64::INFINITY, f64::min);
     if min_obs < 3.0 {
         return max_k;
@@ -395,9 +445,9 @@ fn choose_batch_k_refs(active: &[&ActiveSlot], k_max: usize, allow_k0: bool, cos
     // High-acceptance batches (code/counting, avg p0 >= 0.90) ALWAYS win at max_k=5
     // (prevents a stale prose EMA on (8,5) from trapping counting/code c=8 at K=3!).
     if max_k >= 5 {
-        let avg_p0: f64 = active
+        let avg_p0: f64 = policies
             .iter()
-            .map(|s| s.spec_policy.success[0] / s.spec_policy.risk[0].max(1e-6))
+            .map(|p| p.success[0] / p.risk[0].max(1e-6))
             .sum::<f64>()
             / (c as f64);
         if avg_p0 >= 0.90 {
@@ -413,7 +463,7 @@ fn choose_batch_k_refs(active: &[&ActiveSlot], k_max: usize, allow_k0: bool, cos
         if k_cand > max_k {
             continue;
         }
-        let sum_e: f64 = active.iter().map(|s| s.spec_policy.expected_tokens(k_cand)).sum();
+        let sum_e: f64 = policies.iter().map(|p| p.expected_tokens(k_cand)).sum();
         let score = sum_e / cost.predict(c, k_cand);
         if score > best_score {
             best_score = score;
@@ -427,6 +477,11 @@ fn choose_batch_k_refs(active: &[&ActiveSlot], k_max: usize, allow_k0: bool, cos
         }
     }
     best_k
+}
+
+fn choose_batch_k_refs(active: &[&ActiveSlot], k_max: usize, allow_k0: bool, cost: &OnlineCostModel) -> usize {
+    let policies: Vec<&AdaptiveSpecPolicy> = active.iter().map(|s| &s.spec_policy).collect();
+    choose_batch_k_policies(&policies, k_max, allow_k0, cost)
 }
 
 fn choose_batch_k(active: &[ActiveSlot], k_max: usize, allow_k0: bool, cost: &OnlineCostModel) -> usize {
@@ -1588,7 +1643,7 @@ fn spawn_scheduler_thread(
                 }
             };
 
-            let mut cost_model = OnlineCostModel::new();
+            let mut cost_model = OnlineCostModel::auto_detect();
             let mut spec_mem = SpecMem::new();
             let mut seed_seq: u64 = 1;
             let mut pending_lora_swaps: VecDeque<(
@@ -7119,5 +7174,104 @@ mod tests {
             "prompt_cache_key": "tenant-xyz"
         })).unwrap();
         assert_eq!(mk_req.prompt_cache_key.as_deref(), Some("tenant-xyz"));
+    }
+}
+
+#[cfg(test)]
+mod cost_model_tests {
+    use super::*;
+
+    #[test]
+    fn test_topology_aware_online_cost_model_170hx_and_a800() {
+        // 1. Env & topology resolution
+        assert!(!resolve_cost_model_a800(None, false));
+        assert!(resolve_cost_model_a800(None, true));
+        assert!(!resolve_cost_model_a800(Some("auto"), false));
+        assert!(resolve_cost_model_a800(Some("auto"), true));
+        assert!(resolve_cost_model_a800(Some("a800"), false));
+        assert!(!resolve_cost_model_a800(Some("170hx"), true));
+
+        // 2. Default OnlineCostModel::new() preserves exact upstream 4x CMP 170HX priors!
+        let mut cost_170hx = OnlineCostModel::new();
+        assert!((cost_170hx.predict(1, 5) - 14.30).abs() < 1e-6);
+        assert!((cost_170hx.predict(4, 5) - 23.50).abs() < 1e-6);
+        assert!((cost_170hx.predict(8, 5) - 33.50).abs() < 1e-6);
+        assert!((cost_170hx.predict(16, 5) - 44.00).abs() < 1e-6);
+        assert!((cost_170hx.predict(32, 5) - 70.00).abs() < 1e-6);
+        cost_170hx.observe(8, 5, 30.0);
+        // 0.85 * 33.50 + 0.15 * 30.0 = 32.975
+        assert!((cost_170hx.predict(8, 5) - 32.975).abs() < 1e-6);
+
+        // 3. Calibrated 4x A800 NV8 priors (monotone in C and K)
+        let mut cost_a800 = OnlineCostModel::for_topology(true);
+        assert!((cost_a800.predict(1, 5) - 11.70).abs() < 1e-6);
+        assert!((cost_a800.predict(4, 5) - 22.40).abs() < 1e-6);
+        assert!((cost_a800.predict(8, 5) - 24.80).abs() < 1e-6);
+        assert!((cost_a800.predict(16, 5) - 38.20).abs() < 1e-6);
+        assert!((cost_a800.predict(32, 5) - 54.50).abs() < 1e-6);
+        for &is_a800 in &[false, true] {
+            for &c in &[1usize, 2, 4, 8, 16, 32] {
+                for k in 0..5 {
+                    assert!(
+                        OnlineCostModel::prior_ms_table(c, k, is_a800)
+                            < OnlineCostModel::prior_ms_table(c, k + 1, is_a800)
+                    );
+                }
+            }
+        }
+        // Reject capture spikes (>3.5x prior) while smoothly tracking real observations (alpha=0.20)
+        cost_a800.observe(8, 5, 200.0);
+        assert!((cost_a800.predict(8, 5) - 24.80).abs() < 1e-6);
+        cost_a800.observe(8, 5, 22.0);
+        assert!((cost_a800.predict(8, 5) - (0.80 * 24.80 + 0.20 * 22.0)).abs() < 1e-6);
+
+        let fresh_a800 = OnlineCostModel::for_topology(true);
+
+        // Realistic prose (~2.2 accepted drafts), code (~4.8), and low-accept (~0.25)
+        let mut prose_pol = AdaptiveSpecPolicy::new();
+        let prose_seq = [0usize, 1, 2, 3, 5, 5, 1, 2, 3, 0];
+        for i in 0..50usize {
+            prose_pol.observe(5, prose_seq[i % prose_seq.len()]);
+        }
+        let mut code_pol = AdaptiveSpecPolicy::new();
+        for i in 0..40usize {
+            code_pol.observe(5, if i % 5 == 0 { 4 } else { 5 });
+        }
+        let mut low_pol = AdaptiveSpecPolicy::new();
+        for i in 0..40usize {
+            low_pol.observe(5, if i % 4 == 0 { 1 } else { 0 });
+        }
+
+        // Code locks onto K=5 across ALL C = 1..32 on both 170HX and A800
+        for &c in &[1usize, 4, 8, 16, 32] {
+            let v: Vec<&AdaptiveSpecPolicy> = vec![&code_pol; c];
+            assert_eq!(choose_batch_k_policies(&v, 5, c >= 16, &fresh_a800), 5);
+            assert_eq!(choose_batch_k_policies(&v, 5, c >= 16, &OnlineCostModel::new()), 5);
+        }
+
+        // Prose at C=8 stays at K=5 on A800 (24.8ms K=5 beats 20.5ms K=2)
+        let prose_c8: Vec<&AdaptiveSpecPolicy> = vec![&prose_pol; 8];
+        assert_eq!(choose_batch_k_policies(&prose_c8, 5, false, &fresh_a800), 5);
+
+        // Prose at C=1, 4, 16, 32 picks valid speculative K >= 2
+        for &c in &[1usize, 4, 16, 32] {
+            let v: Vec<&AdaptiveSpecPolicy> = vec![&prose_pol; c];
+            let k = choose_batch_k_policies(&v, 5, c >= 16, &fresh_a800);
+            assert!(k >= 2 && k <= 5, "prose C={} picked unexpected K={}", c, k);
+        }
+
+        // Very-low-accept at C=16 & C=32 cleanly drops to K=0 when allow_k0=true
+        for &c in &[16usize, 32] {
+            let v: Vec<&AdaptiveSpecPolicy> = vec![&low_pol; c];
+            assert_eq!(choose_batch_k_policies(&v, 5, true, &fresh_a800), 0);
+        }
+
+        // Fast EMA recovery: switching from low-accept to code recovers to K=5
+        let mut rec_pol = low_pol.clone();
+        for _ in 0..45 {
+            rec_pol.observe(5, 5);
+        }
+        let rec_c32: Vec<&AdaptiveSpecPolicy> = vec![&rec_pol; 32];
+        assert_eq!(choose_batch_k_policies(&rec_c32, 5, true, &fresh_a800), 5);
     }
 }
