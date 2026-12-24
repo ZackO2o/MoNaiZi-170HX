@@ -1339,9 +1339,10 @@ pub fn load_gpu_weights(
             let mut tot_b: usize = 0;
             unsafe { cudaMemGetInfo(&mut free_b, &mut tot_b) };
             eprintln!(
-                "[GPU{}] Loaded L{:02}/40 (Asymmetric TP4 NI={} [{}..{}), tile32 repacked) | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB) | {:.1}s",
+                "[GPU{}] Loaded L{:02}/40 ({} NI={} [{}..{}), tile32 repacked) | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB) | {:.1}s",
                 rank,
                 lid + 1,
+                if cfg.symmetric_tp4 { "Symmetric TP4" } else { "Asymmetric TP4" },
                 ni_local,
                 ni_start,
                 ni_start + ni_local,

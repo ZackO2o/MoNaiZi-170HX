@@ -68,12 +68,22 @@ fn default_dspark_mk_rank() -> usize { 256 }
 fn default_dspark_exp() -> usize { 128 }
 fn default_dspark_topk() -> usize { 3 }
 
+/// Minimum per-GPU total VRAM (75 GiB) required to auto-select Symmetric 4x80G TP4 layout.
+/// Systems with any 64 GiB GPU (e.g. 4x CMP 170HX 80G+64G+80G+80G) stay on the Asymmetric 5:4:5:5 layout.
+pub const SYMMETRIC_TP4_MIN_VRAM_BYTES: usize = 75 * 1024 * 1024 * 1024;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelConfig {
     pub bos_token_id: i32,
     pub eos_token_id: i32,
     pub pad_token_id: i32,
     pub text_config: TextConfig,
+    /// Runtime-selected TP4 layout: false = Asymmetric 170HX (5:4:5:5), true = Symmetric 4x80G (576/32320/1280).
+    #[serde(skip)]
+    pub symmetric_tp4: bool,
+    /// Minimum total VRAM (bytes) across the 4 GPUs queried at load time (0 if unset in unit tests).
+    #[serde(skip)]
+    pub min_gpu_vram_bytes: usize,
 }
 
 impl ModelConfig {
@@ -83,15 +93,44 @@ impl ModelConfig {
         Ok(cfg)
     }
 
-    /// Bandwidth-Matched Asymmetric Pure TP4 (EP=1) partition tuned for 4x Modded CMP 170HX (80G+64G+80G+80G):
-    /// All 384 main experts & 128 DSpark experts are present on ALL 4 GPUs, sliced along NI=2304!
-    ///   GPU0 (79.3 GiB, 1621 GB/s, 128 SMs): NI = 608 [0..608)     -> 608/1621 = 0.375
-    ///   GPU1 (63.4 GiB, 1296 GB/s, 124 SMs): NI = 480 [608..1088)  -> 480/1296 = 0.370
-    ///   GPU2 (79.3 GiB, 1626 GB/s, 110 SMs): NI = 608 [1088..1696) -> 608/1626 = 0.374
-    ///   GPU3 (79.3 GiB, 1625 GB/s, 108 SMs): NI = 608 [1696..2304) -> 608/1625 = 0.374
-    /// 100% deterministic load balance (ZERO MoE routing stragglers!) & exact multiples of 32!
+    /// Resolve whether Symmetric 4x80G TP4 should be used given `MONAIZI_TP4_LAYOUT` and `min_gpu_vram_bytes`.
+    /// - `"symmetric"` / `"sym"` / `"4x80g"`: force Symmetric TP4 (NI=576, V=32320, Emb=1280)
+    /// - `"170hx"` / `"asymmetric"` / `"asym"`: force Asymmetric 170HX TP4 (5:4:5:5)
+    /// - `"auto"` or unset (default): Symmetric iff `min_gpu_vram_bytes >= 75 GiB`, else Asymmetric 170HX
+    pub fn resolve_tp4_layout(env_val: Option<&str>, min_gpu_vram_bytes: usize) -> bool {
+        if let Some(raw) = env_val {
+            let v = raw.trim().to_ascii_lowercase();
+            match v.as_str() {
+                "symmetric" | "sym" | "4x80g" | "1" | "true" => return true,
+                "170hx" | "asymmetric" | "asym" | "0" | "false" => return false,
+                "" | "auto" => {}
+                other => {
+                    eprintln!(
+                        "[MoNaiZi WARN] Unknown MONAIZI_TP4_LAYOUT='{}'; falling back to auto detection",
+                        other
+                    );
+                }
+            }
+        }
+        min_gpu_vram_bytes >= SYMMETRIC_TP4_MIN_VRAM_BYTES
+    }
+
+    /// Apply auto-detected (or `MONAIZI_TP4_LAYOUT`-overridden) TP4 sharding layout.
+    pub fn set_tp4_layout_auto(&mut self, min_gpu_vram_bytes: usize) {
+        self.min_gpu_vram_bytes = min_gpu_vram_bytes;
+        let env_val = std::env::var("MONAIZI_TP4_LAYOUT").ok();
+        self.symmetric_tp4 = Self::resolve_tp4_layout(env_val.as_deref(), min_gpu_vram_bytes);
+    }
+
+    /// Pure TP4 (EP=1) MoE NI partition:
+    ///   - Symmetric 4x80G (`symmetric_tp4 == true`): exact [576, 576, 576, 576] (mult of 64)
+    ///   - Asymmetric 4x CMP 170HX (`symmetric_tp4 == false`, default): bandwidth-matched [608, 480, 608, 608]
     pub fn tp4_ni_range(&self, rank: usize) -> (usize, usize) {
         assert_eq!(self.text_config.moe_intermediate_size, 2304);
+        if self.symmetric_tp4 {
+            assert!(rank < 4, "Invalid rank {}", rank);
+            return (rank * 576, 576);
+        }
         match rank {
             0 => (0, 608),
             1 => (608, 480),
@@ -101,16 +140,14 @@ impl ModelConfig {
         }
     }
 
-    /// Multi-CTA 250W-TDP Global-Optimum Asymmetric Pure TP4 (0 B extra weight VRAM!):
-    ///   L0..19:  [640 (NW=8+4, 2CTA+4CTA), 640 (NW=8+4, 2CTA+4CTA), 512 (NW=8, 2CTA), 512 (NW=8, 2CTA)]
-    ///     Multi-CTA NW=8/8+4 eliminates 1-CTA/SM __syncthreads() bubbles (-19.5 ms/chk = -58.5 ms/31K!)
-    /// 4-GPU Interleaved Equi-Time Asymmetric TP4 Sharding (0 B extra weight VRAM):
-    /// Silicon-calibrated on Chunk 3 (GPU0=448.5, GPU1=444.7, GPU2=447.1, GPU3=449.1 ms):
-    ///   Shifting 2 baseline D layers -> 1xA + 1xC gives (8xA, 5xB, 5xC, 2xD):
-    ///   all 4 GPUs converge within 1.4 ms (446.4..447.8 ms/chunk) with exact 0-VRAM mirror on L20..39:
-    ///   40-layer weight sum per GPU IDENTICAL [24320, 19200, 24320, 24320]!
+    /// Per-layer TP4 MoE NI partition:
+    ///   - Symmetric 4x80G (`symmetric_tp4 == true`): uniform [576, 576, 576, 576] across all 40 layers (40L sum = [23040; 4])
+    ///   - Asymmetric 4x CMP 170HX (`symmetric_tp4 == false`): 40L interleaved equi-time schedule (40L sum = [24320, 19200, 24320, 24320])
     pub fn tp4_ni_range_for_layer(&self, layer_id: usize, rank: usize) -> (usize, usize) {
         assert_eq!(self.text_config.moe_intermediate_size, 2304);
+        if self.symmetric_tp4 {
+            return self.tp4_ni_range(rank);
+        }
         if self.text_config.num_hidden_layers == 40 {
             const L0_19: [[usize; 4]; 20] = [
                 [608, 608, 544, 544], // L0  (A)
@@ -164,16 +201,16 @@ impl ModelConfig {
         mx
     }
 
-    /// Bandwidth-Matched Asymmetric TP4 Vocab Sharding for LM-Head & Markov-256!
-    /// Matches live post-unlock HBM2e bandwidths [2116, 1618, 2119, 2120] GB/s:
-    ///   GPU0 (128 SM, 2116 GB/s): 35,328 [0..35328)
-    ///   GPU1 (124 SM, 1618 GB/s): 23,808 [35328..59136) -> -26.3% lighter & frees +85 MiB VRAM!
-    ///   GPU2 (110 SM, 2119 GB/s): 35,072 [59136..94208)
-    ///   GPU3 (108 SM, 2120 GB/s): 35,072 [94208..129280)
-    /// Exact sum = 129,280, every shard is a multiple of 256!
+    /// TP4 Vocab Sharding for LM-Head & Markov-256:
+    ///   - Symmetric 4x80G (`symmetric_tp4 == true`): exact [32320, 32320, 32320, 32320] (mult of 64)
+    ///   - Asymmetric 4x CMP 170HX (`symmetric_tp4 == false`): bandwidth-matched [35328, 23808, 35072, 35072] (mult of 256)
     pub fn tp4_vocab_range(&self, rank: usize) -> (usize, usize) {
         let v = self.text_config.vocab_size;
         if v == 129_280 {
+            if self.symmetric_tp4 {
+                assert!(rank < 4, "Invalid rank {}", rank);
+                return (rank * 32_320, 32_320);
+            }
             match rank {
                 0 => (0, 35_328),
                 1 => (35_328, 23_808),
@@ -187,15 +224,16 @@ impl ModelConfig {
         }
     }
 
-    /// VRAM-Matched Asymmetric TP4 Column-Sharded Exact-BF16 Embeddings:
-    ///   GPU0 (80G): 1664 cols [0..1664)    -> 410.31 MiB (~541 MiB free!)
-    ///   GPU1 (64G):  384 cols [1664..2048) ->  94.69 MiB (~395 MiB free! +126 MiB CUDA Graph headroom!)
-    ///   GPU2 (80G): 1664 cols [2048..3712) -> 410.31 MiB (~550 MiB free!)
-    ///   GPU3 (80G): 1408 cols [3712..5120) -> 347.19 MiB (~467 MiB free!)
-    /// Exact sum = 5120, every shard is a multiple of 128 (16-byte uint4 aligned, max 33.3 MiB <= 36 MiB s1_bufs!).
+    /// TP4 Column-Sharded Exact-BF16 Embeddings:
+    ///   - Symmetric 4x80G (`symmetric_tp4 == true`): exact [1280, 1280, 1280, 1280] (mult of 128)
+    ///   - Asymmetric 4x CMP 170HX (`symmetric_tp4 == false`): VRAM-matched [1664, 384, 1664, 1408] (mult of 128)
     pub fn tp4_embed_col_range(&self, rank: usize) -> (usize, usize) {
         let h = self.text_config.hidden_size;
         if h == 5120 {
+            if self.symmetric_tp4 {
+                assert!(rank < 4, "Invalid rank {}", rank);
+                return (rank * 1280, 1280);
+            }
             match rank {
                 0 => (0, 1664),
                 1 => (1664, 384),
@@ -266,12 +304,13 @@ impl ModelConfig {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_tp4_embed_col_range_partition() {
-        let mut cfg = ModelConfig {
+    fn sample_cfg(symmetric_tp4: bool) -> ModelConfig {
+        ModelConfig {
             bos_token_id: 0,
             eos_token_id: 1,
             pad_token_id: 2,
+            symmetric_tp4,
+            min_gpu_vram_bytes: if symmetric_tp4 { 80 * 1024 * 1024 * 1024 } else { 64 * 1024 * 1024 * 1024 },
             text_config: TextConfig {
                 vocab_size: 129280,
                 hidden_size: 5120,
@@ -319,7 +358,13 @@ mod tests {
                 dspark_n_routed_experts: 128,
                 dspark_num_experts_per_tok: 3,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn test_tp4_embed_col_range_partition() {
+        // 1. Default Asymmetric 170HX (5:4:5:5) layout must remain bit-identical to upstream.
+        let mut cfg = sample_cfg(false);
         let mut cursor = 0usize;
         for r in 0..4 {
             let (off, len) = cfg.tp4_embed_col_range(r);
@@ -329,6 +374,10 @@ mod tests {
             cursor += len;
         }
         assert_eq!(cursor, 5120);
+        assert_eq!(
+            (0..4).map(|r| cfg.tp4_vocab_range(r)).collect::<Vec<_>>(),
+            vec![(0, 35_328), (35_328, 23_808), (59_136, 35_072), (94_208, 35_072)]
+        );
         let mut sums = [0usize; 4];
         for lid in 0..40 {
             let mut lcur = 0usize;
@@ -342,6 +391,42 @@ mod tests {
             assert_eq!(lcur, 2304);
         }
         assert_eq!(sums, [24320, 19200, 24320, 24320]);
+        cfg.text_config.hidden_size = 4096;
+        assert_eq!(cfg.tp4_embed_col_range(2), (2048, 1024));
+    }
+
+    #[test]
+    fn test_tp4_symmetric_4x80g_partition_and_auto_detect() {
+        // Auto-detection: 64 GiB GPU1 -> 170HX asymmetric; uniform 79+ GiB -> symmetric 4x80G
+        let gib = 1024usize * 1024 * 1024;
+        assert!(!ModelConfig::resolve_tp4_layout(None, 63 * gib));
+        assert!(!ModelConfig::resolve_tp4_layout(Some("auto"), 64 * gib));
+        assert!(ModelConfig::resolve_tp4_layout(None, 79 * gib));
+        assert!(ModelConfig::resolve_tp4_layout(Some("auto"), 80 * gib));
+        assert!(ModelConfig::resolve_tp4_layout(Some("symmetric"), 64 * gib));
+        assert!(!ModelConfig::resolve_tp4_layout(Some("170hx"), 80 * gib));
+
+        let mut cfg = sample_cfg(true);
+        for r in 0..4 {
+            assert_eq!(cfg.tp4_ni_range(r), (r * 576, 576));
+            assert_eq!(cfg.tp4_vocab_range(r), (r * 32_320, 32_320));
+            assert_eq!(cfg.tp4_embed_col_range(r), (r * 1280, 1280));
+            assert_eq!(cfg.tp4_max_ni_local(r), 576);
+        }
+        let mut sums = [0usize; 4];
+        for lid in 0..40 {
+            let mut lcur = 0usize;
+            for r in 0..4 {
+                let (off, len) = cfg.tp4_ni_range_for_layer(lid, r);
+                assert_eq!(off, lcur);
+                assert_eq!(len, 576);
+                assert_eq!(len % 64, 0);
+                lcur += len;
+                sums[r] += len;
+            }
+            assert_eq!(lcur, 2304);
+        }
+        assert_eq!(sums, [23040, 23040, 23040, 23040]);
         cfg.text_config.hidden_size = 4096;
         assert_eq!(cfg.tp4_embed_col_range(2), (2048, 1024));
     }
