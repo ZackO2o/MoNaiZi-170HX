@@ -29,6 +29,46 @@ const PRIMES: [[u64; 24]; 2] = [
     ],
 ];
 
+/// Parse the first contiguous range of a Linux sysfs cpulist (physical cores, excluding SMT siblings).
+/// Examples:
+///   "0-31,64-95"    -> [0..=31]
+///   "0-63,128-191"  -> [0..=63]
+///   "64-127,192-255" -> [64..=127]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_first_cpulist_range(raw: &str) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    if let Some(first_seg) = raw.trim().split(',').next() {
+        let mut parts = first_seg.split('-');
+        if let (Some(a), Some(b)) = (
+            parts.next().and_then(|s| s.trim().parse::<usize>().ok()),
+            parts.next().and_then(|s| s.trim().parse::<usize>().ok()),
+        ) {
+            if a <= b {
+                cpus.extend(a..=b);
+            }
+        } else if let Some(a) = first_seg.trim().parse::<usize>().ok() {
+            cpus.push(a);
+        }
+    }
+    cpus
+}
+
+/// Query Linux sysfs for the physical (first contiguous range) CPUs belonging to `node`.
+/// Returns [0..32] / [32..64] on 32c/socket systems (identical to upstream) and fixes 64c/socket EPYC
+/// ([0..64] / [64..128]) so L14 never collides on NUMA Node 0.
+#[cfg(target_os = "linux")]
+fn numa_node_physical_cpus(node: usize) -> Vec<usize> {
+    let path = format!("/sys/devices/system/node/node{}/cpulist", node);
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        let cpus = parse_first_cpulist_range(&raw);
+        if !cpus.is_empty() {
+            return cpus;
+        }
+    }
+    let base = node * 32;
+    (base..base + 32).collect()
+}
+
 pub struct EngramTable {
     mmap: Arc<Mmap>,
     w_ptr: *const u8,
@@ -228,16 +268,23 @@ impl EngramEngine {
         );
 
         let build_numa_pool = |node: usize, n_threads: usize| -> Result<rayon::ThreadPool> {
+            #[cfg(target_os = "linux")]
+            let node_cpus = Arc::new(numa_node_physical_cpus(node));
+            #[cfg(target_os = "linux")]
+            let actual_threads = n_threads.min(node_cpus.len()).max(1);
+            #[cfg(not(target_os = "linux"))]
+            let actual_threads = n_threads;
+
             rayon::ThreadPoolBuilder::new()
-                .num_threads(n_threads)
+                .num_threads(actual_threads)
                 .thread_name(move |i| format!("engram-n{}-{}", node, i))
                 .start_handler(move |i| {
                     #[cfg(target_os = "linux")]
                     unsafe {
                         let mut set: libc::cpu_set_t = std::mem::zeroed();
                         libc::CPU_ZERO(&mut set);
-                        // Pin L1 pool to NUMA Node 0 physical cores (0..32), L14 pool to NUMA Node 1 (32..64)
-                        let cpu = if node == 0 { i % 32 } else { 32 + (i % 32) };
+                        // Pin L1 pool to NUMA Node 0 physical cores, L14 pool to NUMA Node 1 physical cores
+                        let cpu = node_cpus[i % node_cpus.len()];
                         libc::CPU_SET(cpu, &mut set);
                         let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
                     }
@@ -298,15 +345,15 @@ impl EngramEngine {
                             let start = w * stripe;
                             let end = if w + 1 == n_workers { len } else { (start + stripe).min(len) };
                             handles.push(sc.spawn(move || {
-                                // Pin L1 (94.56 GiB) to EPYC NUMA Node 0 (125 GiB) and L14 (94.56 GiB)
-                                // to EPYC NUMA Node 1 (122 GiB) so BOTH stay 100.00% DDR4-resident
-                                // simultaneously across all 16 DDR4 channels with ZERO eviction!
+                                // Pin L1 to NUMA Node 0 physical cores and L14 to NUMA Node 1 physical cores
+                                // (dynamically queried from sysfs for dual-socket EPYC).
                                 #[cfg(target_os = "linux")]
                                 unsafe {
                                     let mut set: libc::cpu_set_t = std::mem::zeroed();
                                     libc::CPU_ZERO(&mut set);
-                                    let (c0, c1) = if lid == 1 { (0, 32) } else { (32, 64) };
-                                    for cpu in c0..c1 {
+                                    let node = if lid == 1 { 0 } else { 1 };
+                                    let cpus = numa_node_physical_cpus(node);
+                                    for &cpu in cpus.iter().take(32) {
                                         libc::CPU_SET(cpu, &mut set);
                                     }
                                     let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
@@ -475,5 +522,19 @@ impl EngramEngine {
             self.gather_batch_raw_fp8(0, ctx4_batch, w0, s0);
             self.gather_batch_raw_fp8(1, ctx4_batch, w1, s1);
         }
+    }
+}
+
+#[cfg(test)]
+mod numa_tests {
+    use super::parse_first_cpulist_range;
+
+    #[test]
+    fn test_parse_first_cpulist_range() {
+        assert_eq!(parse_first_cpulist_range("0-31,64-95\n"), (0..=31).collect::<Vec<_>>());
+        assert_eq!(parse_first_cpulist_range("0-63,128-191"), (0..=63).collect::<Vec<_>>());
+        assert_eq!(parse_first_cpulist_range("64-127,192-255"), (64..=127).collect::<Vec<_>>());
+        assert_eq!(parse_first_cpulist_range("7"), vec![7]);
+        assert!(parse_first_cpulist_range("").is_empty());
     }
 }
