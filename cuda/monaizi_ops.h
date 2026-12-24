@@ -206,6 +206,9 @@ int mz_act_quant_dequant_fp4_bf16(void* x_bf16, int M, int K, int block_size, in
 // --- MXFP4 E2M1 + UE8M0 Asymmetric Pure TP4 (EP=1) PTX mma.sync Routed Experts ----
 void mz_set_deterministic_w2(int enabled);
 int mz_get_deterministic_w2(void);
+void mz_set_moe_decode_opt(int enabled);
+int mz_get_moe_decode_opt(void);
+int mz_is_uniform_80g_nv8_topology(void);
 
 int mz_mxfp4_moe_tp4_forward(
     cublasHandle_t cublas,

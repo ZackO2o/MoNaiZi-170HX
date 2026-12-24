@@ -8475,3 +8475,404 @@ mod tests {
         assert_eq!(pool.used_host_comp_blocks, 0);
     }
 }
+
+#[cfg(test)]
+mod mxfp4_s3_tests {
+    use super::*;
+
+    fn f32_to_bf16_rne(x: f32) -> u16 {
+        let bits = x.to_bits();
+        if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+            return ((bits >> 16) | 0x0040) as u16;
+        }
+        let lsb = (bits >> 16) & 1;
+        (bits.wrapping_add(0x7FFFu32 + lsb) >> 16) as u16
+    }
+
+    #[test]
+    fn test_mxfp4_moe_decode_s3_parity_and_bench() {
+        let mut n_dev: libc::c_int = 0;
+        if unsafe { cudaGetDeviceCount(&mut n_dev) } != 0 || n_dev < 1 {
+            return;
+        }
+        cuda_check(unsafe { cudaSetDevice(0) }, "moe_s3 setDevice");
+        let mut free_b: usize = 0;
+        let mut tot_b: usize = 0;
+        if unsafe { cudaMemGetInfo(&mut free_b, &mut tot_b) } != 0
+            || free_b < 1536 * 1024 * 1024
+        {
+            eprintln!(
+                "[Stage3 MoE Test] Skipping GPU parity test: free VRAM {:.2} GiB < 1.50 GiB guard",
+                free_b as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+            return;
+        }
+        cuda_check(unsafe { mz_init_luts_on_current_device() }, "moe_s3 init_luts");
+
+        struct OptGuard(libc::c_int);
+        impl Drop for OptGuard {
+            fn drop(&mut self) {
+                unsafe { mz_set_moe_decode_opt(self.0); }
+            }
+        }
+        let _opt_guard = OptGuard(unsafe { mz_get_moe_decode_opt() });
+
+        const E: usize = 256;
+        const UNIQUE_E: usize = 16;
+        const H: usize = 5120;
+        const MAX_NI: usize = 608; // covers both symmetric 576 (%64==0) and 170HX odd-NT 608 (%64==32 fallback)
+        const TOPK: usize = 6;
+        const MAX_M: usize = 192;
+        const MAX_S: usize = MAX_M * TOPK;
+        const SWIGLU_LIMIT: f32 = 7.0;
+
+        let max_w_tile_e_bytes = (MAX_NI / 32) * (H / 32) * 32 * 16;
+        let max_s_tile_e_bytes = (MAX_NI / 32) * (H / 32) * 8 * 4;
+        let max_w_raw_bytes = MAX_NI * (H / 2);
+        let max_s_raw_bytes = MAX_NI * (H / 32);
+
+        struct MoeTestBufs {
+            d_w1: *mut c_void,
+            d_s1: *mut c_void,
+            d_w3: *mut c_void,
+            d_s3: *mut c_void,
+            d_w2: *mut c_void,
+            d_s2: *mut c_void,
+            d_w_raw: *mut c_void,
+            d_s_raw: *mut c_void,
+            d_x: *mut c_void,
+            d_topk_ids: *mut i32,
+            d_topk_wts: *mut f32,
+            d_y: *mut f32,
+            d_mid: *mut c_void,
+            d_deq: *mut c_void,
+            d_tok: *mut c_void,
+            d_sync: *mut i32,
+            stream: CudaStream,
+            ev0: CudaEvent,
+            ev1: CudaEvent,
+        }
+        impl Drop for MoeTestBufs {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = cudaSetDevice(0);
+                    for p in [
+                        self.d_w1, self.d_s1, self.d_w3, self.d_s3, self.d_w2, self.d_s2,
+                        self.d_w_raw, self.d_s_raw, self.d_x, self.d_topk_ids as *mut c_void,
+                        self.d_topk_wts as *mut c_void, self.d_y as *mut c_void,
+                        self.d_mid, self.d_deq, self.d_tok, self.d_sync as *mut c_void,
+                    ] {
+                        if !p.is_null() {
+                            let _ = cudaFree(p);
+                        }
+                    }
+                    if !self.ev0.is_null() { let _ = cudaEventDestroy(self.ev0); }
+                    if !self.ev1.is_null() { let _ = cudaEventDestroy(self.ev1); }
+                    if !self.stream.is_null() { let _ = cudaStreamDestroy(self.stream); }
+                }
+            }
+        }
+
+        let mut stream: CudaStream = std::ptr::null_mut();
+        let mut ev0: CudaEvent = std::ptr::null_mut();
+        let mut ev1: CudaEvent = std::ptr::null_mut();
+        cuda_check(unsafe { cudaStreamCreateWithFlags(&mut stream, CUDA_STREAM_NON_BLOCKING) }, "moe stream");
+        cuda_check(unsafe { cudaEventCreate(&mut ev0) }, "moe ev0");
+        cuda_check(unsafe { cudaEventCreate(&mut ev1) }, "moe ev1");
+
+        let b = MoeTestBufs {
+            d_w1: cuda_alloc::<u8>(E * max_w_tile_e_bytes) as *mut c_void,
+            d_s1: cuda_alloc::<u8>(E * max_s_tile_e_bytes) as *mut c_void,
+            d_w3: cuda_alloc::<u8>(E * max_w_tile_e_bytes) as *mut c_void,
+            d_s3: cuda_alloc::<u8>(E * max_s_tile_e_bytes) as *mut c_void,
+            d_w2: cuda_alloc::<u8>(E * max_w_tile_e_bytes) as *mut c_void,
+            d_s2: cuda_alloc::<u8>(E * max_s_tile_e_bytes) as *mut c_void,
+            d_w_raw: cuda_alloc::<u8>(max_w_raw_bytes) as *mut c_void,
+            d_s_raw: cuda_alloc::<u8>(max_s_raw_bytes) as *mut c_void,
+            d_x: cuda_alloc::<u16>(MAX_M * H) as *mut c_void,
+            d_topk_ids: cuda_alloc::<i32>(MAX_S),
+            d_topk_wts: cuda_alloc::<f32>(MAX_S),
+            d_y: cuda_alloc_zeroed::<f32>(MAX_M * H),
+            d_mid: cuda_alloc::<u16>(MAX_S * MAX_NI) as *mut c_void,
+            d_deq: cuda_alloc::<u8>(32 * 1024 * 1024) as *mut c_void,
+            d_tok: cuda_alloc::<u8>(256 * 1024) as *mut c_void,
+            d_sync: cuda_alloc_zeroed::<i32>(65536),
+            stream,
+            ev0,
+            ev1,
+        };
+
+        let populate_experts = |ni: usize| {
+            let w_tile_e_bytes = (ni / 32) * (H / 32) * 32 * 16;
+            let s_tile_e_bytes = (ni / 32) * (H / 32) * 8 * 4;
+            let w_raw_bytes = ni * (H / 2);
+            let s_raw_bytes = ni * (H / 32);
+            let mut h_w = vec![0u8; w_raw_bytes];
+            let mut h_s = vec![0u8; s_raw_bytes];
+            for ue in 0..UNIQUE_E {
+                for (kind, (dw, ds, rows, cols)) in [
+                    (0usize, (b.d_w1, b.d_s1, ni as i32, H as i32)),
+                    (1usize, (b.d_w3, b.d_s3, ni as i32, H as i32)),
+                    (2usize, (b.d_w2, b.d_s2, H as i32, ni as i32)),
+                ] {
+                    let seed = (ue as u32).wrapping_mul(2654435761) ^ (kind as u32).wrapping_mul(0x9E37_79B9);
+                    for (i, byte) in h_w.iter_mut().enumerate() {
+                        let x = seed.wrapping_add((i as u32).wrapping_mul(1664525));
+                        *byte = ((x >> 16) ^ (x >> 8)) as u8;
+                    }
+                    for (i, byte) in h_s.iter_mut().enumerate() {
+                        *byte = 118u8 + (((seed.wrapping_add(i as u32)) % 5) as u8);
+                    }
+                    unsafe {
+                        cuda_check(cudaMemcpy(b.d_w_raw, h_w.as_ptr() as *const c_void, w_raw_bytes, CUDA_MEMCPY_HOST_TO_DEVICE), "h2d w_raw");
+                        cuda_check(cudaMemcpy(b.d_s_raw, h_s.as_ptr() as *const c_void, s_raw_bytes, CUDA_MEMCPY_HOST_TO_DEVICE), "h2d s_raw");
+                        let w_dst = (dw as *mut u8).add(ue * w_tile_e_bytes) as *mut c_void;
+                        let s_dst = (ds as *mut u8).add(ue * s_tile_e_bytes) as *mut c_void;
+                        cuda_check(
+                            mz_repack_mxfp4_tile32(b.d_w_raw as *const u8, b.d_s_raw as *const u8, w_dst, s_dst, rows, cols, b.stream),
+                            "repack test expert",
+                        );
+                        cuda_check(cudaStreamSynchronize(b.stream), "sync repack test expert");
+                    }
+                }
+            }
+            for e in UNIQUE_E..E {
+                let src_e = e % UNIQUE_E;
+                unsafe {
+                    for (dw, ds) in [(b.d_w1, b.d_s1), (b.d_w3, b.d_s3), (b.d_w2, b.d_s2)] {
+                        cuda_check(
+                            cudaMemcpyAsync(
+                                (dw as *mut u8).add(e * w_tile_e_bytes) as *mut c_void,
+                                (dw as *const u8).add(src_e * w_tile_e_bytes) as *mut c_void,
+                                w_tile_e_bytes,
+                                CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                                b.stream,
+                            ),
+                            "d2d tile w",
+                        );
+                        cuda_check(
+                            cudaMemcpyAsync(
+                                (ds as *mut u8).add(e * s_tile_e_bytes) as *mut c_void,
+                                (ds as *const u8).add(src_e * s_tile_e_bytes) as *mut c_void,
+                                s_tile_e_bytes,
+                                CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                                b.stream,
+                            ),
+                            "d2d tile s",
+                        );
+                    }
+                }
+            }
+            cuda_check(unsafe { cudaStreamSynchronize(b.stream) }, "sync populate experts");
+        };
+
+        let h_x: Vec<u16> = (0..MAX_M * H)
+            .map(|i| f32_to_bf16_rne((((i.wrapping_mul(31) ^ (i >> 6)) % 1001) as f32 - 500.0) * 0.001))
+            .collect();
+        unsafe {
+            cuda_check(cudaMemcpy(b.d_x, h_x.as_ptr() as *const c_void, MAX_M * H * 2, CUDA_MEMCPY_HOST_TO_DEVICE), "h2d x");
+        }
+
+        // 1. Symmetric NI=576 (% 64 == 0): active L2-streaming hmul2u decode kernels
+        let ni_sym = 576usize;
+        populate_experts(ni_sym);
+        let cases: &[(usize, bool, &str)] = &[
+            (6, false, "zipf"),
+            (24, false, "zipf"),
+            (48, false, "zipf"),
+            (96, false, "zipf"),
+            (192, false, "zipf"),
+            (192, true, "conc"),
+        ];
+        for &(m, concentrated, label) in cases {
+            let s = m * TOPK;
+            let mut h_ids = vec![0i32; s];
+            let mut h_wts = vec![0.0f32; s];
+            for tok in 0..m {
+                for k in 0..TOPK {
+                    let eid = if concentrated {
+                        ((tok.wrapping_mul(5 + k) + k * 7) % 40) as i32
+                    } else if k < 2 {
+                        ((tok.wrapping_mul(3 + k) + k * 7) % 20) as i32
+                    } else {
+                        20 + ((tok.wrapping_mul(17 + k * 11) + k * 37) % (E - 20)) as i32
+                    };
+                    h_ids[tok * TOPK + k] = eid;
+                    h_wts[tok * TOPK + k] = 0.12 + 0.03 * (k as f32);
+                }
+            }
+            unsafe {
+                cuda_check(cudaMemcpy(b.d_topk_ids as *mut c_void, h_ids.as_ptr() as *const c_void, s * 4, CUDA_MEMCPY_HOST_TO_DEVICE), "h2d ids");
+                cuda_check(cudaMemcpy(b.d_topk_wts as *mut c_void, h_wts.as_ptr() as *const c_void, s * 4, CUDA_MEMCPY_HOST_TO_DEVICE), "h2d wts");
+            }
+
+            let run_once = |ni: usize, opt: i32, split_phase: bool| -> Vec<f32> {
+                unsafe {
+                    mz_set_moe_decode_opt(opt);
+                    let init_val = if split_phase { 0.25f32 } else { 0.0f32 };
+                    let h_init = vec![init_val; m * H];
+                    cuda_check(cudaMemcpy(b.d_y as *mut c_void, h_init.as_ptr() as *const c_void, m * H * 4, CUDA_MEMCPY_HOST_TO_DEVICE), "init y");
+                    if split_phase {
+                        cuda_check(
+                            mz_mxfp4_moe_tp4_forward(
+                                std::ptr::null_mut(), b.d_x, b.d_topk_ids, b.d_topk_wts,
+                                b.d_w1, b.d_s1, b.d_w3, b.d_s3, b.d_w2, b.d_s2,
+                                b.d_y, b.d_mid, b.d_deq, b.d_tok, b.d_sync,
+                                m as i32, TOPK as i32, E as i32, ni as i32, SWIGLU_LIMIT, 16, b.stream,
+                            ),
+                            "moe w1w3",
+                        );
+                        cuda_check(
+                            mz_mxfp4_moe_tp4_forward(
+                                std::ptr::null_mut(), b.d_x, b.d_topk_ids, b.d_topk_wts,
+                                b.d_w1, b.d_s1, b.d_w3, b.d_s3, b.d_w2, b.d_s2,
+                                b.d_y, b.d_mid, b.d_deq, b.d_tok, b.d_sync,
+                                m as i32, TOPK as i32, E as i32, ni as i32, SWIGLU_LIMIT, 32, b.stream,
+                            ),
+                            "moe w2",
+                        );
+                    } else {
+                        cuda_check(
+                            mz_mxfp4_moe_tp4_forward(
+                                std::ptr::null_mut(), b.d_x, b.d_topk_ids, b.d_topk_wts,
+                                b.d_w1, b.d_s1, b.d_w3, b.d_s3, b.d_w2, b.d_s2,
+                                b.d_y, b.d_mid, b.d_deq, b.d_tok, b.d_sync,
+                                m as i32, TOPK as i32, E as i32, ni as i32, SWIGLU_LIMIT, 0, b.stream,
+                            ),
+                            "moe full",
+                        );
+                    }
+                    cuda_check(cudaStreamSynchronize(b.stream), "sync moe");
+                    let mut out = vec![0.0f32; m * H];
+                    cuda_check(cudaMemcpy(out.as_mut_ptr() as *mut c_void, b.d_y as *const c_void, m * H * 4, CUDA_MEMCPY_DEVICE_TO_HOST), "d2h y");
+                    out
+                }
+            };
+
+            let bench_us = |opt: i32, flags: i32| -> f32 {
+                const ITERS: usize = 20;
+                unsafe {
+                    mz_set_moe_decode_opt(opt);
+                    for _ in 0..3 {
+                        if flags != 16 {
+                            let _ = cudaMemsetAsync(b.d_y as *mut c_void, 0, m * H * 4, b.stream);
+                        }
+                        let _ = mz_mxfp4_moe_tp4_forward(
+                            std::ptr::null_mut(), b.d_x, b.d_topk_ids, b.d_topk_wts,
+                            b.d_w1, b.d_s1, b.d_w3, b.d_s3, b.d_w2, b.d_s2,
+                            b.d_y, b.d_mid, b.d_deq, b.d_tok, b.d_sync,
+                            m as i32, TOPK as i32, E as i32, ni_sym as i32, SWIGLU_LIMIT, flags, b.stream,
+                        );
+                    }
+                    cuda_check(cudaEventRecord(b.ev0, b.stream), "ev0");
+                    for _ in 0..ITERS {
+                        if flags != 16 {
+                            let _ = cudaMemsetAsync(b.d_y as *mut c_void, 0, m * H * 4, b.stream);
+                        }
+                        let _ = mz_mxfp4_moe_tp4_forward(
+                            std::ptr::null_mut(), b.d_x, b.d_topk_ids, b.d_topk_wts,
+                            b.d_w1, b.d_s1, b.d_w3, b.d_s3, b.d_w2, b.d_s2,
+                            b.d_y, b.d_mid, b.d_deq, b.d_tok, b.d_sync,
+                            m as i32, TOPK as i32, E as i32, ni_sym as i32, SWIGLU_LIMIT, flags, b.stream,
+                        );
+                    }
+                    cuda_check(cudaEventRecord(b.ev1, b.stream), "ev1");
+                    cuda_check(cudaEventSynchronize(b.ev1), "ev1 sync");
+                    let mut ms = 0.0f32;
+                    cuda_check(cudaEventElapsedTime(&mut ms, b.ev0, b.ev1), "ev elapsed");
+                    (ms * 1000.0) / (ITERS as f32)
+                }
+            };
+
+            let mut worst_abs = 0.0f32;
+            let mut worst_rel = 0.0f64;
+            for &split_phase in &[false, true] {
+                let y_s2 = run_once(ni_sym, 0, split_phase);
+                let y_s3 = run_once(ni_sym, 1, split_phase);
+                let mut max_abs = 0.0f32;
+                let mut err_sq = 0.0f64;
+                let mut ref_sq = 0.0f64;
+                for (&a, &c) in y_s2.iter().zip(y_s3.iter()) {
+                    assert!(c.is_finite(), "non-finite S3 MoE output at M={} ({})", m, label);
+                    let d = (a - c).abs();
+                    if d > max_abs { max_abs = d; }
+                    err_sq += (d as f64) * (d as f64);
+                    ref_sq += (a as f64) * (a as f64);
+                }
+                let rel_l2 = (err_sq / ref_sq.max(1e-12)).sqrt();
+                if max_abs > worst_abs { worst_abs = max_abs; }
+                if rel_l2 > worst_rel { worst_rel = rel_l2; }
+            }
+            let us_s2 = bench_us(0, 0);
+            let us_s3 = bench_us(1, 0);
+            let w1_s2 = bench_us(0, 16);
+            let w1_s3 = bench_us(1, 16);
+            eprintln!(
+                "[Stage3 MoE Bench] NI=576 M={:3} ({:4}): tot S2={:6.1}us vs S3={:6.1}us ({:.2}x, 39L={:+.2}ms) | W1W3 S2={:5.1} vs S3={:5.1}us | max_abs={:.2e}, rel_l2={:.2e}",
+                m, label, us_s2, us_s3, us_s2 / us_s3.max(0.1), (us_s3 - us_s2) * 39.0 / 1000.0,
+                w1_s2, w1_s3, worst_abs, worst_rel
+            );
+            assert!(
+                worst_abs <= 5e-3 && worst_rel <= 5e-4,
+                "Stage 3 MoE parity failed M={} ({}): max_abs={:.3e} rel_l2={:.3e}",
+                m, label, worst_abs, worst_rel
+            );
+        }
+
+        // 2. Asymmetric 170HX odd-NT NI=608 (% 64 == 32 != 0): must cleanly bypass S3 onto upstream v10/v75
+        let ni_170hx_odd = 608usize;
+        populate_experts(ni_170hx_odd);
+        for &(m, concentrated, label) in &[(48usize, false, "zipf"), (192usize, true, "conc")] {
+            let s = m * TOPK;
+            let mut h_ids = vec![0i32; s];
+            let mut h_wts = vec![0.0f32; s];
+            for tok in 0..m {
+                for k in 0..TOPK {
+                    let eid = if concentrated {
+                        ((tok.wrapping_mul(5 + k) + k * 7) % 40) as i32
+                    } else {
+                        ((tok.wrapping_mul(17 + k * 11) + k * 37) % E) as i32
+                    };
+                    h_ids[tok * TOPK + k] = eid;
+                    h_wts[tok * TOPK + k] = 0.12 + 0.03 * (k as f32);
+                }
+            }
+            unsafe {
+                cuda_check(cudaMemcpy(b.d_topk_ids as *mut c_void, h_ids.as_ptr() as *const c_void, s * 4, CUDA_MEMCPY_HOST_TO_DEVICE), "h2d ids 608");
+                cuda_check(cudaMemcpy(b.d_topk_wts as *mut c_void, h_wts.as_ptr() as *const c_void, s * 4, CUDA_MEMCPY_HOST_TO_DEVICE), "h2d wts 608");
+            }
+            let run_608 = |opt: i32| -> Vec<f32> {
+                unsafe {
+                    mz_set_moe_decode_opt(opt);
+                    cuda_check(cudaMemsetAsync(b.d_y as *mut c_void, 0, m * H * 4, b.stream), "zero y 608");
+                    cuda_check(
+                        mz_mxfp4_moe_tp4_forward(
+                            std::ptr::null_mut(), b.d_x, b.d_topk_ids, b.d_topk_wts,
+                            b.d_w1, b.d_s1, b.d_w3, b.d_s3, b.d_w2, b.d_s2,
+                            b.d_y, b.d_mid, b.d_deq, b.d_tok, b.d_sync,
+                            m as i32, TOPK as i32, E as i32, ni_170hx_odd as i32, SWIGLU_LIMIT, 0, b.stream,
+                        ),
+                        "moe 608 fallback",
+                    );
+                    cuda_check(cudaStreamSynchronize(b.stream), "sync moe 608");
+                    let mut out = vec![0.0f32; m * H];
+                    cuda_check(cudaMemcpy(out.as_mut_ptr() as *mut c_void, b.d_y as *const c_void, m * H * 4, CUDA_MEMCPY_DEVICE_TO_HOST), "d2h y 608");
+                    out
+                }
+            };
+            let y0 = run_608(0);
+            let y1 = run_608(1);
+            let mut max_abs = 0.0f32;
+            for (&a, &c) in y0.iter().zip(y1.iter()) {
+                assert!(c.is_finite(), "non-finite NI=608 fallback at M={}", m);
+                let d = (a - c).abs();
+                if d > max_abs { max_abs = d; }
+            }
+            assert!(
+                max_abs <= 1e-4,
+                "NI=608 odd-NT 170HX fallback mismatch M={} ({}): max_abs={:.3e}",
+                m, label, max_abs
+            );
+        }
+    }
+}

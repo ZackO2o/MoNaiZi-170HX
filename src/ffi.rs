@@ -17,6 +17,8 @@ pub const CUDA_EVENT_DISABLE_TIMING: libc::c_uint = 2;
 
 extern "C" {
     // --- CUDA Runtime API ----
+    #[allow(dead_code)]
+    pub fn cudaGetDeviceCount(count: *mut c_int) -> c_int;
     pub fn cudaGetDevice(device: *mut c_int) -> c_int;
     pub fn cudaDeviceGetPCIBusId(pci_bus_id: *mut libc::c_char, len: c_int, device: c_int) -> c_int;
     pub fn cudaSetDevice(device: c_int) -> c_int;
@@ -925,6 +927,11 @@ extern "C" {
 
     pub fn mz_set_deterministic_w2(enabled: c_int);
     pub fn mz_get_deterministic_w2() -> c_int;
+    #[allow(dead_code)]
+    pub fn mz_set_moe_decode_opt(enabled: c_int);
+    #[allow(dead_code)]
+    pub fn mz_get_moe_decode_opt() -> c_int;
+    pub fn mz_is_uniform_80g_nv8_topology() -> c_int;
 
     pub fn mz_p2p_reducescatter_v5_bf16(
         rank: c_int,
