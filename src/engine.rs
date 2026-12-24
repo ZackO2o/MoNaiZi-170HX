@@ -8475,3 +8475,459 @@ mod tests {
         assert_eq!(pool.used_host_comp_blocks, 0);
     }
 }
+
+#[cfg(test)]
+mod p2p_twoshot_tests {
+    use super::*;
+
+    fn f32_to_bf16_rne(x: f32) -> u16 {
+        let bits = x.to_bits();
+        if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+            return ((bits >> 16) | 0x0040) as u16;
+        }
+        let lsb = (bits >> 16) & 1;
+        (bits.wrapping_add(0x7FFFu32 + lsb) >> 16) as u16
+    }
+
+    fn bf16_to_f32(h: u16) -> f32 {
+        f32::from_bits((h as u32) << 16)
+    }
+
+    fn san_bf16_pair(lo: u16, hi: u16) -> (u16, u16) {
+        let w = (lo as u32) | ((hi as u32) << 16);
+        if w == 0xFFFF_FFFFu32 {
+            (0x7FFFu16, 0x7FFFu16)
+        } else {
+            (lo, hi)
+        }
+    }
+
+    fn ref_twoshot_bf16(in_ranks: &[Vec<u16>; 4], per_row_split: bool) -> Vec<u16> {
+        let n = in_ranks[0].len();
+        assert_eq!(n % 16, 0);
+        let mut out = vec![0u16; n];
+        for i in (0..n).step_by(2) {
+            let in_upper_half = if per_row_split {
+                (i % 5120) >= 2560
+            } else {
+                i >= n / 2
+            };
+            let _ = in_upper_half;
+            let mut r0 = [0u16; 2];
+            let mut r1 = [0u16; 2];
+            let mut r2 = [0u16; 2];
+            let mut r3 = [0u16; 2];
+            (r0[0], r0[1]) = san_bf16_pair(in_ranks[0][i], in_ranks[0][i + 1]);
+            (r1[0], r1[1]) = san_bf16_pair(in_ranks[1][i], in_ranks[1][i + 1]);
+            (r2[0], r2[1]) = san_bf16_pair(in_ranks[2][i], in_ranks[2][i + 1]);
+            (r3[0], r3[1]) = san_bf16_pair(in_ranks[3][i], in_ranks[3][i + 1]);
+            let p01 = san_bf16_pair(
+                f32_to_bf16_rne(bf16_to_f32(r0[0]) + bf16_to_f32(r1[0])),
+                f32_to_bf16_rne(bf16_to_f32(r0[1]) + bf16_to_f32(r1[1])),
+            );
+            let p23 = san_bf16_pair(
+                f32_to_bf16_rne(bf16_to_f32(r2[0]) + bf16_to_f32(r3[0])),
+                f32_to_bf16_rne(bf16_to_f32(r2[1]) + bf16_to_f32(r3[1])),
+            );
+            let tot = san_bf16_pair(
+                f32_to_bf16_rne(bf16_to_f32(p01.0) + bf16_to_f32(p23.0)),
+                f32_to_bf16_rne(bf16_to_f32(p01.1) + bf16_to_f32(p23.1)),
+            );
+            out[i] = tot.0;
+            out[i + 1] = tot.1;
+        }
+        out
+    }
+
+    fn ref_twoshot_f32in(in_ranks: &[Vec<f32>; 4], per_row_split: bool) -> Vec<u16> {
+        let n = in_ranks[0].len();
+        assert_eq!(n % 16, 0);
+        let mut out = vec![0u16; n];
+        for i in (0..n).step_by(2) {
+            let in_upper_half = if per_row_split {
+                (i % 5120) >= 2560
+            } else {
+                i >= n / 2
+            };
+            let (p01, p23) = if !in_upper_half {
+                let r1 = san_bf16_pair(f32_to_bf16_rne(in_ranks[1][i]), f32_to_bf16_rne(in_ranks[1][i + 1]));
+                let r3 = san_bf16_pair(f32_to_bf16_rne(in_ranks[3][i]), f32_to_bf16_rne(in_ranks[3][i + 1]));
+                let p01 = san_bf16_pair(
+                    f32_to_bf16_rne(in_ranks[0][i] + bf16_to_f32(r1.0)),
+                    f32_to_bf16_rne(in_ranks[0][i + 1] + bf16_to_f32(r1.1)),
+                );
+                let p23 = san_bf16_pair(
+                    f32_to_bf16_rne(in_ranks[2][i] + bf16_to_f32(r3.0)),
+                    f32_to_bf16_rne(in_ranks[2][i + 1] + bf16_to_f32(r3.1)),
+                );
+                (p01, p23)
+            } else {
+                let r0 = san_bf16_pair(f32_to_bf16_rne(in_ranks[0][i]), f32_to_bf16_rne(in_ranks[0][i + 1]));
+                let r2 = san_bf16_pair(f32_to_bf16_rne(in_ranks[2][i]), f32_to_bf16_rne(in_ranks[2][i + 1]));
+                let p01 = san_bf16_pair(
+                    f32_to_bf16_rne(in_ranks[1][i] + bf16_to_f32(r0.0)),
+                    f32_to_bf16_rne(in_ranks[1][i + 1] + bf16_to_f32(r0.1)),
+                );
+                let p23 = san_bf16_pair(
+                    f32_to_bf16_rne(in_ranks[3][i] + bf16_to_f32(r2.0)),
+                    f32_to_bf16_rne(in_ranks[3][i + 1] + bf16_to_f32(r2.1)),
+                );
+                (p01, p23)
+            };
+            let tot = san_bf16_pair(
+                f32_to_bf16_rne(bf16_to_f32(p01.0) + bf16_to_f32(p23.0)),
+                f32_to_bf16_rne(bf16_to_f32(p01.1) + bf16_to_f32(p23.1)),
+            );
+            out[i] = tot.0;
+            out[i + 1] = tot.1;
+        }
+        out
+    }
+
+    #[test]
+    fn test_nv8_twoshot_math_and_3stage_bounds() {
+        const BF2_MAX_PACKS: usize = 122_880;
+        const BF2_STAGE_PACKS: usize = 2 * BF2_MAX_PACKS;
+        const TWOSHOT_MAX_HALF: usize = BF2_MAX_PACKS / 2;
+        assert_eq!(3 * BF2_STAGE_PACKS * 16, 3 * 983_040 * 4);
+        assert!(3 * TWOSHOT_MAX_HALF <= BF2_STAGE_PACKS);
+
+        for &m in &[1usize, 6, 12, 24, 48, 64, 96, 192] {
+            let half_packs = m * 320;
+            assert!(half_packs <= TWOSHOT_MAX_HALF);
+            assert!(2 * TWOSHOT_MAX_HALF + half_packs <= BF2_STAGE_PACKS);
+        }
+
+        let n = 5120usize;
+        let mut r_f32: [Vec<f32>; 4] = std::array::from_fn(|r| {
+            (0..n)
+                .map(|i| (((i.wrapping_mul(37 + r * 13) ^ (r * 997)) % 2001) as f32 - 1000.0) * 0.0031)
+                .collect()
+        });
+        r_f32[0][0] = -0.0;
+        r_f32[1][0] = 0.0;
+        r_f32[2][0] = -0.0;
+        r_f32[3][0] = 0.0;
+
+        let r_bf16: [Vec<u16>; 4] = std::array::from_fn(|r| {
+            r_f32[r].iter().map(|&v| f32_to_bf16_rne(v)).collect()
+        });
+        let out_bf = ref_twoshot_bf16(&r_bf16, true);
+        let out_bf_contig = ref_twoshot_bf16(&r_bf16, false);
+        assert_eq!(out_bf, out_bf_contig);
+
+        for i in 0..n {
+            let p01 = f32_to_bf16_rne(bf16_to_f32(r_bf16[0][i]) + bf16_to_f32(r_bf16[1][i]));
+            let p23 = f32_to_bf16_rne(bf16_to_f32(r_bf16[2][i]) + bf16_to_f32(r_bf16[3][i]));
+            let s_r0 = f32_to_bf16_rne(bf16_to_f32(p01) + bf16_to_f32(p23));
+            let s_r2 = f32_to_bf16_rne(bf16_to_f32(p23) + bf16_to_f32(p01));
+            assert_eq!(s_r0, s_r2, "commutativity parity failed at {}", i);
+            assert_eq!(s_r0, out_bf[i]);
+        }
+    }
+
+    #[test]
+    fn test_p2p_nv8_twoshot_4gpu_cuda_parity() {
+        let mut n_dev: libc::c_int = 0;
+        if unsafe { cudaGetDeviceCount(&mut n_dev) } != 0 || n_dev < 4 {
+            return;
+        }
+        if unsafe { mz_init_p2p(4) } != 0 {
+            return;
+        }
+
+        const H: usize = 5120;
+        const MAX_M: usize = 192;
+        const EPS: f32 = 1e-6;
+
+        struct GpuTestBufs {
+            dev: i32,
+            s3_0: usize,
+            d_seq: usize,
+            d_in_bf16: usize,
+            d_in_f32: usize,
+            d_out_bf16: usize,
+            d_res_h4: usize,
+            d_post_mix: usize,
+            d_comb_mix: usize,
+            d_next_pre: usize,
+            d_norm_w: usize,
+            d_out_h4: usize,
+            d_out_xnorm: usize,
+            d_out_sqrsum: usize,
+            stream: usize,
+        }
+        impl Drop for GpuTestBufs {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = cudaSetDevice(self.dev);
+                    for p in [
+                        self.s3_0, self.d_seq, self.d_in_bf16, self.d_in_f32, self.d_out_bf16,
+                        self.d_res_h4, self.d_post_mix, self.d_comb_mix, self.d_next_pre,
+                        self.d_norm_w, self.d_out_h4, self.d_out_xnorm, self.d_out_sqrsum,
+                    ] {
+                        if p != 0 {
+                            let _ = cudaFree(p as *mut c_void);
+                        }
+                    }
+                    if self.stream != 0 {
+                        let _ = cudaStreamDestroy(self.stream as CudaStream);
+                    }
+                }
+            }
+        }
+
+        let mut bufs: Vec<GpuTestBufs> = Vec::with_capacity(4);
+        for g in 0..4i32 {
+            cuda_check(unsafe { cudaSetDevice(g) }, "test setDevice");
+            let mut st: CudaStream = std::ptr::null_mut();
+            cuda_check(unsafe { cudaStreamCreateWithFlags(&mut st, CUDA_STREAM_NON_BLOCKING) }, "test stream");
+            bufs.push(GpuTestBufs {
+                dev: g,
+                s3_0: cuda_alloc_filled_ff::<u32>(3 * 983_040) as usize,
+                d_seq: cuda_alloc_zeroed::<u32>(256) as usize,
+                d_in_bf16: cuda_alloc_zeroed::<u16>(MAX_M * H) as usize,
+                d_in_f32: cuda_alloc_zeroed::<f32>(MAX_M * H) as usize,
+                d_out_bf16: cuda_alloc_zeroed::<u16>(MAX_M * H) as usize,
+                d_res_h4: cuda_alloc_zeroed::<u16>(MAX_M * 4 * H) as usize,
+                d_post_mix: cuda_alloc_zeroed::<f32>(MAX_M * 4) as usize,
+                d_comb_mix: cuda_alloc_zeroed::<f32>(MAX_M * 16) as usize,
+                d_next_pre: cuda_alloc_zeroed::<f32>(MAX_M * 4) as usize,
+                d_norm_w: cuda_alloc_zeroed::<u16>(H) as usize,
+                d_out_h4: cuda_alloc_zeroed::<u16>(MAX_M * 4 * H) as usize,
+                d_out_xnorm: cuda_alloc_zeroed::<u16>(MAX_M * H) as usize,
+                d_out_sqrsum: cuda_alloc_zeroed::<f32>(MAX_M) as usize,
+                stream: st as usize,
+            });
+        }
+
+        let h_in_f32: [Vec<f32>; 4] = std::array::from_fn(|r| {
+            (0..MAX_M * H)
+                .map(|i| (((i.wrapping_mul(17 + r * 29) ^ (i >> 5) ^ (r * 131)) % 1021) as f32 - 510.0) * 0.0023)
+                .collect()
+        });
+        let h_in_bf16: [Vec<u16>; 4] = std::array::from_fn(|r| {
+            h_in_f32[r].iter().map(|&v| f32_to_bf16_rne(v)).collect()
+        });
+        let h_res_h4: Vec<u16> = (0..MAX_M * 4 * H)
+            .map(|i| f32_to_bf16_rne((((i.wrapping_mul(13) ^ (i >> 4)) % 401) as f32 - 200.0) * 0.005))
+            .collect();
+        let h_post_mix: Vec<f32> = (0..MAX_M * 4).map(|i| 0.25 + ((i % 7) as f32) * 0.05).collect();
+        let h_comb_mix: Vec<f32> = (0..MAX_M * 16).map(|i| 0.2 + ((i % 5) as f32) * 0.03).collect();
+        let h_next_pre: Vec<f32> = (0..MAX_M * 4).map(|i| 0.25 + ((i % 3) as f32) * 0.02).collect();
+        let h_norm_w: Vec<u16> = (0..H).map(|i| f32_to_bf16_rne(0.8 + ((i % 11) as f32) * 0.04)).collect();
+
+        for g in 0..4usize {
+            cuda_check(unsafe { cudaSetDevice(g as i32) }, "upload setDevice");
+            unsafe {
+                cuda_check(cudaMemcpy(bufs[g].d_in_f32 as *mut c_void, h_in_f32[g].as_ptr() as *const c_void, MAX_M * H * 4, CUDA_MEMCPY_HOST_TO_DEVICE), "h2d f32");
+                cuda_check(cudaMemcpy(bufs[g].d_in_bf16 as *mut c_void, h_in_bf16[g].as_ptr() as *const c_void, MAX_M * H * 2, CUDA_MEMCPY_HOST_TO_DEVICE), "h2d bf16");
+                cuda_check(cudaMemcpy(bufs[g].d_res_h4 as *mut c_void, h_res_h4.as_ptr() as *const c_void, MAX_M * 4 * H * 2, CUDA_MEMCPY_HOST_TO_DEVICE), "h2d res_h4");
+                cuda_check(cudaMemcpy(bufs[g].d_post_mix as *mut c_void, h_post_mix.as_ptr() as *const c_void, MAX_M * 4 * 4, CUDA_MEMCPY_HOST_TO_DEVICE), "h2d post");
+                cuda_check(cudaMemcpy(bufs[g].d_comb_mix as *mut c_void, h_comb_mix.as_ptr() as *const c_void, MAX_M * 16 * 4, CUDA_MEMCPY_HOST_TO_DEVICE), "h2d comb");
+                cuda_check(cudaMemcpy(bufs[g].d_next_pre as *mut c_void, h_next_pre.as_ptr() as *const c_void, MAX_M * 4 * 4, CUDA_MEMCPY_HOST_TO_DEVICE), "h2d npre");
+                cuda_check(cudaMemcpy(bufs[g].d_norm_w as *mut c_void, h_norm_w.as_ptr() as *const c_void, H * 2, CUDA_MEMCPY_HOST_TO_DEVICE), "h2d normw");
+            }
+        }
+
+        let s3_arr: [usize; 4] = [bufs[0].s3_0, bufs[1].s3_0, bufs[2].s3_0, bufs[3].s3_0];
+        let expect_twoshot_exact = unsafe { mz_p2p_nv8_twoshot_active() } != 0;
+        let test_ms = [1usize, 6, 12, 24, 48, 64, 96, 192, 1];
+
+        for &m in &test_ms {
+            let n = m * H;
+
+            // 1. Unfused BF16 (F32_IN=false)
+            let barrier = Barrier::new(4);
+            let mut outs_bf16: [Vec<u16>; 4] = std::array::from_fn(|_| vec![0u16; n]);
+            thread::scope(|sc| {
+                let mut handles = Vec::with_capacity(4);
+                for (r, out_slot) in outs_bf16.iter_mut().enumerate() {
+                    let b = &bufs[r];
+                    let d_in = b.d_in_bf16;
+                    let d_out = b.d_out_bf16;
+                    let d_seq = b.d_seq;
+                    let st = b.stream;
+                    let bar = &barrier;
+                    handles.push(sc.spawn(move || {
+                        cuda_check(unsafe { cudaSetDevice(r as i32) }, "bf16 setDev");
+                        let s3_ptrs: [*mut c_void; 4] = s3_arr.map(|p| p as *mut c_void);
+                        let nulls: [*mut c_void; 4] = [std::ptr::null_mut(); 4];
+                        let fnulls: [*mut u32; 4] = [std::ptr::null_mut(); 4];
+                        bar.wait();
+                        let rc = unsafe {
+                            mz_p2p_allreduce_v3_bf16(
+                                r as i32, d_in as *const c_void,
+                                nulls.as_ptr(), nulls.as_ptr(), nulls.as_ptr(), nulls.as_ptr(),
+                                s3_ptrs.as_ptr(), nulls.as_ptr(),
+                                fnulls.as_ptr(), fnulls.as_ptr(), fnulls.as_ptr(),
+                                d_seq as *mut u32, d_out as *mut c_void, n as i32, st as CudaStream,
+                            )
+                        };
+                        cuda_check(rc, "mz_p2p_allreduce_v3_bf16");
+                        cuda_check(unsafe { cudaStreamSynchronize(st as CudaStream) }, "sync bf16");
+                        cuda_check(unsafe {
+                            cudaMemcpy(out_slot.as_mut_ptr() as *mut c_void, d_out as *const c_void, n * 2, CUDA_MEMCPY_DEVICE_TO_HOST)
+                        }, "d2h bf16");
+                    }));
+                }
+                for h in handles { h.join().unwrap(); }
+            });
+            for r in 1..4 {
+                assert_eq!(outs_bf16[0], outs_bf16[r], "unfused BF16 rank parity mismatch M={} rank={}", m, r);
+            }
+            let slice_bf: [Vec<u16>; 4] = std::array::from_fn(|r| h_in_bf16[r][..n].to_vec());
+            let ref_bf = ref_twoshot_bf16(&slice_bf, false);
+            if expect_twoshot_exact {
+                assert_eq!(outs_bf16[0], ref_bf, "unfused BF16 CPU ref mismatch M={}", m);
+            } else {
+                for i in 0..n {
+                    let d = (bf16_to_f32(outs_bf16[0][i]) - bf16_to_f32(ref_bf[i])).abs();
+                    assert!(d <= 0.05, "unfused BF16 fallback mismatch M={} i={}", m, i);
+                }
+            }
+
+            // 2. Unfused FP32-in (F32_IN=true)
+            let mut outs_f32: [Vec<u16>; 4] = std::array::from_fn(|_| vec![0u16; n]);
+            thread::scope(|sc| {
+                let mut handles = Vec::with_capacity(4);
+                for (r, out_slot) in outs_f32.iter_mut().enumerate() {
+                    let b = &bufs[r];
+                    let d_in = b.d_in_f32;
+                    let d_out = b.d_out_bf16;
+                    let d_seq = b.d_seq;
+                    let st = b.stream;
+                    let bar = &barrier;
+                    handles.push(sc.spawn(move || {
+                        cuda_check(unsafe { cudaSetDevice(r as i32) }, "f32 setDev");
+                        let s3_ptrs: [*mut c_void; 4] = s3_arr.map(|p| p as *mut c_void);
+                        let nulls: [*mut c_void; 4] = [std::ptr::null_mut(); 4];
+                        let fnulls: [*mut u32; 4] = [std::ptr::null_mut(); 4];
+                        bar.wait();
+                        let rc = unsafe {
+                            mz_p2p_allreduce_v3_f32in_bf16(
+                                r as i32, d_in as *const f32,
+                                nulls.as_ptr(), nulls.as_ptr(), nulls.as_ptr(), nulls.as_ptr(),
+                                s3_ptrs.as_ptr(), nulls.as_ptr(),
+                                fnulls.as_ptr(), fnulls.as_ptr(), fnulls.as_ptr(),
+                                d_seq as *mut u32, d_out as *mut c_void, n as i32, st as CudaStream,
+                            )
+                        };
+                        cuda_check(rc, "mz_p2p_allreduce_v3_f32in_bf16");
+                        cuda_check(unsafe { cudaStreamSynchronize(st as CudaStream) }, "sync f32");
+                        cuda_check(unsafe {
+                            cudaMemcpy(out_slot.as_mut_ptr() as *mut c_void, d_out as *const c_void, n * 2, CUDA_MEMCPY_DEVICE_TO_HOST)
+                        }, "d2h f32");
+                    }));
+                }
+                for h in handles { h.join().unwrap(); }
+            });
+            for r in 1..4 {
+                assert_eq!(outs_f32[0], outs_f32[r], "unfused F32-in rank parity mismatch M={} rank={}", m, r);
+            }
+            let slice_f32: [Vec<f32>; 4] = std::array::from_fn(|r| h_in_f32[r][..n].to_vec());
+            let ref_f32 = ref_twoshot_f32in(&slice_f32, false);
+            if expect_twoshot_exact {
+                assert_eq!(outs_f32[0], ref_f32, "unfused F32-in CPU ref mismatch M={}", m);
+            } else {
+                for i in 0..n {
+                    let d = (bf16_to_f32(outs_f32[0][i]) - bf16_to_f32(ref_f32[i])).abs();
+                    assert!(d <= 0.05, "unfused F32-in fallback mismatch M={} i={}", m, i);
+                }
+            }
+
+            // 3 & 4. Fused mHC Post-Combine + Next Pre-RMSNorm (f32_in = 0 and f32_in = 1)
+            for &f32_in in &[0i32, 1i32] {
+                let mut outs_h4: [Vec<u16>; 4] = std::array::from_fn(|_| vec![0u16; m * 4 * H]);
+                let mut outs_xn: [Vec<u16>; 4] = std::array::from_fn(|_| vec![0u16; n]);
+                thread::scope(|sc| {
+                    let mut handles = Vec::with_capacity(4);
+                    for (r, (oh4, oxn)) in outs_h4.iter_mut().zip(outs_xn.iter_mut()).enumerate() {
+                        let b = &bufs[r];
+                        let d_in = if f32_in != 0 { b.d_in_f32 } else { b.d_in_bf16 };
+                        let d_sub = b.d_out_bf16;
+                        let d_res = b.d_res_h4;
+                        let d_pm = b.d_post_mix;
+                        let d_cm = b.d_comb_mix;
+                        let d_np = b.d_next_pre;
+                        let d_nw = b.d_norm_w;
+                        let d_oh4 = b.d_out_h4;
+                        let d_oxn = b.d_out_xnorm;
+                        let d_sq = b.d_out_sqrsum;
+                        let d_seq = b.d_seq;
+                        let st = b.stream;
+                        let bar = &barrier;
+                        handles.push(sc.spawn(move || {
+                            cuda_check(unsafe { cudaSetDevice(r as i32) }, "mhc setDev");
+                            let s3_ptrs: [*mut c_void; 4] = s3_arr.map(|p| p as *mut c_void);
+                            let nulls: [*mut c_void; 4] = [std::ptr::null_mut(); 4];
+                            let fnulls: [*mut u32; 4] = [std::ptr::null_mut(); 4];
+                            bar.wait();
+                            let rc = unsafe {
+                                mz_p2p_allreduce_mhc_post_pre_bf16(
+                                    r as i32, d_in as *const c_void,
+                                    nulls.as_ptr(), nulls.as_ptr(), nulls.as_ptr(), nulls.as_ptr(),
+                                    s3_ptrs.as_ptr(), nulls.as_ptr(),
+                                    fnulls.as_ptr(), fnulls.as_ptr(), fnulls.as_ptr(),
+                                    d_seq as *mut u32, d_sub as *mut c_void,
+                                    d_res as *const c_void, d_pm as *const f32, d_cm as *const f32,
+                                    d_np as *const f32, d_nw as *const c_void,
+                                    d_oh4 as *mut c_void, d_oxn as *mut c_void, d_sq as *mut f32,
+                                    m as i32, H as i32, EPS, f32_in, st as CudaStream,
+                                )
+                            };
+                            cuda_check(rc, "mz_p2p_allreduce_mhc_post_pre_bf16");
+                            cuda_check(unsafe { cudaStreamSynchronize(st as CudaStream) }, "sync mhc");
+                            cuda_check(unsafe {
+                                cudaMemcpy(oh4.as_mut_ptr() as *mut c_void, d_oh4 as *const c_void, m * 4 * H * 2, CUDA_MEMCPY_DEVICE_TO_HOST)
+                            }, "d2h oh4");
+                            cuda_check(unsafe {
+                                cudaMemcpy(oxn.as_mut_ptr() as *mut c_void, d_oxn as *const c_void, n * 2, CUDA_MEMCPY_DEVICE_TO_HOST)
+                            }, "d2h oxn");
+                        }));
+                    }
+                    for h in handles { h.join().unwrap(); }
+                });
+                for r in 1..4 {
+                    assert_eq!(outs_h4[0], outs_h4[r], "fused mHC out_h4 rank parity mismatch M={} f32_in={} rank={}", m, f32_in, r);
+                    assert_eq!(outs_xn[0], outs_xn[r], "fused mHC out_x_norm rank parity mismatch M={} f32_in={} rank={}", m, f32_in, r);
+                }
+                let ref_sub = if f32_in != 0 {
+                    ref_twoshot_f32in(&slice_f32, true)
+                } else {
+                    ref_twoshot_bf16(&slice_bf, true)
+                };
+                for &row in &[0usize, m - 1] {
+                    for i in 0..4usize {
+                        let p_i = h_post_mix[row * 4 + i];
+                        let c0 = h_comb_mix[row * 16 + i];
+                        let c1 = h_comb_mix[row * 16 + 4 + i];
+                        let c2 = h_comb_mix[row * 16 + 8 + i];
+                        let c3 = h_comb_mix[row * 16 + 12 + i];
+                        for d in (0..H).step_by(64) {
+                            let sf = bf16_to_f32(ref_sub[row * H + d]);
+                            let r0 = bf16_to_f32(h_res_h4[(row * 4 + 0) * H + d]);
+                            let r1 = bf16_to_f32(h_res_h4[(row * 4 + 1) * H + d]);
+                            let r2 = bf16_to_f32(h_res_h4[(row * 4 + 2) * H + d]);
+                            let r3 = bf16_to_f32(h_res_h4[(row * 4 + 3) * H + d]);
+                            let expected = f32_to_bf16_rne(p_i * sf + c0 * r0 + c1 * r1 + c2 * r2 + c3 * r3);
+                            let got = outs_h4[0][(row * 4 + i) * H + d];
+                            let exp_f = bf16_to_f32(expected);
+                            let got_f = bf16_to_f32(got);
+                            let tol = if expect_twoshot_exact {
+                                f32::max(1e-4, 0.02 * exp_f.abs())
+                            } else {
+                                f32::max(2e-2, 0.05 * exp_f.abs())
+                            };
+                            assert!(
+                                (exp_f - got_f).abs() <= tol,
+                                "fused mHC out_h4 ref mismatch M={} f32_in={} row={} i={} d={}: exp={} ({:#06x}) got={} ({:#06x})",
+                                m, f32_in, row, i, d, exp_f, expected, got_f, got
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
