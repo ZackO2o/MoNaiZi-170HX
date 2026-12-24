@@ -13,11 +13,13 @@ Environment="CUDA_VISIBLE_DEVICES=GPU-00000000-0000-0000-0000-000000000000,GPU-1
 Environment="LD_LIBRARY_PATH=/usr/local/cuda/lib64"
 Environment="CUDA_MODULE_LOADING=EAGER"
 # Auto-detected on uniform 4x80GB: Symmetric TP4 (NI=576, V=32320, Emb=1280), 32 CUDA Graphs,
-# NV8-First TwoShot (when NVLink pairs 0<->1, 2<->3 exist), Async-L14 Engram, Graph Padding, S3 MXFP4 MoE, A800 priors.
-# Uncomment the 3 lines below on memory-constrained / shared hosts using fast NVMe/Optane demand-paged mmap:
+# NV8-First TwoShot (when NVLink pairs 0<->1, 2<->3 exist), Async-L14 Engram, Graph Padding,
+# Stage 5 FP8 M<=192 & L2::evict_first MXFP4 MoE, hoisted mHC Sinkhorn-20, and Stage 5 A800 priors.
+# Uncomment the 4 lines below on memory-constrained / shared hosts using fast NVMe/Optane demand-paged mmap:
 # Environment="MONAIZI_TOTAL_KV_BLOCKS=131072"
 # Environment="MONAIZI_DDR4_KV_GIB=8"
 # Environment="MONAIZI_ENGRAM_BG_WARM=0"
+# Environment="MONAIZI_ENGRAM_CACHE_GIB=8"
 # On dedicated >=512 GiB RAM hosts, add `--preload-engram` to ExecStart for 100% DDR4/DDR5 Engram residency.
 ExecStart=/opt/monaizi/target/release/monaizi serve \
   --model-dir /data/models/DeepSeek-V4.1-Flash-1214 \

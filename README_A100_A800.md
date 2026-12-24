@@ -8,7 +8,7 @@
 
 > **100% Pure Lossless Native Weights · Symmetric 4×80GB Pure TP4 · Plug-and-Play**
 >
-> Pure Rust + CUDA `sm_80` lossless inference engine for **4× NVIDIA A100 / A800 80GB** (`320 GiB HBM2e` total), built on **MoNaiZi `1.1.2` (`05327f9`)** with all 5 verified A100/A800 PRs integrated. Every optimization auto-detects hardware at runtime while preserving **100% backward compatibility with 4× CMP 170HX**.
+> Pure Rust + CUDA `sm_80` lossless inference engine for **4× NVIDIA A100 / A800 80GB** (`320 GiB HBM2e` total), built on **MoNaiZi `1.1.2` (`05327f9`)** with all 5 verified A100/A800 PRs and **Stage 5 deep decode optimizations** integrated. Every optimization auto-detects hardware at runtime (or stays opt-in with zero overhead) while preserving **100% backward compatibility with 4× CMP 170HX**.
 
 ---
 
@@ -21,14 +21,14 @@ Compared to modded 4× CMP 170HX setups, standard **4× NVIDIA A100 80GB / A800 
 - **BIOS / Kernel recommendation**: On dual-socket PCIe servers where cross-Root-Complex (NODE) P2P bandwidth is throttled, enable `iommu=pt` on the Linux kernel command line and disable PCIe ACS (Access Control Services) in BIOS so all 4 GPUs communicate directly over CUDA P2P.
 - **Host RAM & Storage**:
   - **Full-RAM mode (recommended `>= 512 GiB` host RAM)**: Launch with `--preload-engram` to keep the ~189 GiB Engram tables 100% resident in dual-socket DDR4/DDR5 (zero storage IO latency).
-  - **Shared-host / low-RAM + fast NVMe/Optane mode (e.g., `256 GiB` host RAM)**: Run demand-paged `mmap` (`MADV_RANDOM`) with the coexistence environment variables in Section 4; total host RAM footprint stays around **~20–25 GiB** (leaving `~184 GiB` free on a 251 GiB host alongside other GPU services).
+  - **Shared-host / low-RAM + fast NVMe/Optane mode (e.g., `256 GiB` host RAM)**: Run demand-paged `mmap` (`MADV_RANDOM`) with the coexistence environment variables in Section 4 (optionally adding `MONAIZI_ENGRAM_CACHE_GIB=8` for a bounded lock-free NUMA-local hot-row cache achieving ~73% hit rate); total host RAM footprint stays around **~28–33 GiB** (leaving `~176 GiB` free on a 251 GiB host alongside other GPU services).
 - **Toolchain**: CUDA Toolkit 12.x (`nvcc`), Rust stable (`cargo`), and any standard `g++` (`g++-14` / `g++` / `g++-13` / `g++-12`, auto-detected by `build.rs`).
 
 ---
 
-## 2. Integrated Features (All 5 Verified PRs)
+## 2. Integrated Features (5 Base PRs + Stage 5 Decode Optimizations)
 
-The `a100-a800` branch is based directly on upstream **MoNaiZi `1.1.2` (`05327f9`)** and integrates 5 silicon-verified commits with runtime hardware auto-detection:
+The `a100-a800` branch is based directly on upstream **MoNaiZi `1.1.2` (`05327f9`)** and integrates 5 base A100/A800 PRs plus 5 Stage 5 deep decode optimization commits, all silicon-verified with runtime hardware auto-detection:
 
 1. **Portable Build, Dynamic Sysfs NUMA Pinning & Auto-Detected Symmetric 4×80G TP4** (`feat/portable-build-numa-symmetric-tp4`):
    - `build.rs` auto-detects `CUDA_HOME` / `CUDA_PATH`, `NVCC_CCBIN` (preferring `g++-14 → g++ → g++-13 → g++-12`), `MONAIZI_CUDA_ARCH=sm_80`, and links both `lib64` and `targets/x86_64-linux/lib`.
@@ -45,10 +45,12 @@ The `a100-a800` branch is based directly on upstream **MoNaiZi `1.1.2` (`05327f9
    - Controlled by `MONAIZI_ASYNC_DECODE_ENGRAM=auto|1|0` (`auto` enables on 4×80G or demand-paged `!preloaded` Engram).
 4. **Lossless CUDA Graph Batch Padding (`B=1..32`, `M=1..192`)** (`perf/cuda-graph-batch-padding`):
    - Reserves 1 isolated scratch slot (`pad_slot = max_slots`, `+6.1 MiB/GPU`, `0 B` when `MONAIZI_GRAPH_PAD=0`) and pads non-canonical batches (e.g., `C=7, 13, 25`) onto the nearest canonical `CANON_M`/`CANON_B` bucket, eliminating 100% of eager fallback with exact output slicing.
-5. **L2-Streaming `hmul2u` MXFP4 MoE Decode (`M=40..255`) + Topology-Aware `OnlineCostModel`** (`perf/mxfp4-decode-hmul2u-cost-model`):
-   - Eliminates `prescale_x` HBM roundtrips using `L2::evict_first` + inline `hmul2u`: 5-CTA/SM warp-independent `BM=16` for sparse `M=40..128`, 3-stage `v10` for sparse `M=129..255`, and 6-CTA/SM warp-split `BM=32` for concentrated `M=112..255` (**1.49×** speedup at concentrated `M=192`).
-   - Strictly guarded by `ni_local % 64 == 0` so 170HX odd-NT layers (`544`/`608`/`672`) stay untouched on upstream `v10`/`v75`.
-   - `OnlineCostModel` keeps exact upstream `T_MS_170HX` as default and auto-selects calibrated `T_MS_A800_NV8` on uniform `>= 75 GiB` NV8 topologies (override via `MONAIZI_COST_MODEL=auto|a800|170hx`).
+5. **Stage 5 Deep Decode Optimizations (FP8 `M<=192` + MXFP4 `L2::evict_first` `M=1..255` + mHC Sinkhorn Hoist + Engram Hot-Row Cache + Calibrated `OnlineCostModel`)**:
+   - **Fused FP8 Decode `M<=192`** (`MONAIZI_FP8_DECODE_OPT=1|0`): Adds PTX `L2::evict_first` streaming loads, `TB=3/4` Split-K at `M=17..32` (`wo_a M=24` **1.41×**), and `choose_fp8_wide_splitk` critical-SM K-work selection across `M=33..192` (`qkv_a M=160/192` **1.59×/1.55×**, **-2.17 ms/40L (-21.2%)** live FP8 reduction at `M=192`, 28/28 microbenchmarks `>= 1.00×`).
+   - **MXFP4 MoE Decode `L2::evict_first` (`M=1..255`)** (`MONAIZI_MOE_DECODE_OPT=1|0`, strictly guarded by `ni_local % 64 == 0` so 170HX odd-NT layers `544`/`608`/`672` stay untouched): in-place `EVICT_L2` on `v10_bm8` (`M=6` **1.02×**, `M=24` **1.04×**), 3-stage `5-CTA/SM` `s3_w1w3_bm16_hmul2u` for `M=40..111` (`M=48` **1.06×**, `M=96` **1.11×**), 0-spill `4-CTA/SM` `L2::evict_first` sparse `BM=16` + `6-CTA/SM` warp-split `BM=32` for `M=112..255` (**1.54×** at concentrated `M=192`), and 3-stage `L2::evict_first` `s5_w2_bm16_evict` across `M=40..255`.
+   - **FFN mHC Sinkhorn-20 Hoist**: Hoists `mz_mhc_sinkhorn20_bf16` on `side_stream` immediately after `shared_w2` with dedicated `ev_join_mhc` (both 40L and 3L DSpark), overlapping Sinkhorn-20 across `W1W3` tail + `W2` and eliminating persistent-`W2` SM starvation before `p2p_mhc_ffn_fused` (**-0.51 to -1.18 ms/37L** at `M=24..96`, 0-ULP identical, CUDA-Graph safe).
+   - **Bounded Lock-Free User-Space Engram Hot-Row Cache** (`MONAIZI_ENGRAM_CACHE_GIB`, default `0` = `0 B` allocated; auto-skipped under `--preload-engram`): 64B-aligned `320 B` slots with data-race-free Boehm-2012 `AtomicU64` seqlock (0 locks, 0 atomic RMWs on hits), SplitMix64 + Lemire fast-range mapping (`26.84M` hot rows at `8 GiB`), and NUMA-local first-touch (`L1=Node 0`, `L14=Node 1`). Reaches **73.0% hit rate** on Optane demand-paged workloads, cutting exposed Prose Engram latency by **24–39%**.
+   - **Topology-Aware `OnlineCostModel`** (`MONAIZI_COST_MODEL=auto|a800|170hx`): Keeps exact upstream `T_MS_170HX` untouched as default and auto-selects Stage-5-calibrated `T_MS_A800_NV8` on uniform `>= 75 GiB` NV8 topologies so `C16`/`C32` prose sustains `K=3/5` instead of prematurely dropping to `K=2`.
 
 ---
 
@@ -61,10 +63,10 @@ cd MoNaiZi-170HX
 # Native release build (auto-detects CUDA_HOME and g++-14/g++; 0 warnings)
 cargo build --release
 
-# Run all 47 unit + live 4-GPU CUDA tests (pin exact 4 target GPU UUIDs on multi-GPU hosts)
+# Run all 51 unit + live 4-GPU CUDA tests (pin exact 4 target GPU UUIDs on multi-GPU hosts)
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
 CUDA_VISIBLE_DEVICES=GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx,GPU-yyyyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy,GPU-zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz,GPU-wwwwwwww-wwww-wwww-wwww-wwwwwwwwwwww \
-  cargo test --release
+  cargo test --release -- --test-threads=1
 ```
 
 > Optional build environment variables: `CUDA_HOME=/usr/local/cuda`, `NVCC_CCBIN=g++`, `MONAIZI_CUDA_ARCH=sm_80`.
@@ -92,7 +94,7 @@ CUDA_MODULE_LOADING=EAGER \
 
 ### Option B: Shared-Host / Low-RAM + Fast NVMe/Optane Demand-Paged Coexistence Mode
 
-Ideal for `256 GiB` RAM hosts or multi-tenant GPU servers running other inference containers alongside MoNaiZi (omits `--preload-engram` and disables the 189 GiB background warmer; total host RAM stays ~20–25 GiB):
+Ideal for `256 GiB` RAM hosts or multi-tenant GPU servers running other inference containers alongside MoNaiZi (omits `--preload-engram`, disables the 189 GiB background warmer, and enables the recommended `8 GiB` NUMA-local Engram hot-row cache; total host RAM stays ~28–33 GiB):
 
 ```bash
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
@@ -101,6 +103,7 @@ CUDA_MODULE_LOADING=EAGER \
 MONAIZI_TOTAL_KV_BLOCKS=131072 \
 MONAIZI_DDR4_KV_GIB=8 \
 MONAIZI_ENGRAM_BG_WARM=0 \
+MONAIZI_ENGRAM_CACHE_GIB=8 \
 MONAIZI_MAX_CUDA_GRAPHS=32 \
 ./target/release/monaizi serve \
   --model-dir /data/models/DeepSeek-V4.1-Flash-1214 \
@@ -123,7 +126,9 @@ MONAIZI_MAX_CUDA_GRAPHS=32 \
 | `MONAIZI_P2P_NV8_TWOSHOT` | `auto` | Force `1` / `0` for NV8-First TwoShot AllReduce |
 | `MONAIZI_ASYNC_DECODE_ENGRAM` | `auto` | `auto` (ON on 4×80G or demand-paged mmap) / `1` / `0` |
 | `MONAIZI_GRAPH_PAD` | `1` | `1` enables canonical bucket padding (`+6.1 MiB/GPU`); `0` disables (`0 B` overhead) |
-| `MONAIZI_MOE_DECODE_OPT` | `1` | `1` enables L2-streaming `hmul2u` MXFP4 decode (`ni_local % 64 == 0`); `0` falls back to `v10`/`v75` |
+| `MONAIZI_FP8_DECODE_OPT` | `1` | `1` enables Stage 5 fused FP8 decode (`M<=192`, `L2::evict_first`, critical-SM Split-K); `0` uses baseline path |
+| `MONAIZI_MOE_DECODE_OPT` | `1` | `1` enables Stage 5 `L2::evict_first` MXFP4 MoE decode (`ni_local % 64 == 0`); `0` falls back to `v10`/`v75` |
+| `MONAIZI_ENGRAM_CACHE_GIB` | `0` | Opt-in bounded lock-free NUMA-local Engram hot-row cache in GiB (`8` recommended on Optane/NVMe; `0` = `0 B`; auto-skipped under `--preload-engram`) |
 | `MONAIZI_COST_MODEL` | `auto` | `auto` (`a800` on 4×80G NV8, else `170hx`) / `a800` / `170hx` |
 | `MONAIZI_TOTAL_KV_BLOCKS` | `262144` | Shared pinned Host UVA KV blocks (`131072` halves pinned host RAM for shared hosts) |
 | `MONAIZI_DDR4_KV_GIB` | `12` | Tier-3 Radix DDR4 KV cache cap in GiB (`1..=64`) |
@@ -131,21 +136,22 @@ MONAIZI_MAX_CUDA_GRAPHS=32 \
 
 ---
 
-## 5. Verified 4× A800 80GB Benchmarks
+## 5. Verified 4× A800 80GB Benchmarks (Stage 5)
 
-All numbers below were measured live on **4× NVIDIA A800 80GB PCIe** (2× NV8 NVLink pairs + PCIe NODE, `275W` low-power cap, dual-socket 64-core/socket EPYC, demand-paged Optane NVMe mmap without DDR4 preloading) serving 100% pure lossless official **`DeepSeek-V4.1-Flash-1214`** weights:
+All numbers below were measured live on **4× NVIDIA A800 80GB PCIe** (2× NV8 NVLink pairs + PCIe NODE, `275W` low-power cap, dual-socket 64-core/socket EPYC, demand-paged Optane NVMe mmap with `MONAIZI_ENGRAM_CACHE_GIB=8`, without 189 GiB DDR4 preloading) serving 100% pure lossless official **`DeepSeek-V4.1-Flash-1214`** weights (`max_tokens=500`, `T=0`):
 
-| Benchmark | Regime | Measured Result | Notes |
+| Benchmark | Regime | Measured Result (`full / pure`) | Notes |
 | :--- | :--- | ---: | :--- |
 | **Cold Prefill** | 32K / 64K / 128K | **18,275 / 18,761 / 18,573 tok/s** | Zero activation quantization, 2-Stream TBO |
-| **Single-Stream Decode (C=1)** | Cold / Steady Prose | **175.7 / 196.4 tok/s** | `11.63 ms/step` (exposed Engram `0.34 ms`) |
-| **Batched Decode (C=8)** | Prose / Code | **676.0 / 1,515.5 tok/s** | `26.19 ms/step` (`ver40L 23.87 ms`) |
-| **Batched Decode (C=16)** | Prose | **984.0 tok/s** | Adaptive `OnlineCostModel` speculation |
-| **Batched Decode (C=32)** | Prose / Code | **1,510.5 / 2,960.8 tok/s** | `54.42 ms/step` (`ver40L 49.76 ms`) |
+| **Single-Stream Decode (C=1)** | Prose / Code | **171.5–195.9 / 385.4 tok/s** | `11.83 ms/step` (`ver40L 10.24 ms`, exposed `eng 0.27–0.41 ms`) |
+| **Batched Decode (C=4)** | Prose / Code | **469.3–470.6 / 1,001.2–1,100.8 tok/s** | `M=24` 40L profile **-1.55 ms (-8.2%)** vs pre-Stage 5 |
+| **Batched Decode (C=8)** | Prose / Code | **636.0–665.6 / 1,715.2–1,737.8 tok/s** | `K=5` step `22.62–26.87 ms` (`-2.65 ms` vs baseline) |
+| **Batched Decode (C=16)** | Prose / Code | **972.8–1,015.3 / 2,224.3–2,478.5 tok/s** | Calibrated `OnlineCostModel`: `K=2` down to 15 steps, **0 `K=0`** |
+| **Batched Decode (C=32)** | Prose / Code | **1,363.6–1,382.8 / 2,987.3 (3,069.5 pure) tok/s** | `K=5` step `51.02 ms` (`-4.49 ms`); **> 3,000 pure tok/s @ 275W** |
 | **Non-Canonical Padded (C=7 / 13 / 25)** | Prose | **550.6 / 827.4 / 1,100.4 tok/s** | **0 eager fallback steps** (100% CUDA Graph hits) |
-| **GPU VRAM Headroom** | Symmetric 4× 80GB | **~3.94 GiB free / GPU** | Balanced across all 4 GPUs (~76.0 / 80.0 GiB) |
-| **Host RAM Headroom (Coexistence)** | 251 GiB Shared Host | **~184 GiB host RAM free** | Demand-paged Optane mmap + `131072` UVA KV blocks |
-| **Health & Correctness** | Regression + Stress | **47/47 tests pass · 6/6 smoke bit-identical** | **0 ECC errors · 0 PCIe replays · 0 watchdog faults** |
+| **GPU VRAM Headroom** | Symmetric 4× 80GB | **~3.93 GiB free / GPU** | Balanced across all 4 GPUs (`77,127 MiB` used, `0 MiB` skew) |
+| **Host RAM Headroom (Coexistence)** | 251 GiB Shared Host | **~176 GiB host RAM free** | Optane mmap + `8 GiB` hot-row cache (`73.0%` hit rate) + `131072` UVA KV blocks |
+| **Health & Correctness** | Unit + Microbench + Stress | **51/51 tests · 35/35 benches `>= 1.00×` · 6/6 smoke** | **0 warnings · 0 ECC errors · 0 PCIe replays · 0 watchdog faults** |
 
 ---
 
