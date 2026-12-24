@@ -112,6 +112,26 @@ fn hash_cache_salt(salt: Option<&str>) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
+#[inline]
+fn resolve_cache_salt_hash(cache_salt: Option<&str>, prompt_cache_key: Option<&str>) -> u64 {
+    match (
+        cache_salt.filter(|v| !v.is_empty()),
+        prompt_cache_key.filter(|v| !v.is_empty()),
+    ) {
+        (None, None) => 0u64,
+        (Some(s), None) => hash_cache_salt(Some(s)),
+        (None, Some(k)) => hash_cache_salt(Some(k)),
+        (Some(s), Some(k)) => {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &b in s.as_bytes().iter().chain([0xffu8].iter()).chain(k.as_bytes().iter()) {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            if h == 0 { 1 } else { h }
+        }
+    }
+}
+
 impl GenParams {
     #[inline]
     fn cache_tag(&self) -> u64 {
@@ -2758,7 +2778,7 @@ fn spawn_scheduler_thread(
                             for (bi, s) in decoding.iter_mut().enumerate() {
                                 let mut d = all_d[bi * k_batch..(bi + 1) * k_batch].to_vec();
                                 s.spec_mem_hit = None;
-                                if !s.has_images {
+                                if !s.has_images && unsafe { crate::ffi::mz_get_deterministic_w2() == 0 } {
                                     let p0 = if s.spec_policy.risk[0] >= 2.0 {
                                         s.spec_policy.success[0] / s.spec_policy.risk[0]
                                     } else {
@@ -3109,7 +3129,7 @@ fn spawn_scheduler_thread(
                                 }
                                 let mut d = next_drafts[ai * k_next..(ai + 1) * k_next].to_vec();
                                 decoding[bi].spec_mem_hit = None;
-                                if !decoding[bi].has_images {
+                                if !decoding[bi].has_images && unsafe { crate::ffi::mz_get_deterministic_w2() == 0 } {
                                     let p0 = if decoding[bi].spec_policy.risk[0] >= 2.0 {
                                         decoding[bi].spec_policy.success[0] / decoding[bi].spec_policy.risk[0]
                                     } else {
@@ -3754,6 +3774,8 @@ struct ChatCompletionReq {
     lora_scale: Option<f32>,
     #[serde(default)]
     cache_salt: Option<String>,
+    #[serde(default)]
+    prompt_cache_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3781,6 +3803,8 @@ struct RawCompletionReq {
     add_special_tokens: Option<bool>,
     #[serde(default)]
     cache_salt: Option<String>,
+    #[serde(default)]
+    prompt_cache_key: Option<String>,
     #[serde(default)]
     echo: Option<bool>,
     #[serde(default)]
@@ -3838,6 +3862,10 @@ struct AnthropicReq {
     lora: Option<Value>,
     #[serde(default)]
     lora_scale: Option<f32>,
+    #[serde(default)]
+    cache_salt: Option<String>,
+    #[serde(default)]
+    prompt_cache_key: Option<String>,
 }
 
 /// Apply OpenAI / Anthropic `tool_choice` semantics cleanly:
@@ -4911,7 +4939,7 @@ async fn chat_completions_handler(
         lora_mode,
         lora_scale_q8,
         lora_epoch,
-        cache_salt_hash: hash_cache_salt(req.cache_salt.as_deref()),
+        cache_salt_hash: resolve_cache_salt_hash(req.cache_salt.as_deref(), req.prompt_cache_key.as_deref()),
     };
 
     let grammar_matcher = if let Some(ref rf) = req.response_format {
@@ -5581,7 +5609,7 @@ async fn completions_handler(
         lora_mode,
         lora_scale_q8,
         lora_epoch,
-        cache_salt_hash: hash_cache_salt(req.cache_salt.as_deref()),
+        cache_salt_hash: resolve_cache_salt_hash(req.cache_salt.as_deref(), req.prompt_cache_key.as_deref()),
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -5866,7 +5894,7 @@ async fn anthropic_messages_handler(
         lora_mode,
         lora_scale_q8,
         lora_epoch,
-        cache_salt_hash: 0,
+        cache_salt_hash: resolve_cache_salt_hash(req.cache_salt.as_deref(), req.prompt_cache_key.as_deref()),
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -6299,6 +6327,10 @@ struct StateSnapshotReq {
     thinking: Option<bool>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    cache_salt: Option<String>,
+    #[serde(default)]
+    prompt_cache_key: Option<String>,
 }
 
 async fn state_snapshot_handler(
@@ -6376,7 +6408,7 @@ async fn state_snapshot_handler(
         lora_mode,
         lora_scale_q8,
         lora_epoch,
-        cache_salt_hash: 0,
+        cache_salt_hash: resolve_cache_salt_hash(req.cache_salt.as_deref(), req.prompt_cache_key.as_deref()),
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     if st.req_tx.send(SchedulerMsg::Infer(PendingRequest {
@@ -6893,6 +6925,18 @@ mod tests {
             dt_serial / dt_par.max(0.001)
         );
         assert_eq!(serial, parallel, "Parallel BPE must be 100% bit-exact with serial BPE!");
+
+        // Whitespace / tab / blank-line torture test (>= 32 KiB) must match serial HF BPE 100%
+        let mut ws = String::with_capacity(48_000);
+        for i in 0..160usize {
+            ws.push_str(&" ".repeat(120));
+            ws.push_str(&"\t".repeat(48));
+            ws.push_str(&"\n".repeat(12));
+            ws.push_str(&format!("    def fn_{}():\n\t\treturn \"ok_{}\"\n", i, i));
+        }
+        let ws_serial: Vec<i32> = tok.encode(ws.as_str(), false).unwrap().get_ids().iter().map(|&x| x as i32).collect();
+        let ws_parallel = encode_text_parallel(&tok, &ws).unwrap();
+        assert_eq!(ws_serial, ws_parallel, "Parallel BPE must be bit-exact on long whitespace/tab runs!");
     }
 
     #[test]
@@ -7034,5 +7078,24 @@ mod tests {
         assert!(validate_requested_max_tokens(Some(0), "max_tokens", lim).is_err());
         assert!(validate_requested_max_tokens(Some(200_001), "max_tokens", lim).is_err());
         assert!(validate_requested_max_tokens(Some(999_999), "max_tokens", lim).is_err());
+    }
+
+    #[test]
+    fn test_cache_salt_and_prompt_cache_key_isolation() {
+        assert_eq!(resolve_cache_salt_hash(None, None), 0);
+        assert_eq!(resolve_cache_salt_hash(Some(""), Some("")), 0);
+        let h_salt = resolve_cache_salt_hash(Some("tenant-a"), None);
+        let h_key = resolve_cache_salt_hash(None, Some("tenant-a"));
+        let h_key_b = resolve_cache_salt_hash(None, Some("tenant-b"));
+        let h_both = resolve_cache_salt_hash(Some("tenant-a"), Some("session-1"));
+        assert_ne!(h_salt, 0);
+        assert_eq!(h_salt, h_key);
+        assert_ne!(h_key, h_key_b);
+        assert_ne!(h_both, h_salt);
+        let mk_req: ChatCompletionReq = serde_json::from_value(json!({
+            "messages": [],
+            "prompt_cache_key": "tenant-xyz"
+        })).unwrap();
+        assert_eq!(mk_req.prompt_cache_key.as_deref(), Some("tenant-xyz"));
     }
 }

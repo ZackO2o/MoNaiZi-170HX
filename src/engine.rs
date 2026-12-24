@@ -5111,7 +5111,7 @@ fn run_gpu_forward_step(
     copy_stream: CudaStream,
     eng_l1_ev: CudaEvent,
     eng_l14_ev: CudaEvent,
-    graphs: &mut HashMap<(i32, bool, bool, u8, HeadMode, bool), (CudaGraphExec, u64)>,
+    graphs: &mut HashMap<(i32, bool, bool, u8, HeadMode, bool, bool), (CudaGraphExec, u64)>,
     graph_clock: &mut u64,
     inp: &StepInput,
     out_logits_shard: &mut [f32],
@@ -5294,7 +5294,8 @@ fn run_gpu_forward_step(
             } else {
                 2
             };
-            let key = (m, inp.use_engram, inp.exact_fp8_act, ctx_bucket, inp.head_mode, inp.has_lora_rows);
+            let det_w2 = mz_get_deterministic_w2() != 0;
+            let key = (m, inp.use_engram, inp.exact_fp8_act, ctx_bucket, inp.head_mode, inp.has_lora_rows, det_w2);
             *graph_clock += 1;
             let now_tick = *graph_clock;
             let is_canon_m = matches!(m, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 12 | 16 | 24 | 32 | 48 | 64 | 96 | 128 | 192);
@@ -5660,7 +5661,7 @@ fn run_gpu_dspark_draft(
     side_stream: CudaStream,
     ev_fork: CudaEvent,
     ev_join: CudaEvent,
-    dspark_graphs: &mut HashMap<(i32, i32, i32, bool), (CudaGraphExec, u64)>,
+    dspark_graphs: &mut HashMap<(i32, i32, i32, bool, bool), (CudaGraphExec, u64)>,
     graph_clock: &mut u64,
     inp: &DraftDsparkInput,
     out_draft: &mut [i32],
@@ -5736,7 +5737,8 @@ fn run_gpu_dspark_draft(
         );
 
         if inp.use_cuda_graph && m_d <= MAX_HEAD_ROWS {
-            let key = (b, inp.blk, inp.k, inp.exact_fp8_act);
+            let det_w2 = mz_get_deterministic_w2() != 0;
+            let key = (b, inp.blk, inp.k, inp.exact_fp8_act, det_w2);
             *graph_clock += 1;
             let now_tick = *graph_clock;
             let is_canon_b = matches!(b, 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 24 | 32);
@@ -6057,8 +6059,8 @@ impl MoNaiZiEngine {
                         cuda_check(cudaStreamSynchronize(stream), "warmup_modules_sync");
                     }
 
-                    let mut graphs: HashMap<(i32, bool, bool, u8, HeadMode, bool), (CudaGraphExec, u64)> = HashMap::new();
-                    let mut dspark_graphs: HashMap<(i32, i32, i32, bool), (CudaGraphExec, u64)> = HashMap::new();
+                    let mut graphs: HashMap<(i32, bool, bool, u8, HeadMode, bool, bool), (CudaGraphExec, u64)> = HashMap::new();
+                    let mut dspark_graphs: HashMap<(i32, i32, i32, bool, bool), (CudaGraphExec, u64)> = HashMap::new();
                     let mut graph_clock: u64 = 0;
 
                     let mut free_b: usize = 0;

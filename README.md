@@ -20,12 +20,12 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v1.1.0-10B981?style=flat-square" alt="Release v1.1.0" />
+  <img src="https://img.shields.io/badge/Release-v1.1.1-10B981?style=flat-square" alt="Release v1.1.1" />
   <img src="https://img.shields.io/badge/Stack-100%25%20Rust%20%2B%20CUDA%20sm__80-06B6D4?style=flat-square" alt="Rust + CUDA sm_80" />
   <img src="https://img.shields.io/badge/Python-0%20Files-0F172A?style=flat-square" alt="Zero Python" />
   <img src="https://img.shields.io/badge/Precision-100%25%20Pure%20Lossless%20(NLL%200.55536)-22C55E?style=flat-square" alt="Pure Lossless" />
   <img src="https://img.shields.io/badge/Hardware-4x%20CMP%20170HX%20(304%20GiB%20HBM2e)-0EA5E9?style=flat-square" alt="4x CMP 170HX" />
-  <img src="https://img.shields.io/badge/Unit%20Tests-36%2F36%20Pass-10B981?style=flat-square" alt="36/36 Tests" />
+  <img src="https://img.shields.io/badge/Unit%20Tests-37%2F37%20Pass-10B981?style=flat-square" alt="37/37 Tests" />
   <img src="https://img.shields.io/badge/License-MITNC--1.0-3B82F6?style=flat-square" alt="MIT + NO CLAUDE License (MITNC-1.0)" />
 </p>
 
@@ -137,7 +137,7 @@ cd /root/MoNaiZi
 
 export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
 cargo build --release
-cargo test --release   # Expect: 36 passed; 0 failed
+cargo test --release   # Expect: 37 passed; 0 failed
 ```
 
 ### Step 3 — Install Production Systemd Units
@@ -212,6 +212,7 @@ curl -s http://127.0.0.1:8100/v1/chat/completions \
 | `MONAIZI_MAX_CUDA_GRAPHS` | `12` (`SP4`+LoRA) | Rank-invariant 40L CUDA Graph LRU slot cap (`2..32`); defaults to `12` with SP4+LoRA / `14` base |
 | `MONAIZI_MAX_THINKING_BUDGET` | `16384` | Hard safety ceiling on per-request thinking tokens |
 | `MONAIZI_MAX_OUTPUT_TOKENS` | `200000` | Maximum allowed `max_tokens` / `max_completion_tokens` (requests exceeding this return HTTP `400`) |
+| `MONAIZI_DETERMINISTIC_W2` | `0` | `0` = max throughput (`atomicAdd` W2 MoE); `1` = strict bit-exact deterministic W2 + CUDA Graphs (also live-toggleable via `/debug/diag?deterministic=1`) |
 | `MONAIZI_LOOP_GUARD` | `1` | Automatic repetition/overthinking loop protection |
 | `MONAIZI_SNAPSHOT_DIR` | `/var/lib/monaizi/snapshots` | Persistent BLAKE3-verified NVMe CoW KV snapshot directory |
 | `MONAIZI_LORA_DIR` | `/var/lib/monaizi/loras` | Allowed root directory for zero-restart `/v1/lora/load` hot-swapping |
@@ -224,7 +225,7 @@ curl -s http://127.0.0.1:8100/v1/chat/completions \
 | :--- | :--- | :--- |
 | `GET` | `/health` | Readiness, GPU/VRAM/KV telemetry, `engram_ddr4_warm`, `watchdog` counters |
 | `GET` | `/v1/models` | Lists served models (`DeepSeek-V4.1-Flash-1214-170HX`, optional `-Uncensored`) & capabilities |
-| `POST` | `/v1/chat/completions` | OpenAI Chat, SSE streaming, Vision (`image_url`), DSML Tool Calling, Strict JSON Schema (`llguidance`), `reasoning_effort` (`off`/`none`/`low`/`medium`/`high`/`xhigh`/`max`), `lora`/`lora_scale`, `state_id` |
+| `POST` | `/v1/chat/completions` | OpenAI Chat, SSE streaming, Vision (`image_url`), DSML Tool Calling, Strict JSON Schema (`llguidance`), `reasoning_effort` (`off`/`none`/`low`/`medium`/`high`/`xhigh`/`max`), `lora`/`lora_scale`, `cache_salt`/`prompt_cache_key`, `state_id` |
 | `POST` | `/v1/completions` | Raw text completions, echo logprobs (`SparkModelBench` fidelity compatible), SSE streaming |
 | `POST` | `/v1/messages` · `/v1/messages/count_tokens` | Anthropic Messages API (thinking blocks, tools, vision, SSE streaming) |
 | `GET` / `POST` | `/v1/lora/list` · `/v1/lora/load` · `/v1/lora/unload` | Zero-restart PEFT `safetensors` LoRA inspection & live hot-swap (`~156 ms`) |

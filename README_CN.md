@@ -20,12 +20,12 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v1.1.0-10B981?style=flat-square" alt="Release v1.1.0" />
+  <img src="https://img.shields.io/badge/Release-v1.1.1-10B981?style=flat-square" alt="Release v1.1.1" />
   <img src="https://img.shields.io/badge/Stack-100%25%20Rust%20%2B%20CUDA%20sm__80-06B6D4?style=flat-square" alt="Rust + CUDA sm_80" />
   <img src="https://img.shields.io/badge/Python-0%20Files-0F172A?style=flat-square" alt="零 Python" />
   <img src="https://img.shields.io/badge/Precision-100%25%20纯无损%20(NLL%200.55536)-22C55E?style=flat-square" alt="纯无损精度" />
   <img src="https://img.shields.io/badge/Hardware-4x%20CMP%20170HX%20(304%20GiB%20HBM2e)-0EA5E9?style=flat-square" alt="4x CMP 170HX" />
-  <img src="https://img.shields.io/badge/Unit%20Tests-36%2F36%20Pass-10B981?style=flat-square" alt="36/36 单元测试" />
+  <img src="https://img.shields.io/badge/Unit%20Tests-37%2F37%20Pass-10B981?style=flat-square" alt="37/37 单元测试" />
   <img src="https://img.shields.io/badge/License-MITNC--1.0-3B82F6?style=flat-square" alt="MIT + NO CLAUDE License (MITNC-1.0)" />
 </p>
 
@@ -137,7 +137,7 @@ cd /root/MoNaiZi
 
 export PATH=/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH
 cargo build --release
-cargo test --release   # 预期输出：36 passed; 0 failed
+cargo test --release   # 预期输出：37 passed; 0 failed
 ```
 
 ### 第 3 步 — 安装并启动 Systemd 硬件调优与推理服务
@@ -212,6 +212,7 @@ curl -s http://127.0.0.1:8100/v1/chat/completions \
 | `MONAIZI_MAX_CUDA_GRAPHS` | `12`（`SP4`+LoRA） | 四卡一致的 40L CUDA Graph LRU 缓存槽数上限（`2..32`）；SP4+LoRA 默认 `12`，纯基座默认 `14` |
 | `MONAIZI_MAX_THINKING_BUDGET` | `16384` | 单次请求思考 Token 硬上限保护 |
 | `MONAIZI_MAX_OUTPUT_TOKENS` | `200000` | 单次请求 `max_tokens` / `max_completion_tokens` 上限校验（越界直接返回 HTTP `400`） |
+| `MONAIZI_DETERMINISTIC_W2` | `0` | `0` = 极致吞吐（并行 `atomicAdd` W2 归约）；`1` = 严格确定性 W2 与独立确定性 CUDA Graph（亦支持 `/debug/diag?deterministic=1` 热切） |
 | `MONAIZI_LOOP_GUARD` | `1` | 复读 / 雷霆大思考循环自动检测与熔断保护 |
 | `MONAIZI_SNAPSHOT_DIR` | `/var/lib/monaizi/snapshots` | BLAKE3 校验 NVMe CoW KV 快照存储目录 |
 | `MONAIZI_LORA_DIR` | `/var/lib/monaizi/loras` | `/v1/lora/load` 零重启热插拔允许加载的根目录 |
@@ -224,7 +225,7 @@ curl -s http://127.0.0.1:8100/v1/chat/completions \
 | :--- | :--- | :--- |
 | `GET` | `/health` | 就绪探针、四卡/KV 实时遥测、`engram_ddr4_warm` 与 `watchdog` 计数 |
 | `GET` | `/v1/models` | 返回已加载模型列表（`DeepSeek-V4.1-Flash-1214-170HX` 及可选 `-Uncensored`）与参数能力 |
-| `POST` | `/v1/chat/completions` | OpenAI 对话、SSE 流式、多模态视觉（`image_url`）、DSML 工具调用、严格 JSON Schema（`llguidance`）、`reasoning_effort`（含 `xhigh`）、`lora`/`lora_scale`、`state_id` |
+| `POST` | `/v1/chat/completions` | OpenAI 对话、SSE 流式、多模态视觉（`image_url`）、DSML 工具调用、严格 JSON Schema（`llguidance`）、`reasoning_effort`（含 `xhigh`）、`lora`/`lora_scale`、`cache_salt`/`prompt_cache_key`、`state_id` |
 | `POST` | `/v1/completions` | 原始文本补全、支持 `echo` + `logprobs`（兼容 `SparkModelBench` 精度评测）、SSE 流式 |
 | `POST` | `/v1/messages` · `/v1/messages/count_tokens` | Anthropic Messages 协议（思考块、工具调用、视觉、SSE 流式与 Token 计数） |
 | `GET` / `POST` | `/v1/lora/list` · `/v1/lora/load` · `/v1/lora/unload` | 零重启 PEFT `safetensors` LoRA 查看、热加载（约 `156 ms`）与即时卸载 |

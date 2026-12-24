@@ -1,6 +1,6 @@
 [package]
 name = "monaizi"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "MoNaiZi — Dedicated Rust + CUDA sm_80 Inference Engine for 4x Modded GA100 CMP 170HX (5:4:5:5)"
 
