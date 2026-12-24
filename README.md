@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="README_CN.md"><strong>简体中文</strong></a> ·
-  <a href="README_A100_A800.md"><strong>4× A100 / A800 80GB Guide</strong></a> ·
+  <a href="README_A100_A800.md"><strong>4× A100 / A800 80GB Guide</strong></a> (<a href="README_A100_A800_CN.md">中文</a>) ·
   <a href="#benchmark-results">Benchmarks</a> ·
   <a href="#hardware-drivers--kernel-requirements">Hardware &amp; Drivers</a> ·
   <a href="#step-by-step-deployment">Deployment</a> ·
@@ -33,7 +33,7 @@
 ---
 
 > **4× NVIDIA A100 / A800 80GB (`a100-a800` Branch)**: This branch integrates all 5 symmetric 4×80GB TP4, NV8-First TwoShot, Async-L14 Engram, CUDA Graph padding, and L2-streaming MXFP4 MoE optimizations (while staying 100% compatible with 4× CMP 170HX).
-> See **[README_A100_A800.md](README_A100_A800.md)** and [`deploy/monaizi-a100-a800.service`](deploy/monaizi-a100-a800.service) for A100/A800 build, deployment, and verified benchmarks.
+> See **[README_A100_A800.md](README_A100_A800.md)** ([中文版](README_A100_A800_CN.md)) and [`deploy/monaizi-a100-a800.service`](deploy/monaizi-a100-a800.service) for A100/A800 build, deployment, and verified benchmarks.
 
 <p align="center">
   <img src="assets/benchmark_overview.png" alt="MoNaiZi 1.1.0 Real-Silicon Benchmark Overview" width="100%" />

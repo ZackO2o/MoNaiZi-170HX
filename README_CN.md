@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="README.md"><strong>English</strong></a> ·
-  <a href="README_A100_A800.md"><strong>4× A100 / A800 80GB 部署指南</strong></a> ·
+  <a href="README_A100_A800_CN.md"><strong>4× A100 / A800 80GB 部署指南</strong></a> (<a href="README_A100_A800.md">English</a>) ·
   <a href="#真机实测性能数据">性能数据</a> ·
   <a href="#硬件驱动与内核环境要求">硬件与驱动</a> ·
   <a href="#一步到位部署指南">部署指南</a> ·
@@ -33,7 +33,7 @@
 ---
 
 > **4× NVIDIA A100 / A800 80GB（`a100-a800` 分支）**：本分支集成对称 4×80GB TP4、NV8-First TwoShot、Async-L14 Engram、CUDA Graph Batch Padding 与 L2 流式 MXFP4 MoE 等全部 5 项优化（同时保持 4× CMP 170HX 100% 向后兼容）。
-> A100/A800 80GB 硬件说明、部署模板与真机实测数据请参阅 **[README_A100_A800.md](README_A100_A800.md)** 与 [`deploy/monaizi-a100-a800.service`](deploy/monaizi-a100-a800.service)。
+> A100/A800 80GB 硬件说明、部署模板与真机实测数据请参阅 **[README_A100_A800_CN.md](README_A100_A800_CN.md)**（[English](README_A100_A800.md)）与 [`deploy/monaizi-a100-a800.service`](deploy/monaizi-a100-a800.service)。
 
 <p align="center">
   <img src="assets/benchmark_overview.png" alt="MoNaiZi 1.1.0 四卡 170HX 真机实测性能总览" width="100%" />
