@@ -117,6 +117,8 @@ int mz_p2p_embed_colshard_allgather_bf16(
 );
 
 // --- FP8 E4M3 + UE8M0 Block-[32,32] Tiled 1x-HBM lop3 Tensor Core Ops ----
+void mz_set_fp8_decode_opt(int enabled);
+int mz_get_fp8_decode_opt(void);
 int mz_fp8_linear_bf16(
     cublasHandle_t cublas,
     const void* x_bf16,

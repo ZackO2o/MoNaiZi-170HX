@@ -6,6 +6,8 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <atomic>
 #include <mutex>
 
 using namespace monaizi;
@@ -304,8 +306,17 @@ __device__ __forceinline__ void mma_bf16(float* c, uint32_t a0, uint32_t a1, uin
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+__device__ __forceinline__ uint64_t make_fp8_evict_policy() {
+    uint64_t pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
+    return pol;
+}
 __device__ __forceinline__ void cp16(uint32_t dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src) : "memory");
+}
+__device__ __forceinline__ void cp16_evict_pol(uint32_t dst, const void* src, uint64_t pol) {
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                 :: "r"(dst), "l"(src), "l"(pol) : "memory");
 }
 __device__ __forceinline__ void cp16z(uint32_t dst, const void* src, int n) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(n) : "memory");
@@ -1267,6 +1278,7 @@ fp8_v5_wide_gemm_kernel(
     const uint8_t* s_ptr = is_w1 ? S1 : S2;
     const uint4* l_pw = w_ptr + (static_cast<size_t>(valid_nt ? loc_nt : 0) * KG + u0) * 64 + lane;
     const uint8_t* s_row = s_ptr + static_cast<size_t>(valid_nt ? loc_nt : 0) * KG;
+    const uint64_t ev_pol = make_fp8_evict_policy();
     int l_kg = u0;
 
     auto issue = [&](const int slot) {
@@ -1275,8 +1287,8 @@ fp8_v5_wide_gemm_kernel(
             #pragma unroll
             for (int gi = 0; gi < GPU; ++gi) {
                 if (valid_nt && (l_kg + gi < u1)) {
-                    cp16(st + d_w0 + gi * 1024, l_pw + gi * 64);
-                    cp16(st + d_w1 + gi * 1024, l_pw + gi * 64 + 32);
+                    cp16_evict_pol(st + d_w0 + gi * 1024, l_pw + gi * 64, ev_pol);
+                    cp16_evict_pol(st + d_w1 + gi * 1024, l_pw + gi * 64 + 32, ev_pol);
                 }
             }
             #pragma unroll
@@ -1711,6 +1723,7 @@ fp8_v5_wide_grouped_wo_a_kernel(
     const size_t base_tile = (static_cast<size_t>(grp) * NT + (valid_nt ? nt : 0)) * KG;
     const uint4* l_pw = W_tile + (base_tile + u0) * 64 + lane;
     const uint8_t* s_row = S_tile + base_tile;
+    const uint64_t ev_pol = make_fp8_evict_policy();
     int l_kg = u0;
 
     auto issue = [&](const int slot) {
@@ -1719,8 +1732,8 @@ fp8_v5_wide_grouped_wo_a_kernel(
             #pragma unroll
             for (int gi = 0; gi < GPU; ++gi) {
                 if (valid_nt && (l_kg + gi < u1)) {
-                    cp16(st + d_w0 + gi * 1024, l_pw + gi * 64);
-                    cp16(st + d_w1 + gi * 1024, l_pw + gi * 64 + 32);
+                    cp16_evict_pol(st + d_w0 + gi * 1024, l_pw + gi * 64, ev_pol);
+                    cp16_evict_pol(st + d_w1 + gi * 1024, l_pw + gi * 64 + 32, ev_pol);
                 }
             }
             #pragma unroll
@@ -2034,6 +2047,45 @@ fp8_v12_regx_m8_dual_splitk_kernel(
 // ============================================================================
 // 7. Dispatch Helpers (Zero-Barrier M<=16, Wide 1x-HBM M=17..192, cuBLAS M>192)
 // ============================================================================
+static std::atomic<int> g_fp8_decode_opt{-1};
+
+static int get_fp8_decode_opt_cached() {
+    int v = g_fp8_decode_opt.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* env = getenv("MONAIZI_FP8_DECODE_OPT");
+        v = (env && env[0] == '0') ? 0 : 1;
+        g_fp8_decode_opt.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+// Critical-SM K-work heuristic for Wide Split-K FP8 (M=33..192, TB=6 4-CTA/SM):
+// Picks S in [1..max_s] minimizing critical-path SM K-groups + reduce overhead while
+// avoiding wave spillover (e.g. 128 CTAs spilling over 108 SMs at M=48 qkv_a / M=96 wo_a)
+// and splitting unbalanced tail waves (e.g. 120 CTAs at M=128 wo_b -> S=2/3).
+static inline int choose_fp8_wide_splitk(int base_ctas, int KG, int max_s, int sms) {
+    if (max_s <= 1 || base_ctas <= 0 || KG <= 1) return 1;
+    // Short-K projections (e.g. wo_b K=1024, KG=32) with >=80 base CTAs lose more to the
+    // Split-K partial write + reduce launch than they gain from splitting K -> keep S=1 (0.00e0).
+    if (KG <= 32 && base_ctas >= 80) return 1;
+    int best_s = 1;
+    float best_cost = 1e9f;
+    for (int s = 1; s <= max_s; ++s) {
+        const int ctas = s * base_ctas;
+        if (s > 1 && ctas > 4 * sms) break;
+        const int waves = (ctas + sms - 1) / sms;
+        const float kg_per_cta = static_cast<float>((KG + s - 1) / s);
+        const float occ_bonus = (ctas >= sms * 2 - (sms / 4)) ? 0.85f : 1.0f;
+        const float red_pen = (s > 1) ? (3.5f + 1.5f * static_cast<float>(s)) : 0.0f;
+        const float cost = static_cast<float>(waves) * kg_per_cta * occ_bonus + red_pen;
+        if (cost < best_cost) {
+            best_cost = cost;
+            best_s = s;
+        }
+    }
+    return best_s;
+}
+
 template <bool OUT_F32, bool ACCUM_F32, bool DUAL>
 static inline void launch_v5_fp8(
     const __nv_bfloat16* x,
@@ -2046,6 +2098,7 @@ static inline void launch_v5_fp8(
     const int N_TOT = n1 + (DUAL ? n2 : 0);
     const int NT = N_TOT >> 5;
     const int KG = K >> 5;
+    const bool s5_opt = (get_fp8_decode_opt_cached() != 0);
 
     if (M <= 32) {
         if (M <= 8) {
@@ -2100,8 +2153,24 @@ static inline void launch_v5_fp8(
                 fp8_v12_regx_tb_kernel<2, 4, OUT_F32, ACCUM_F32, DUAL><<<NT, 128, SMEM, stream>>>(x, w1, s1, n1, w2, s2, n2, y1, y2, M, K);
             }
         } else if (M <= 24) {
-            // Direct-Register-X TB=3 Zero-X-SMEM Zero-Sentinel!
-            if (NT <= 80) {
+            // Stage 5: for small-NT projections (e.g. qkv_a NT=64 < 108 SMs), use Wide Split-K TB=3
+            // so all SMs saturate instead of leaving 41% idle (eliminates M=24 slower-than-M=48 cliff!).
+            if (s5_opt && NT <= 64 && KG >= 32 && part_wide != nullptr) {
+                constexpr int TB = 3, W = 4, ST = 3, GPU = 1;
+                constexpr int SMEM = ST * (W * 64 * GPU + 32 * TB * GPU) * 16; // 16.9 KB
+                const int ny = (NT + W - 1) / W;
+                const int max_s_mem = max(1, static_cast<int>(33554432ULL / (static_cast<size_t>(M) * N_TOT * 4ULL)));
+                const int S = max(1, min(min(KG, max_s_mem), min(12, (2 * sms) / max(1, ny))));
+                fp8_v5_wide_gemm_kernel<3, 4, 3, 1, OUT_F32, ACCUM_F32, DUAL><<<dim3(S, ny), 128, SMEM, stream>>>(
+                    x, w1, s1, n1, w2, s2, n2, y1, y2, part_wide, M, K, S, 1, 24
+                );
+                if (S > 1) {
+                    const size_t per = static_cast<size_t>(M) * (N_TOT >> 2);
+                    fp8_v5_wide_reduce_kernel<OUT_F32, ACCUM_F32, DUAL><<<(per + 255) / 256, 256, 0, stream>>>(
+                        reinterpret_cast<const float4*>(part_wide), y1, n1, y2, n2, M, S
+                    );
+                }
+            } else if (NT <= 80) {
                 constexpr int SMEM = 8 * 24 * 36 * 4; // 27.6 KB (>= 24.6 KB)
                 fp8_v12_regx_tb_kernel<3, 8, OUT_F32, ACCUM_F32, DUAL><<<NT, 256, SMEM, stream>>>(x, w1, s1, n1, w2, s2, n2, y1, y2, M, K);
             } else {
@@ -2109,8 +2178,22 @@ static inline void launch_v5_fp8(
                 fp8_v12_regx_tb_kernel<3, 4, OUT_F32, ACCUM_F32, DUAL><<<NT, 128, SMEM, stream>>>(x, w1, s1, n1, w2, s2, n2, y1, y2, M, K);
             }
         } else {
-            // Direct-Register-X TB=4 Zero-X-SMEM Zero-Sentinel!
-            if (NT <= 80) {
+            if (s5_opt && NT <= 64 && KG >= 32 && part_wide != nullptr) {
+                constexpr int TB = 4, W = 4, ST = 3, GPU = 1;
+                constexpr int SMEM = ST * (W * 64 * GPU + 32 * TB * GPU) * 16; // 18.4 KB
+                const int ny = (NT + W - 1) / W;
+                const int max_s_mem = max(1, static_cast<int>(33554432ULL / (static_cast<size_t>(M) * N_TOT * 4ULL)));
+                const int S = max(1, min(min(KG, max_s_mem), min(12, (2 * sms) / max(1, ny))));
+                fp8_v5_wide_gemm_kernel<4, 4, 3, 1, OUT_F32, ACCUM_F32, DUAL><<<dim3(S, ny), 128, SMEM, stream>>>(
+                    x, w1, s1, n1, w2, s2, n2, y1, y2, part_wide, M, K, S, 1, 32
+                );
+                if (S > 1) {
+                    const size_t per = static_cast<size_t>(M) * (N_TOT >> 2);
+                    fp8_v5_wide_reduce_kernel<OUT_F32, ACCUM_F32, DUAL><<<(per + 255) / 256, 256, 0, stream>>>(
+                        reinterpret_cast<const float4*>(part_wide), y1, n1, y2, n2, M, S
+                    );
+                }
+            } else if (NT <= 80) {
                 constexpr int SMEM = 8 * 32 * 36 * 4; // 36.8 KB (>= 24.6 KB)
                 fp8_v12_regx_tb_kernel<4, 8, OUT_F32, ACCUM_F32, DUAL><<<NT, 256, SMEM, stream>>>(x, w1, s1, n1, w2, s2, n2, y1, y2, M, K);
             } else {
@@ -2123,7 +2206,7 @@ static inline void launch_v5_fp8(
 
     // Zero-Spill Wide Split-K (M = 33..192):
     //   Uses TB=6 (BM=48, 117 regs, ZERO register spills, 4 CTAs/SM!) everywhere (killed TB=12's 580 B spills!)
-    //   Floor-aligned S = sms / base_ctas -> ZERO 108-SM wave-tail cliffs!
+    //   Stage 5: targets 2*sms CTAs when part_wide <= 32 MiB so qkv_a (base_ctas=64) saturates 108 SMs!
     {
         constexpr int TB = 6, W = 4, ST = 3, GPU = 1, BM = TB * 8;
         constexpr int SMEM = ST * (W * 64 * GPU + 32 * TB * GPU) * 16; // 21.5 KB
@@ -2131,7 +2214,14 @@ static inline void launch_v5_fp8(
         const int CR = (((M + NCH - 1) / NCH) + 7) / 8 * 8;
         const int ny = (NT + W - 1) / W;
         const int base_ctas = NCH * ny;
-        int S = max(1, min(KG, min(8, sms / max(1, base_ctas))));
+        int S;
+        if (s5_opt && part_wide != nullptr) {
+            const int max_s_mem = max(1, static_cast<int>(33554432ULL / (static_cast<size_t>(M) * N_TOT * 4ULL)));
+            const int max_s = min(min(KG, max_s_mem), 8);
+            S = choose_fp8_wide_splitk(base_ctas, KG, max_s, sms);
+        } else {
+            S = max(1, min(KG, min(8, sms / max(1, base_ctas))));
+        }
         if (KG <= 20 && S > 2) S = 2;
         fp8_v5_wide_gemm_kernel<6, 4, 3, 1, OUT_F32, ACCUM_F32, DUAL><<<dim3(S * NCH, ny), 128, SMEM, stream>>>(
             x, w1, s1, n1, w2, s2, n2, y1, y2, part_wide, M, K, S, NCH, CR
@@ -2642,9 +2732,15 @@ static void init_fp8_smem_carveouts() {
     set100(reinterpret_cast<const void*>(fp8_v12_regx_tb_kernel<3, 8, false, false, true>));
     set100(reinterpret_cast<const void*>(fp8_v12_regx_tb_kernel<4, 4, false, false, false>));
     set100(reinterpret_cast<const void*>(fp8_v12_regx_tb_kernel<4, 8, false, false, true>));
+    set100(reinterpret_cast<const void*>(fp8_v5_wide_gemm_kernel<3, 4, 3, 1, false, false, false>));
+    set100(reinterpret_cast<const void*>(fp8_v5_wide_gemm_kernel<3, 4, 3, 1, false, false, true>));
+    set100(reinterpret_cast<const void*>(fp8_v5_wide_gemm_kernel<4, 4, 3, 1, false, false, false>));
+    set100(reinterpret_cast<const void*>(fp8_v5_wide_gemm_kernel<4, 4, 3, 1, false, false, true>));
     set100(reinterpret_cast<const void*>(fp8_v5_wide_gemm_kernel<6, 4, 3, 1, false, false, false>));
     set100(reinterpret_cast<const void*>(fp8_v5_wide_gemm_kernel<6, 4, 3, 1, false, false, true>));
     set100(reinterpret_cast<const void*>(fp8_v5_wide_gemm_kernel<6, 4, 3, 1, true, true, false>));
+    set100(reinterpret_cast<const void*>(fp8_v5_wide_grouped_wo_a_kernel<3, 4, 3, 1>));
+    set100(reinterpret_cast<const void*>(fp8_v5_wide_grouped_wo_a_kernel<4, 4, 3, 1>));
     set100(reinterpret_cast<const void*>(fp8_v5_wide_grouped_wo_a_kernel<6, 4, 3, 1>));
     set100(reinterpret_cast<const void*>(fp8_v10_wide_shared_w1w3_kernel<1, 3>));
     set100(reinterpret_cast<const void*>(fp8_v10_wide_shared_w1w3_kernel<2, 3>));
@@ -2660,6 +2756,14 @@ static void init_fp8_smem_carveouts() {
 }
 
 extern "C" {
+
+void mz_set_fp8_decode_opt(int enabled) {
+    g_fp8_decode_opt.store(enabled ? 1 : 0, std::memory_order_relaxed);
+}
+
+int mz_get_fp8_decode_opt(void) {
+    return get_fp8_decode_opt_cached();
+}
 
 int mz_repack_fp8_tile32(
     const uint8_t* w_raw, const uint8_t* s_raw,
@@ -2697,7 +2801,8 @@ int mz_fp8_linear_bf16(
     const int NT = N >> 5;
     const int KG = K >> 5;
 
-    if (M <= 128 || (out_f32 && M <= 192)) {
+    const int wide_max_m = (get_fp8_decode_opt_cached() != 0) ? 192 : 128;
+    if (M <= wide_max_m || (out_f32 && M <= 192)) {
         const int sms = get_current_device_sms();
         if (out_f32 && accum_f32) launch_v5_fp8<true, true, false>(x, wt, w_scale_tile, N, nullptr, nullptr, 0, y_out, nullptr, part_wide, part_sent, M, K, sms, stream);
         else if (out_f32)         launch_v5_fp8<true, false, false>(x, wt, w_scale_tile, N, nullptr, nullptr, 0, y_out, nullptr, part_wide, part_sent, M, K, sms, stream);
@@ -2917,7 +3022,8 @@ int mz_fp8_fused_qkv_bf16(
     cudaStream_t stream
 ) {
     if (M <= 0) return 0;
-    if (M <= 128) {
+    const int wide_max_m = (get_fp8_decode_opt_cached() != 0) ? 192 : 128;
+    if (M <= wide_max_m) {
         const __nv_bfloat16* x = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
         const uint4* w1 = reinterpret_cast<const uint4*>(wq_tile);
         const uint4* w2 = reinterpret_cast<const uint4*>(wkv_tile);
@@ -3146,7 +3252,23 @@ int mz_fp8_grouped_wo_a_bf16(
                 fp8_v12_regx_woa_tb_kernel<2, 4><<<GNT, 128, SMEM, stream>>>(x, wt, w_scale_tile, y, M, G, N, K);
             }
         } else if (M <= 24) {
-            if (GNT <= 80) {
+            if (get_fp8_decode_opt_cached() != 0 && GNT <= 64 && KG >= 32 && scratch_bf16 != nullptr) {
+                const int ny = G * ((NT + 3) / 4);
+                float* part = reinterpret_cast<float*>(scratch_bf16);
+                constexpr int TB = 3, W = 4, ST = 3, GPU = 1;
+                constexpr int SMEM = ST * (W * 64 * GPU + 32 * TB * GPU) * 16; // 16.9 KB
+                const int max_s_mem = max(1, static_cast<int>(33554432ULL / (static_cast<size_t>(M) * (G * N) * 4ULL)));
+                const int S = max(1, min(min(KG, max_s_mem), min(16, (2 * sms) / max(1, ny))));
+                fp8_v5_wide_grouped_wo_a_kernel<3, 4, 3, 1><<<dim3(S, ny), 128, SMEM, stream>>>(
+                    x, wt, w_scale_tile, y, part, M, G, N, K, S, 1, 24
+                );
+                if (S > 1) {
+                    const size_t per = static_cast<size_t>(M) * ((G * N) >> 2);
+                    fp8_v5_wide_reduce_kernel<false, false, false><<<(per + 255) / 256, 256, 0, stream>>>(
+                        reinterpret_cast<const float4*>(part), y, G * N, nullptr, 0, M, S
+                    );
+                }
+            } else if (GNT <= 80) {
                 constexpr int SMEM = 8 * 24 * 36 * 4; // 27.6 KB
                 fp8_v12_regx_woa_tb_kernel<3, 8><<<GNT, 256, SMEM, stream>>>(x, wt, w_scale_tile, y, M, G, N, K);
             } else {
@@ -3154,7 +3276,23 @@ int mz_fp8_grouped_wo_a_bf16(
                 fp8_v12_regx_woa_tb_kernel<3, 4><<<GNT, 128, SMEM, stream>>>(x, wt, w_scale_tile, y, M, G, N, K);
             }
         } else {
-            if (GNT <= 80) {
+            if (get_fp8_decode_opt_cached() != 0 && GNT <= 64 && KG >= 32 && scratch_bf16 != nullptr) {
+                const int ny = G * ((NT + 3) / 4);
+                float* part = reinterpret_cast<float*>(scratch_bf16);
+                constexpr int TB = 4, W = 4, ST = 3, GPU = 1;
+                constexpr int SMEM = ST * (W * 64 * GPU + 32 * TB * GPU) * 16; // 18.4 KB
+                const int max_s_mem = max(1, static_cast<int>(33554432ULL / (static_cast<size_t>(M) * (G * N) * 4ULL)));
+                const int S = max(1, min(min(KG, max_s_mem), min(16, (2 * sms) / max(1, ny))));
+                fp8_v5_wide_grouped_wo_a_kernel<4, 4, 3, 1><<<dim3(S, ny), 128, SMEM, stream>>>(
+                    x, wt, w_scale_tile, y, part, M, G, N, K, S, 1, 32
+                );
+                if (S > 1) {
+                    const size_t per = static_cast<size_t>(M) * ((G * N) >> 2);
+                    fp8_v5_wide_reduce_kernel<false, false, false><<<(per + 255) / 256, 256, 0, stream>>>(
+                        reinterpret_cast<const float4*>(part), y, G * N, nullptr, 0, M, S
+                    );
+                }
+            } else if (GNT <= 80) {
                 constexpr int SMEM = 8 * 32 * 36 * 4; // 36.8 KB
                 fp8_v12_regx_woa_tb_kernel<4, 8><<<GNT, 256, SMEM, stream>>>(x, wt, w_scale_tile, y, M, G, N, K);
             } else {
@@ -3173,7 +3311,15 @@ int mz_fp8_grouped_wo_a_bf16(
         constexpr int SMEM = ST * (W * 64 * GPU + 32 * TB * GPU) * 16; // 21.5 KB -> 4 CTAs/SM, 0 spills!
         const int NCH = (M + BM - 1) / BM;
         const int CR = (((M + NCH - 1) / NCH) + 7) / 8 * 8;
-        const int S = max(1, min(KG, min(8, sms / max(1, NCH * ny))));
+        const int base_ctas = NCH * ny;
+        int S;
+        if (get_fp8_decode_opt_cached() != 0) {
+            const int max_s_mem = max(1, static_cast<int>(33554432ULL / (static_cast<size_t>(M) * (G * N) * 4ULL)));
+            const int max_s = min(min(KG, max_s_mem), 8);
+            S = choose_fp8_wide_splitk(base_ctas, KG, max_s, sms);
+        } else {
+            S = max(1, min(KG, min(8, sms / max(1, base_ctas))));
+        }
         fp8_v5_wide_grouped_wo_a_kernel<6, 4, 3, 1><<<dim3(S * NCH, ny), 128, SMEM, stream>>>(
             x, wt, w_scale_tile, y, part, M, G, N, K, S, NCH, CR
         );

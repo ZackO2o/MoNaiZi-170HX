@@ -9812,3 +9812,240 @@ mod mxfp4_s3_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod fp8_stage5_tests {
+    use super::*;
+
+    fn f32_to_bf16_rne(x: f32) -> u16 {
+        let bits = x.to_bits();
+        if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+            return ((bits >> 16) | 0x0040) as u16;
+        }
+        let lsb = (bits >> 16) & 1;
+        (bits.wrapping_add(0x7FFFu32 + lsb) >> 16) as u16
+    }
+
+    fn bf16_to_f32(h: u16) -> f32 {
+        f32::from_bits((h as u32) << 16)
+    }
+
+    #[test]
+    fn test_fp8_decode_stage5_parity_and_bench() {
+        let mut n_dev: libc::c_int = 0;
+        if unsafe { cudaGetDeviceCount(&mut n_dev) } != 0 || n_dev < 1 {
+            return;
+        }
+        cuda_check(unsafe { cudaSetDevice(0) }, "fp8_s5 setDevice");
+        let mut free_b: usize = 0;
+        let mut tot_b: usize = 0;
+        if unsafe { cudaMemGetInfo(&mut free_b, &mut tot_b) } != 0
+            || free_b < 512 * 1024 * 1024
+        {
+            eprintln!("[Stage5 FP8 Test] Skipping: free VRAM < 512 MiB");
+            return;
+        }
+        cuda_check(unsafe { mz_init_luts_on_current_device() }, "fp8_s5 init_luts");
+
+        struct Fp8OptGuard(libc::c_int);
+        impl Drop for Fp8OptGuard {
+            fn drop(&mut self) {
+                unsafe { mz_set_fp8_decode_opt(self.0); }
+            }
+        }
+        let _guard = Fp8OptGuard(unsafe { mz_get_fp8_decode_opt() });
+
+        struct Fp8Bufs {
+            cublas: CublasHandle,
+            stream: CudaStream,
+            ev0: CudaEvent,
+            ev1: CudaEvent,
+            d_x: *mut c_void,
+            d_w_raw: *mut u8,
+            d_s_raw: *mut u8,
+            d_w1: *mut u8,
+            d_s1: *mut u8,
+            d_w2: *mut u8,
+            d_s2: *mut u8,
+            d_y1: *mut c_void,
+            d_y2: *mut c_void,
+            d_scratch: *mut c_void,
+            d_sync: *mut i32,
+            d_sent: *mut i32,
+        }
+        impl Drop for Fp8Bufs {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = cudaSetDevice(0);
+                    for p in [
+                        self.d_x, self.d_w_raw as *mut c_void, self.d_s_raw as *mut c_void,
+                        self.d_w1 as *mut c_void, self.d_s1 as *mut c_void,
+                        self.d_w2 as *mut c_void, self.d_s2 as *mut c_void,
+                        self.d_y1, self.d_y2, self.d_scratch,
+                        self.d_sync as *mut c_void, self.d_sent as *mut c_void,
+                    ] {
+                        if !p.is_null() { let _ = cudaFree(p); }
+                    }
+                    if !self.ev0.is_null() { let _ = cudaEventDestroy(self.ev0); }
+                    if !self.ev1.is_null() { let _ = cudaEventDestroy(self.ev1); }
+                    if !self.stream.is_null() { let _ = cudaStreamDestroy(self.stream); }
+                    if !self.cublas.is_null() { let _ = cublasDestroy_v2(self.cublas); }
+                }
+            }
+        }
+
+        let mut cublas: CublasHandle = std::ptr::null_mut();
+        let mut stream: CudaStream = std::ptr::null_mut();
+        let mut ev0: CudaEvent = std::ptr::null_mut();
+        let mut ev1: CudaEvent = std::ptr::null_mut();
+        cuda_check(unsafe { cublasCreate_v2(&mut cublas) }, "fp8 cublas");
+        cuda_check(unsafe { cudaStreamCreateWithFlags(&mut stream, CUDA_STREAM_NON_BLOCKING) }, "fp8 stream");
+        cuda_check(unsafe { cudaEventCreate(&mut ev0) }, "fp8 ev0");
+        cuda_check(unsafe { cudaEventCreate(&mut ev1) }, "fp8 ev1");
+
+        const MAX_M: usize = 192;
+        const MAX_K: usize = 8192;
+        const MAX_N: usize = 8192;
+        const MAX_W: usize = MAX_N * 4096; // 32 MiB max weight tensor (wq_b=12MiB, qkv_a=10MiB, wo_a=4MiB, wo_b=5MiB)
+        let b = Fp8Bufs {
+            cublas,
+            stream,
+            ev0,
+            ev1,
+            d_x: cuda_alloc::<u16>(MAX_M * MAX_K) as *mut c_void,
+            d_w_raw: cuda_alloc::<u8>(MAX_W),
+            d_s_raw: cuda_alloc::<u8>(MAX_W / 1024),
+            d_w1: cuda_alloc::<u8>(MAX_W),
+            d_s1: cuda_alloc::<u8>(MAX_W / 1024),
+            d_w2: cuda_alloc::<u8>(MAX_W / 4),
+            d_s2: cuda_alloc::<u8>(MAX_W / 4096),
+            d_y1: cuda_alloc_zeroed::<u16>(MAX_M * MAX_N) as *mut c_void,
+            d_y2: cuda_alloc_zeroed::<u16>(MAX_M * 1024) as *mut c_void,
+            d_scratch: cuda_alloc::<u8>(78 * 1024 * 1024) as *mut c_void,
+            d_sync: cuda_alloc_zeroed::<i32>(65536),
+            d_sent: cuda_alloc_filled_ff::<u32>(512 * 1024) as *mut i32,
+        };
+
+        // Deterministic bounded BF16 input X
+        let h_x: Vec<u16> = (0..MAX_M * MAX_K)
+            .map(|i| f32_to_bf16_rne((((i.wrapping_mul(37) ^ (i >> 5)) % 1001) as f32 - 500.0) * 0.0015))
+            .collect();
+        unsafe {
+            cuda_check(cudaMemcpy(b.d_x, h_x.as_ptr() as *const c_void, h_x.len() * 2, CUDA_MEMCPY_HOST_TO_DEVICE), "fp8 h2d x");
+        }
+
+        let fill_repack = |rows: usize, cols: usize, seed: u32, dw: *mut u8, ds: *mut u8| {
+            let wn = rows * cols;
+            let sn = (rows / 32) * (cols / 32);
+            // Valid non-NaN E4M3 bytes (avoid 0x7F/0xFF NaN; use 0x00..0x6F / 0x80..0xEF)
+            let mut hw = vec![0u8; wn];
+            for (i, byte) in hw.iter_mut().enumerate() {
+                let v = ((seed.wrapping_add((i as u32).wrapping_mul(1664525)) >> 16) & 0x7F) as u8;
+                let mag = v % 0x60;
+                let sgn = if (i ^ (seed as usize)) & 1 == 0 { 0u8 } else { 0x80u8 };
+                *byte = sgn | mag;
+            }
+            let mut hs = vec![0u8; sn];
+            for (i, byte) in hs.iter_mut().enumerate() {
+                *byte = 119u8 + (((seed.wrapping_add(i as u32)) % 5) as u8);
+            }
+            unsafe {
+                cuda_check(cudaMemcpy(b.d_w_raw as *mut c_void, hw.as_ptr() as *const c_void, wn, CUDA_MEMCPY_HOST_TO_DEVICE), "fp8 h2d w");
+                cuda_check(cudaMemcpy(b.d_s_raw as *mut c_void, hs.as_ptr() as *const c_void, sn, CUDA_MEMCPY_HOST_TO_DEVICE), "fp8 h2d s");
+                cuda_check(
+                    mz_repack_fp8_tile32(b.d_w_raw, b.d_s_raw, dw as *mut c_void, ds as *mut c_void, rows as i32, cols as i32, b.stream),
+                    "fp8 repack",
+                );
+                cuda_check(cudaStreamSynchronize(b.stream), "fp8 repack sync");
+            }
+        };
+
+        let test_ms = [6usize, 24, 48, 96, 128, 160, 192];
+
+        // 1. qkv_a (fused dual: nq=1536, nkv=512, K=5120)
+        fill_repack(1536, 5120, 11, b.d_w1, b.d_s1);
+        fill_repack(512, 5120, 29, b.d_w2, b.d_s2);
+        // 2. wq_b (N=8192, K=1536), 3. wo_a (G=2, N=512, K=4096), 4. wo_b (N=5120, K=1024)
+        for &(op_kind, name, n1, n2, k, g) in &[
+            (0usize, "qkv_a", 1536usize, 512usize, 5120usize, 1usize),
+            (1usize, "wq_b ", 8192usize, 0usize,   1536usize, 1usize),
+            (2usize, "wo_a ", 512usize,  0usize,   4096usize, 2usize),
+            (1usize, "wo_b ", 5120usize, 0usize,   1024usize, 1usize),
+        ] {
+            if op_kind == 1 {
+                fill_repack(n1, k, (n1 + k) as u32, b.d_w1, b.d_s1);
+            } else if op_kind == 2 {
+                // Grouped wo_a: G=2 contiguous [N, K] weight blocks
+                fill_repack(g * n1, k, 73, b.d_w1, b.d_s1);
+            }
+            for &m in &test_ms {
+                let run_op = |opt: i32| -> (Vec<u16>, Vec<u16>, f32) {
+                    const ITERS: usize = 30;
+                    unsafe {
+                        mz_set_fp8_decode_opt(opt);
+                        let sync_p = if m <= 8 { b.d_sync } else { b.d_sent };
+                        let launch = || {
+                            let rc = match op_kind {
+                                0 => mz_fp8_fused_qkv_bf16(
+                                    b.cublas, b.d_x, b.d_w1, b.d_s1, n1 as i32,
+                                    b.d_w2, b.d_s2, n2 as i32, b.d_y1, b.d_y2,
+                                    b.d_scratch, sync_p, m as i32, k as i32, b.stream,
+                                ),
+                                1 => mz_fp8_linear_bf16(
+                                    b.cublas, b.d_x, b.d_w1, b.d_s1, b.d_y1,
+                                    b.d_scratch, sync_p, m as i32, n1 as i32, k as i32, 0, 0, b.stream,
+                                ),
+                                _ => mz_fp8_grouped_wo_a_bf16(
+                                    b.cublas, b.d_x, b.d_w1, b.d_s1, b.d_y1,
+                                    b.d_scratch, sync_p, m as i32, g as i32, n1 as i32, k as i32, b.stream,
+                                ),
+                            };
+                            cuda_check(rc, "fp8 stage5 launch");
+                        };
+                        for _ in 0..5 { launch(); }
+                        cuda_check(cudaEventRecord(b.ev0, b.stream), "fp8 ev0");
+                        for _ in 0..ITERS { launch(); }
+                        cuda_check(cudaEventRecord(b.ev1, b.stream), "fp8 ev1");
+                        cuda_check(cudaEventSynchronize(b.ev1), "fp8 ev1 sync");
+                        let mut ms = 0.0f32;
+                        cuda_check(cudaEventElapsedTime(&mut ms, b.ev0, b.ev1), "fp8 elapsed");
+                        let out1_len = m * g * n1;
+                        let mut y1 = vec![0u16; out1_len];
+                        cuda_check(cudaMemcpy(y1.as_mut_ptr() as *mut c_void, b.d_y1 as *const c_void, out1_len * 2, CUDA_MEMCPY_DEVICE_TO_HOST), "fp8 d2h y1");
+                        let mut y2 = Vec::new();
+                        if n2 > 0 {
+                            y2.resize(m * n2, 0u16);
+                            cuda_check(cudaMemcpy(y2.as_mut_ptr() as *mut c_void, b.d_y2 as *const c_void, m * n2 * 2, CUDA_MEMCPY_DEVICE_TO_HOST), "fp8 d2h y2");
+                        }
+                        (y1, y2, (ms * 1000.0) / (ITERS as f32))
+                    }
+                };
+
+                let (y1_old, y2_old, us_old) = run_op(0);
+                let (y1_new, y2_new, us_new) = run_op(1);
+                let mut max_abs = 0.0f32;
+                let mut err_sq = 0.0f64;
+                let mut ref_sq = 0.0f64;
+                for (&a, &c) in y1_old.iter().chain(y2_old.iter()).zip(y1_new.iter().chain(y2_new.iter())) {
+                    let fa = bf16_to_f32(a);
+                    let fc = bf16_to_f32(c);
+                    assert!(fc.is_finite(), "non-finite FP8 S5 output {} M={}", name, m);
+                    let d = (fa - fc).abs();
+                    if d > max_abs { max_abs = d; }
+                    err_sq += (d as f64) * (d as f64);
+                    ref_sq += (fa as f64) * (fa as f64);
+                }
+                let rel_l2 = (err_sq / ref_sq.max(1e-12)).sqrt();
+                eprintln!(
+                    "[Stage5 FP8 Bench] {} M={:3}: old={:5.1}us vs new={:5.1}us ({:.2}x, 40L={:+.2}ms) | max_abs={:.2e} rel_l2={:.2e}",
+                    name, m, us_old, us_new, us_old / us_new.max(0.1), (us_new - us_old) * 40.0 / 1000.0, max_abs, rel_l2
+                );
+                assert!(
+                    rel_l2 <= 5e-3,
+                    "Stage 5 FP8 parity failed {} M={}: max_abs={:.3e} rel_l2={:.3e}",
+                    name, m, max_abs, rel_l2
+                );
+            }
+        }
+    }
+}
