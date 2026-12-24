@@ -20,6 +20,70 @@ use tokenizers::Tokenizer;
 const WORLD_SIZE: usize = 4;
 const MAX_HEAD_ROWS: usize = 192;
 const MAX_SNAP_SLOTS: usize = 8;
+pub const CANON_M: [usize; 16] = [1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192];
+pub const CANON_B: [usize; 10] = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32];
+
+#[inline]
+pub fn next_canon_m(m: usize) -> Option<usize> {
+    if m == 0 || m > MAX_HEAD_ROWS {
+        return None;
+    }
+    CANON_M.iter().copied().find(|&c| c >= m)
+}
+
+#[inline]
+pub fn next_canon_b(b: usize) -> Option<usize> {
+    if b == 0 || b > 32 {
+        return None;
+    }
+    CANON_B.iter().copied().find(|&c| c >= b)
+}
+
+fn graph_pad_enabled() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var("MONAIZI_GRAPH_PAD")
+            .map(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
+fn pad_verify_batch(
+    slot_ids: &[i32],
+    token_ids: &[i32],
+    positions: &[i32],
+    ctx4_batch: &[[i32; 4]],
+    pad_slot: i32,
+    pad_tok: i32,
+    use_cuda_graph: bool,
+    pad_enabled: bool,
+) -> Option<(Vec<i32>, Vec<i32>, Vec<i32>, Vec<[i32; 4]>)> {
+    let real_m = token_ids.len();
+    if !use_cuda_graph || !pad_enabled || real_m == 0 || real_m > MAX_HEAD_ROWS {
+        return None;
+    }
+    let pad_m = next_canon_m(real_m)?;
+    if pad_m <= real_m {
+        return None;
+    }
+    let mut p_slots = Vec::with_capacity(pad_m);
+    p_slots.extend_from_slice(slot_ids);
+    p_slots.resize(pad_m, pad_slot);
+
+    let mut p_toks = Vec::with_capacity(pad_m);
+    p_toks.extend_from_slice(token_ids);
+    p_toks.resize(pad_m, pad_tok);
+
+    let mut p_pos = Vec::with_capacity(pad_m);
+    p_pos.extend_from_slice(positions);
+    p_pos.resize(pad_m, 0);
+
+    let mut p_ctx4 = Vec::with_capacity(pad_m);
+    p_ctx4.extend_from_slice(ctx4_batch);
+    p_ctx4.resize(pad_m, [pad_tok; 4]);
+
+    Some((p_slots, p_toks, p_pos, p_ctx4))
+}
 pub const KV_BLOCK_SIZE: usize = 256;
 
 const ASYNC_ENGRAM_AUTO_MIN_VRAM_BYTES: usize = 75 * 1024 * 1024 * 1024;
@@ -5370,7 +5434,7 @@ fn run_gpu_forward_step(
             let key: GraphCacheKey = (m, inp.use_engram, inp.exact_fp8_act, ctx_bucket, inp.head_mode, inp.has_lora_rows, det_w2, split_engram);
             *graph_clock += 1;
             let now_tick = *graph_clock;
-            let is_canon_m = matches!(m, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 12 | 16 | 24 | 32 | 48 | 64 | 96 | 128 | 192);
+            let is_canon_m = CANON_M.contains(&(m as usize));
             let exec_opt = if let Some(entry) = graphs.get_mut(&key) {
                 entry.last_used = now_tick;
                 Some((entry.seg0, entry.seg1))
@@ -5887,7 +5951,7 @@ fn run_gpu_dspark_draft(
             let key = (b, inp.blk, inp.k, inp.exact_fp8_act, det_w2);
             *graph_clock += 1;
             let now_tick = *graph_clock;
-            let is_canon_b = matches!(b, 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 24 | 32);
+            let is_canon_b = CANON_B.contains(&(b as usize));
             let exec_opt = if let Some((ge, last_used)) = dspark_graphs.get_mut(&key) {
                 *last_used = now_tick;
                 Some(*ge)
@@ -6110,9 +6174,12 @@ impl MoNaiZiEngine {
         });
         cuda_check(unsafe { cudaSetDevice(0) }, "setDevice staging");
         let total_kv_blocks = resolved_total_kv_blocks();
+        // Reserve 1 extra dedicated scratch slot (`pad_slot = max_slots`) when MONAIZI_GRAPH_PAD!=0
+        // so padded rows NEVER touch any active user slot `0..max_slots-1` (+6.1 MiB/GPU; 0 B when =0).
+        let total_slots = if graph_pad_enabled() { max_slots + 1 } else { max_slots };
         let host_kv_pool = Arc::new(SharedHostKvPool::alloc(total_kv_blocks));
-        let kv_pool = KvBlockPool::new(max_slots, max_comp_len, total_kv_blocks);
-        let staging = Arc::new(SharedHostStaging::alloc(max_m, cfg.text_config.hidden_size, max_slots, kv_pool.max_kv_blocks));
+        let kv_pool = KvBlockPool::new(total_slots, max_comp_len, total_kv_blocks);
+        let staging = Arc::new(SharedHostStaging::alloc(max_m, cfg.text_config.hidden_size, total_slots, kv_pool.max_kv_blocks));
         let max_idx_score_floats = ((max_m.min(6400) * 25600 * 2).max(336 * 1024 * 1024)) / 4;
 
         let coord = Arc::new((Mutex::new(CoordinatorSync { epoch: 0, cmd: None }), Condvar::new()));
@@ -6163,7 +6230,7 @@ impl MoNaiZiEngine {
                     let worker_b = Arc::clone(&load_b);
                     let mut weights = load_gpu_weights(store_c, lora_c.as_deref(), &cfg_c, rank, WORLD_SIZE, has_dspark, load_b)
                         .expect("Failed loading GPU weights");
-                    let scratch = GpuScratch::alloc(&cfg_c, max_m, max_slots, max_comp_len, weights.vocab_local, weights.ni_local, has_lora, &host_kv_c);
+                    let scratch = GpuScratch::alloc(&cfg_c, max_m, total_slots, max_comp_len, weights.vocab_local, weights.ni_local, has_lora, &host_kv_c);
                     cuda_check(
                         unsafe {
                             cudaMemcpy(
@@ -7612,7 +7679,8 @@ impl MoNaiZiEngine {
         // Ensure physical paged KV blocks exist for every (slot, max_pos + 1) in this batch!
         let mut batch_max_pos = 0i32;
         let mut single_slot = if m > 0 { slot_ids[0] } else { -1 };
-        let mut slot_max_need = vec![0usize; self.max_slots];
+        let total_slots = self.kv_pool.slot_blocks.len();
+        let mut slot_max_need = vec![0usize; total_slots];
         for i in 0..m {
             if slot_ids[i] != single_slot {
                 single_slot = -1;
@@ -7627,7 +7695,7 @@ impl MoNaiZiEngine {
                 slot_max_need[sl] = need;
             }
         }
-        for sl in 0..self.max_slots.min(slot_max_need.len()) {
+        for sl in 0..total_slots {
             if slot_max_need[sl] > 0 {
                 let ok = self.kv_pool.ensure_slot(sl, slot_max_need[sl], self.staging.h_kv_block_table);
                 if !ok {
@@ -7977,9 +8045,20 @@ impl MoNaiZiEngine {
         exact_fp8_act: bool,
     ) -> (Vec<f32>, f64, f64) {
         let m = token_ids.len();
-        let (inp, engram_ms) = self.prepare_step_input(
-            slot_ids, token_ids, positions, ctx4_batch, &[], exact_fp8_act, false, 0, HeadMode::AllRowsLogits, Vec::new(), pre_snapshot,
+        let padded = pad_verify_batch(
+            slot_ids, token_ids, positions, ctx4_batch,
+            self.max_slots as i32, self.cfg.pad_token_id,
+            self.use_cuda_graph, graph_pad_enabled(),
         );
+        let (inp, engram_ms) = if let Some((ref ps, ref pt, ref pp, ref pc)) = padded {
+            self.prepare_step_input(
+                ps, pt, pp, pc, &[], exact_fp8_act, false, 0, HeadMode::AllRowsLogits, Vec::new(), pre_snapshot,
+            )
+        } else {
+            self.prepare_step_input(
+                slot_ids, token_ids, positions, ctx4_batch, &[], exact_fp8_act, false, 0, HeadMode::AllRowsLogits, Vec::new(), pre_snapshot,
+            )
+        };
         let t_gpu = std::time::Instant::now();
         self.dispatch(WorkerCommand::Step(inp));
         let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
@@ -8009,10 +8088,22 @@ impl MoNaiZiEngine {
         exact_fp8_act: bool,
     ) -> (Vec<(i32, f32)>, f64, f64) {
         let m = token_ids.len();
-        let (inp, engram_ms) = self.prepare_step_input(
-            slot_ids, token_ids, positions, ctx4_batch, &[], exact_fp8_act, false, 0,
-            HeadMode::AllRowsTop64, Vec::new(), pre_snapshot,
+        let padded = pad_verify_batch(
+            slot_ids, token_ids, positions, ctx4_batch,
+            self.max_slots as i32, self.cfg.pad_token_id,
+            self.use_cuda_graph, graph_pad_enabled(),
         );
+        let (inp, engram_ms) = if let Some((ref ps, ref pt, ref pp, ref pc)) = padded {
+            self.prepare_step_input(
+                ps, pt, pp, pc, &[], exact_fp8_act, false, 0,
+                HeadMode::AllRowsTop64, Vec::new(), pre_snapshot,
+            )
+        } else {
+            self.prepare_step_input(
+                slot_ids, token_ids, positions, ctx4_batch, &[], exact_fp8_act, false, 0,
+                HeadMode::AllRowsTop64, Vec::new(), pre_snapshot,
+            )
+        };
         let t_gpu = std::time::Instant::now();
         self.dispatch(WorkerCommand::Step(inp));
         let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
@@ -8057,9 +8148,20 @@ impl MoNaiZiEngine {
         exact_fp8_act: bool,
     ) -> (Vec<i32>, f64, f64) {
         let m = token_ids.len();
-        let (inp, engram_ms) = self.prepare_step_input(
-            slot_ids, token_ids, positions, ctx4_batch, &[], exact_fp8_act, false, 0, HeadMode::AllRowsArgmax, Vec::new(), pre_snapshot,
+        let padded = pad_verify_batch(
+            slot_ids, token_ids, positions, ctx4_batch,
+            self.max_slots as i32, self.cfg.pad_token_id,
+            self.use_cuda_graph, graph_pad_enabled(),
         );
+        let (inp, engram_ms) = if let Some((ref ps, ref pt, ref pp, ref pc)) = padded {
+            self.prepare_step_input(
+                ps, pt, pp, pc, &[], exact_fp8_act, false, 0, HeadMode::AllRowsArgmax, Vec::new(), pre_snapshot,
+            )
+        } else {
+            self.prepare_step_input(
+                slot_ids, token_ids, positions, ctx4_batch, &[], exact_fp8_act, false, 0, HeadMode::AllRowsArgmax, Vec::new(), pre_snapshot,
+            )
+        };
         let t_gpu = std::time::Instant::now();
         self.dispatch(WorkerCommand::Step(inp));
         let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
@@ -8103,19 +8205,24 @@ impl MoNaiZiEngine {
         let blk = tc.dspark_block_size; // 5
         let h = tc.hidden_size;
         let swa = tc.sliding_window as i32;
-        let b = items.len();
+        let real_b = items.len();
+        let pad_b = if self.use_cuda_graph && graph_pad_enabled() {
+            next_canon_b(real_b).unwrap_or(real_b)
+        } else {
+            real_b
+        };
 
-        let mut slot_ids = Vec::with_capacity(b);
-        let mut win_start = Vec::with_capacity(b);
-        let mut win_count = Vec::with_capacity(b);
-        let mut prev_toks = Vec::with_capacity(b);
-        let mut seeds = Vec::with_capacity(b);
-        let mut base_pos = Vec::with_capacity(b);
-        let mut temps = Vec::with_capacity(b);
-        let mut draft_positions = Vec::with_capacity(b * blk);
-        // 5x-Less-H2D: stage ONLY B root token embeddings; GPU scatters noise_embed!
-        let mut embed_bf16 = Vec::with_capacity(b * h);
-        unsafe { embed_bf16.set_len(b * h); }
+        let mut slot_ids = Vec::with_capacity(pad_b);
+        let mut win_start = Vec::with_capacity(pad_b);
+        let mut win_count = Vec::with_capacity(pad_b);
+        let mut prev_toks = Vec::with_capacity(pad_b);
+        let mut seeds = Vec::with_capacity(pad_b);
+        let mut base_pos = Vec::with_capacity(pad_b);
+        let mut temps = Vec::with_capacity(pad_b);
+        let mut draft_positions = Vec::with_capacity(pad_b * blk);
+        // 5x-Less-H2D: stage ONLY pad_b root token embeddings; GPU scatters noise_embed!
+        let mut embed_bf16 = Vec::with_capacity(pad_b * h);
+        unsafe { embed_bf16.set_len(pad_b * h); }
         let vocab_max = (tc.vocab_size - 1) as i32;
         let emb_host = &self.embed_host;
         for (bi, item) in items.iter().enumerate() {
@@ -8138,6 +8245,24 @@ impl MoNaiZiEngine {
             }
             let t = last_tok.clamp(0, vocab_max) as usize;
             embed_bf16[bi * h..(bi + 1) * h].copy_from_slice(&emb_host[t * h..(t + 1) * h]);
+        }
+        if pad_b > real_b {
+            let pad_slot = self.max_slots as i32;
+            let pad_tok = self.cfg.pad_token_id;
+            let pad_t = pad_tok.clamp(0, vocab_max) as usize;
+            for bi in real_b..pad_b {
+                slot_ids.push(pad_slot);
+                win_count.push(1);
+                win_start.push(0);
+                prev_toks.push(pad_tok);
+                seeds.push(0);
+                base_pos.push(1);
+                temps.push(0.0);
+                for j in 0..blk {
+                    draft_positions.push(1 + j as i32);
+                }
+                embed_bf16[bi * h..(bi + 1) * h].copy_from_slice(&emb_host[pad_t * h..(pad_t + 1) * h]);
+            }
         }
 
         DraftDsparkInput {
@@ -9223,6 +9348,66 @@ mod async_engram_tests {
                 let expected = ((step.wrapping_mul(17) ^ i.wrapping_mul(7) ^ 0x3C) & 0xFF) as u8;
                 assert_eq!(h_eng_w0[i], expected);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod graph_pad_tests {
+    use super::*;
+
+    #[test]
+    fn test_graph_pad_canonical_buckets() {
+        assert_eq!(next_canon_m(0), None);
+        assert_eq!(next_canon_m(193), None);
+        for m in 1..=192 {
+            let c = next_canon_m(m).expect("valid canon M");
+            assert!(CANON_M.contains(&c));
+            assert!(c >= m);
+            let smaller = CANON_M.iter().copied().filter(|&x| x >= m).min().unwrap();
+            assert_eq!(c, smaller);
+        }
+        assert_eq!(next_canon_m(7), Some(8));
+        assert_eq!(next_canon_m(42), Some(48)); // B=7, K=5
+        assert_eq!(next_canon_m(54), Some(64)); // B=9, K=5
+        assert_eq!(next_canon_m(114), Some(128)); // B=19, K=5
+        assert_eq!(next_canon_m(150), Some(192)); // B=25, K=5
+
+        assert_eq!(next_canon_b(0), None);
+        assert_eq!(next_canon_b(33), None);
+        for b in 1..=32 {
+            let c = next_canon_b(b).expect("valid canon B");
+            assert!(CANON_B.contains(&c));
+            assert!(c >= b);
+            let smaller = CANON_B.iter().copied().filter(|&x| x >= b).min().unwrap();
+            assert_eq!(c, smaller);
+        }
+        assert_eq!(next_canon_b(5), Some(6));
+        assert_eq!(next_canon_b(7), Some(8));
+        assert_eq!(next_canon_b(13), Some(16));
+        assert_eq!(next_canon_b(25), Some(32));
+
+        // Canonical batch should not pad
+        assert!(pad_verify_batch(&[0; 48], &[1; 48], &[10; 48], &[[1; 4]; 48], 32, 0, true, true).is_none());
+        // Non-canonical M=42 pads to 48 on dedicated pad_slot=32 with pos=0
+        let s42: Vec<i32> = (0..42).map(|i| (i / 6) as i32).collect();
+        let t42: Vec<i32> = (0..42).map(|i| 100 + i as i32).collect();
+        let p42: Vec<i32> = (0..42).map(|i| 500 + (i % 6) as i32).collect();
+        let c42: Vec<[i32; 4]> = (0..42).map(|i| [i as i32, 1, 2, 3]).collect();
+        assert!(pad_verify_batch(&s42, &t42, &p42, &c42, 32, 0, false, true).is_none());
+        assert!(pad_verify_batch(&s42, &t42, &p42, &c42, 32, 0, true, false).is_none());
+
+        let (ps, pt, pp, pc) = pad_verify_batch(&s42, &t42, &p42, &c42, 32, 7, true, true).unwrap();
+        assert_eq!(ps.len(), 48);
+        assert_eq!(&ps[..42], &s42[..]);
+        assert_eq!(&pt[..42], &t42[..]);
+        assert_eq!(&pp[..42], &p42[..]);
+        assert_eq!(&pc[..42], &c42[..]);
+        for i in 42..48 {
+            assert_eq!(ps[i], 32); // dedicated pad slot, disjoint from 0..31!
+            assert_eq!(pt[i], 7);
+            assert_eq!(pp[i], 0);
+            assert_eq!(pc[i], [7, 7, 7, 7]);
         }
     }
 }
