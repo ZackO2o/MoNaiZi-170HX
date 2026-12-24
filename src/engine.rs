@@ -29,24 +29,36 @@ pub const KV_BLOCK_SIZE: usize = 256;
 pub const GPU_COMP_BLOCKS: usize = 768;
 pub const GPU_IK_BLOCKS: usize = 4_096;
 pub const TOTAL_KV_BLOCKS: usize = 262_144;
+#[allow(dead_code)]
 pub const HOST_EXTRA_COMP_BLOCKS: usize = TOTAL_KV_BLOCKS - GPU_COMP_BLOCKS;
+#[allow(dead_code)]
 pub const HOST_EXTRA_IK_BLOCKS: usize = TOTAL_KV_BLOCKS - GPU_IK_BLOCKS;
 
+fn resolved_total_kv_blocks() -> usize {
+    std::env::var("MONAIZI_TOTAL_KV_BLOCKS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > GPU_IK_BLOCKS)
+        .unwrap_or(TOTAL_KV_BLOCKS)
+}
+
 struct SharedHostKvPool {
-    comp_kv_host: *mut u8,       // [HOST_EXTRA_COMP_BLOCKS * 256 * 288] (~17.95 GiB, 1x shared portable mapped UVA!)
-    index_k_host: *mut u8,       // [HOST_EXTRA_IK_BLOCKS   * 256 *  80] (~4.92 GiB, 1x shared portable mapped UVA!)
-    ik_bbox_host: *mut u16,      // [HOST_EXTRA_IK_BLOCKS   *   8 * 256] (~0.98 GiB, exact 32-key page bounds UVA!)
-    ik_bbox_valid_host: *mut u8, // [HOST_EXTRA_IK_BLOCKS   *   8]       (~2.0 MiB, page validity mask UVA!)
+    comp_kv_host: *mut u8,       // [(total_blocks - GPU_COMP_BLOCKS) * 256 * 288] (1x shared portable mapped UVA!)
+    index_k_host: *mut u8,       // [(total_blocks - GPU_IK_BLOCKS)   * 256 *  80] (1x shared portable mapped UVA!)
+    ik_bbox_host: *mut u16,      // [(total_blocks - GPU_IK_BLOCKS)   *   8 * 256] (exact 32-key page bounds UVA!)
+    ik_bbox_valid_host: *mut u8, // [(total_blocks - GPU_IK_BLOCKS)   *   8]       (page validity mask UVA!)
 }
 unsafe impl Send for SharedHostKvPool {}
 unsafe impl Sync for SharedHostKvPool {}
 
 impl SharedHostKvPool {
-    fn alloc() -> Self {
-        let comp_bytes = HOST_EXTRA_COMP_BLOCKS * KV_BLOCK_SIZE * 288;
-        let ik_bytes = HOST_EXTRA_IK_BLOCKS * KV_BLOCK_SIZE * 80;
-        let bbox_bytes = HOST_EXTRA_IK_BLOCKS * 8 * 256 * 2;
-        let valid_bytes = HOST_EXTRA_IK_BLOCKS * 8;
+    fn alloc(total_blocks: usize) -> Self {
+        let host_extra_comp = total_blocks.saturating_sub(GPU_COMP_BLOCKS).max(1);
+        let host_extra_ik = total_blocks.saturating_sub(GPU_IK_BLOCKS).max(1);
+        let comp_bytes = host_extra_comp * KV_BLOCK_SIZE * 288;
+        let ik_bytes = host_extra_ik * KV_BLOCK_SIZE * 80;
+        let bbox_bytes = host_extra_ik * 8 * 256 * 2;
+        let valid_bytes = host_extra_ik * 8;
         let mut comp_ptr: *mut c_void = std::ptr::null_mut();
         let mut ik_ptr: *mut c_void = std::ptr::null_mut();
         let mut bbox_ptr: *mut c_void = std::ptr::null_mut();
@@ -57,14 +69,16 @@ impl SharedHostKvPool {
         cuda_check(unsafe { cudaHostAlloc(&mut bbox_ptr, bbox_bytes, flags) }, "cudaHostAlloc ik_bbox_host");
         cuda_check(unsafe { cudaHostAlloc(&mut valid_ptr, valid_bytes, flags) }, "cudaHostAlloc ik_bbox_valid_host");
         unsafe { std::ptr::write_bytes(valid_ptr as *mut u8, 0, valid_bytes); }
+        let active_m_toks = (total_blocks as f64 * KV_BLOCK_SIZE as f64) / 2.5e6;
         eprintln!(
-            "[MoNaiZi {}] Allocated 1x Shared Portable Pinned Host UVA KV Pool: {:.2} GiB comp_kv + {:.2} GiB index_k + {:.2} GiB ik_bbox = {:.2} GiB ({} total blocks -> 26.84M active tokens!)",
+            "[MoNaiZi {}] Allocated 1x Shared Portable Pinned Host UVA KV Pool: {:.2} GiB comp_kv + {:.2} GiB index_k + {:.2} GiB ik_bbox = {:.2} GiB ({} total blocks -> {:.2}M active tokens!)",
             env!("CARGO_PKG_VERSION"),
             comp_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             ik_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             (bbox_bytes + valid_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
             (comp_bytes + ik_bytes + bbox_bytes + valid_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
-            TOTAL_KV_BLOCKS
+            total_blocks,
+            active_m_toks
         );
         Self {
             comp_kv_host: comp_ptr as *mut u8,
@@ -112,8 +126,7 @@ struct KvBlockPool {
 }
 
 impl KvBlockPool {
-    fn new(max_slots: usize, max_comp_len: usize) -> Self {
-        let total_blocks = TOTAL_KV_BLOCKS;
+    fn new(max_slots: usize, max_comp_len: usize, total_blocks: usize) -> Self {
         let max_kv_blocks = (max_comp_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
         let mut free_blocks = BinaryHeap::with_capacity(total_blocks);
         for b in 0..total_blocks as i32 {
@@ -5321,7 +5334,9 @@ fn run_gpu_forward_step(
                             + ll.shared_w2.map(|x| x.r as usize).unwrap_or(0)
                     })
                     .sum();
-                let default_max_graphs: usize = if tbo_sp4_enabled() {
+                let default_max_graphs: usize = if cfg.min_gpu_vram_bytes >= crate::config::SYMMETRIC_TP4_MIN_VRAM_BYTES {
+                    32
+                } else if tbo_sp4_enabled() {
                     if lora_rank_sum >= 2048 {
                         12
                     } else {
@@ -5337,7 +5352,7 @@ fn run_gpu_forward_step(
                 let max_graphs: usize = std::env::var("MONAIZI_MAX_CUDA_GRAPHS")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
-                    .filter(|&v| v >= 2 && v <= 32)
+                    .filter(|&v| v >= 2 && v <= 64)
                     .unwrap_or(default_max_graphs);
                 while graphs.len() >= max_graphs {
                     if let Some(evict_key) = graphs.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k) {
@@ -5747,7 +5762,11 @@ fn run_gpu_dspark_draft(
                 Some(*ge)
             } else if is_canon_b {
                 cuda_check(cudaStreamSynchronize(stream), "pre-cap dspark");
-                let max_dspark_graphs: usize = 16;
+                let max_dspark_graphs: usize = if cfg.min_gpu_vram_bytes >= crate::config::SYMMETRIC_TP4_MIN_VRAM_BYTES {
+                    32
+                } else {
+                    16
+                };
                 if dspark_graphs.len() >= max_dspark_graphs {
                     if let Some(evict_key) = dspark_graphs.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k) {
                         if let Some((old_ge, _)) = dspark_graphs.remove(&evict_key) {
@@ -5860,16 +5879,33 @@ impl MoNaiZiEngine {
         load_dspark: bool,
     ) -> Result<Self> {
         let t_all = std::time::Instant::now();
-        let cfg = ModelConfig::load(model_dir)?;
+        let mut cfg = ModelConfig::load(model_dir)?;
         let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))
             .map_err(|e| anyhow::anyhow!("Failed to load tokenizer.json: {}", e))?;
 
-        eprintln!("[MoNaiZi] Initializing full-mesh 4-GPU PCIe Gen4 P2P & BF162 sm_80 LUTs...");
+        eprintln!("[MoNaiZi] Initializing full-mesh 4-GPU PCIe Gen4 / NVLink P2P & BF162 sm_80 LUTs...");
         cuda_check(unsafe { mz_init_p2p(WORLD_SIZE as i32) }, "mz_init_p2p");
+        let mut min_gpu_vram_bytes: usize = usize::MAX;
         for g in 0..WORLD_SIZE {
             cuda_check(unsafe { cudaSetDevice(g as i32) }, "setDevice lut");
             cuda_check(unsafe { mz_init_luts_on_current_device() }, "mz_init_luts");
+            let mut free_b: usize = 0;
+            let mut tot_b: usize = 0;
+            cuda_check(unsafe { cudaMemGetInfo(&mut free_b, &mut tot_b) }, "cudaMemGetInfo");
+            if tot_b < min_gpu_vram_bytes {
+                min_gpu_vram_bytes = tot_b;
+            }
         }
+        if min_gpu_vram_bytes == usize::MAX {
+            min_gpu_vram_bytes = 0;
+        }
+        cfg.set_tp4_layout_auto(min_gpu_vram_bytes);
+        eprintln!(
+            "[MoNaiZi] Selected TP4 layout: {} (min_gpu_vram={:.2} GiB, MONAIZI_TP4_LAYOUT={})",
+            if cfg.symmetric_tp4 { "Symmetric 4x80G TP4" } else { "Asymmetric 170HX TP4" },
+            min_gpu_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            std::env::var("MONAIZI_TP4_LAYOUT").unwrap_or_else(|_| "auto".to_string()),
+        );
 
         eprintln!("[MoNaiZi] Opening 48 safetensors shards from {}...", model_dir.display());
         let store = Arc::new(SafetensorsStore::open(model_dir)?);
@@ -5941,8 +5977,9 @@ impl MoNaiZiEngine {
             f1_ptrs, f2_ptrs, f3_ptrs,
         });
         cuda_check(unsafe { cudaSetDevice(0) }, "setDevice staging");
-        let host_kv_pool = Arc::new(SharedHostKvPool::alloc());
-        let kv_pool = KvBlockPool::new(max_slots, max_comp_len);
+        let total_kv_blocks = resolved_total_kv_blocks();
+        let host_kv_pool = Arc::new(SharedHostKvPool::alloc(total_kv_blocks));
+        let kv_pool = KvBlockPool::new(max_slots, max_comp_len, total_kv_blocks);
         let staging = Arc::new(SharedHostStaging::alloc(max_m, cfg.text_config.hidden_size, max_slots, kv_pool.max_kv_blocks));
         let max_idx_score_floats = ((max_m.min(6400) * 25600 * 2).max(336 * 1024 * 1024)) / 4;
 
@@ -5962,7 +5999,13 @@ impl MoNaiZiEngine {
         let h_emb = cfg.text_config.hidden_size;
         let noise_embed_host = Arc::new(embed_host[noise_t * h_emb..(noise_t + 1) * h_emb].to_vec());
 
-        eprintln!("[MoNaiZi] Spawning 4 parallel Asymmetric TP4 GPU loaders (NI=[608,480,608,608], Vocab=[35328,23808,35072,35072], 1M Hybrid KV={}blks [GPU:{}/{} + 23.85GiB UVA = 26.84M tok!], 2MiB Big-Page Slabs, DSpark={})...", kv_pool.total_blocks, GPU_COMP_BLOCKS, GPU_IK_BLOCKS, has_dspark);
+        eprintln!(
+            "[MoNaiZi] Spawning 4 parallel {} GPU loaders (NI=[{},{},{},{}], Vocab=[{},{},{},{}], 1M Hybrid KV={}blks [GPU:{}/{}], 2MiB Big-Page Slabs, DSpark={})...",
+            if cfg.symmetric_tp4 { "Symmetric TP4" } else { "Asymmetric TP4" },
+            cfg.tp4_ni_range(0).1, cfg.tp4_ni_range(1).1, cfg.tp4_ni_range(2).1, cfg.tp4_ni_range(3).1,
+            cfg.tp4_vocab_range(0).1, cfg.tp4_vocab_range(1).1, cfg.tp4_vocab_range(2).1, cfg.tp4_vocab_range(3).1,
+            kv_pool.total_blocks, GPU_COMP_BLOCKS, GPU_IK_BLOCKS, has_dspark
+        );
         let load_barrier = Arc::new(Barrier::new(WORLD_SIZE));
         let mut workers = Vec::with_capacity(WORLD_SIZE);
         for rank in 0..WORLD_SIZE {
@@ -8436,7 +8479,7 @@ mod tests {
 
     #[test]
     fn test_kv_pool_l0_cow_refcnt_sharing() {
-        let mut pool = KvBlockPool::new(8, 16384);
+        let mut pool = KvBlockPool::new(8, 16384, TOTAL_KV_BLOCKS);
         let init_hot = pool.free_gpu_hot;
         assert_eq!(init_hot, GPU_COMP_BLOCKS);
         assert!(pool.ensure_slot(0, 1024, std::ptr::null_mut()));

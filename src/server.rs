@@ -1403,6 +1403,7 @@ struct AppState {
     prefix_insert_tx: mpsc::UnboundedSender<Arc<Ddr4KvBlob>>,
     engram_warm: Arc<AtomicBool>,
     has_dspark: bool,
+    symmetric_tp4: bool,
     lora_info: Arc<RwLock<Option<LoraSummary>>>,
     lora_epoch: Arc<AtomicU8>,
     max_slots: usize,
@@ -1448,8 +1449,13 @@ fn spawn_scheduler_thread(
             let mut free_slots: VecDeque<i32> = (0..max_slots as i32).collect();
             let mut slot_kv: Vec<Option<IdleSlotKv>> = vec![None; max_slots];
             let mut prefix_cache: Vec<PrefixCacheEntry> = Vec::with_capacity(2);
-            // Tier 3 Host DDR4 Paged Radix KV Cache (12 GiB cap = ~1,000 x 6.4K prefixes!)
-            let mut ddr4_cache = Ddr4KvCache::new(12 * 1024 * 1024 * 1024, 1024);
+            // Tier 3 Host DDR4 Paged Radix KV Cache (default 12 GiB cap = ~1,000 x 6.4K prefixes; override via MONAIZI_DDR4_KV_GIB)
+            let ddr4_kv_gib: usize = std::env::var("MONAIZI_DDR4_KV_GIB")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&g| g >= 1 && g <= 64)
+                .unwrap_or(12);
+            let mut ddr4_cache = Ddr4KvCache::new(ddr4_kv_gib * 1024 * 1024 * 1024, 1024);
             let mut seen_sys_hashes: VecDeque<u64> = VecDeque::with_capacity(32);
             let mut lru_tick: u64 = 0;
             let mut waiting: VecDeque<PendingRequest> = VecDeque::new();
@@ -4613,7 +4619,11 @@ async fn health_handler(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         "models": models_list,
         "lora": lora_json,
         "gpus": 4,
-        "topology": "4x GA100 Asymmetric TP4 (2-Stream TBO, Exact-BF16 P2P Decode M<=192, Exact CSA2 1M 2-Tier Hybrid KV, Exact DSpark)",
+        "topology": if st.symmetric_tp4 {
+            "4x 80GB Symmetric TP4 (NI=576, V=32320, Emb=1280, 2-Stream TBO, Exact-BF16 P2P Decode M<=192, Exact CSA2 1M 2-Tier Hybrid KV, Exact DSpark)"
+        } else {
+            "4x GA100 Asymmetric TP4 (2-Stream TBO, Exact-BF16 P2P Decode M<=192, Exact CSA2 1M 2-Tier Hybrid KV, Exact DSpark)"
+        },
         "dspark_enabled": st.has_dspark && st.cfg.enable_dspark,
         "default_thinking": default_thinking_enabled(),
         "default_reasoning_effort": if default_thinking_enabled() { "high" } else { "off" },
@@ -6570,6 +6580,7 @@ pub async fn run_http_server(engine: MoNaiZiEngine, cfg: ServerConfig) -> Result
     let bos_id = engine.cfg.bos_token_id;
     let eos_id = engine.cfg.eos_token_id as u32;
     let has_dspark = engine.has_dspark;
+    let symmetric_tp4 = engine.cfg.symmetric_tp4;
     let lora_info = engine.lora_info.clone();
     let max_slots = engine.max_slots;
     let max_model_len = engine.max_comp_len;
@@ -6592,7 +6603,16 @@ pub async fn run_http_server(engine: MoNaiZiEngine, cfg: ServerConfig) -> Result
         .unwrap_or_else(|_| std::path::PathBuf::from("/var/lib/monaizi/snapshots"));
     let state_store = Arc::new(KvSnapshotStore::new(snap_dir));
 
-    engine.spawn_engram_background_warm();
+    // Background Engram DDR4 warmer: ON by default (preserving upstream 170HX behavior).
+    // Set MONAIZI_ENGRAM_BG_WARM=0 to keep demand-paged Optane/NVMe mmap (MADV_RANDOM) on shared hosts.
+    let bg_warm_enabled = std::env::var("MONAIZI_ENGRAM_BG_WARM")
+        .map(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    if bg_warm_enabled {
+        engine.spawn_engram_background_warm();
+    } else if !engine.is_engram_warm() {
+        eprintln!("[Engram] Demand-paged mmap mode active (MADV_RANDOM; background DDR4 warm disabled via MONAIZI_ENGRAM_BG_WARM=0).");
+    }
 
     let lora_info_shared = Arc::new(RwLock::new(lora_info.clone()));
     let lora_epoch_shared = Arc::new(AtomicU8::new(1));
@@ -6622,6 +6642,7 @@ pub async fn run_http_server(engine: MoNaiZiEngine, cfg: ServerConfig) -> Result
         prefix_insert_tx,
         engram_warm,
         has_dspark,
+        symmetric_tp4,
         lora_info: lora_info_shared,
         lora_epoch: lora_epoch_shared,
         max_slots,
