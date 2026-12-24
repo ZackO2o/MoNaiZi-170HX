@@ -367,14 +367,15 @@ impl OnlineCostModel {
             [19.00, 25.00, 30.00, 35.00, 39.50, 44.00], // c=16
             [26.00, 36.00, 45.00, 53.00, 61.00, 70.00], // c=32
         ];
-        // Live-calibrated Symmetric 4x A800 80GB (NV8-First TwoShot + L2-streaming MXFP4 MoE + Async-L14) prior (ms/step)
+        // Live-calibrated Symmetric 4x A800 80GB (Stage 5: NV8-First TwoShot + L2-streaming MXFP4 MoE
+        // + Stage 5 FP8 + Async-L14 + Engram hot-row cache) prior (ms/step)
         const T_MS_A800_NV8: [[f64; 6]; 6] = [
-            [ 7.50,  8.40,  9.20, 10.10, 10.90, 11.70], // c=1  (live K=5: 11.7ms)
-            [ 8.60, 10.00, 11.40, 12.80, 14.20, 15.60], // c=2
-            [11.00, 14.50, 17.50, 19.50, 21.00, 22.40], // c=4  (live K=5: 22.4ms)
-            [13.00, 16.80, 20.50, 22.20, 23.60, 24.80], // c=8  (live K=5: 24.8ms)
-            [16.80, 22.00, 29.00, 35.00, 36.80, 38.20], // c=16 (live K=3: 35.0ms, K=5: 38.2ms)
-            [22.50, 35.50, 42.50, 47.50, 51.50, 54.50], // c=32 (live K=2: 42.5ms, K=5: 54.5ms)
+            [ 7.50,  8.40,  9.20, 10.10, 10.90, 11.70], // c=1  (live K=5: 11.8ms)
+            [ 8.50,  9.90, 11.20, 12.50, 13.70, 14.90], // c=2
+            [10.50, 13.20, 15.20, 17.00, 18.20, 19.50], // c=4  (live K=5: 17.4-21.0ms)
+            [12.50, 16.20, 20.50, 22.00, 23.00, 24.00], // c=8  (live K=5: 21.3-25.0ms)
+            [16.00, 21.50, 28.50, 31.80, 33.40, 34.80], // c=16 (live K=5: 30.8-35.0ms)
+            [21.50, 32.50, 40.50, 45.00, 48.50, 51.50], // c=32 (live K=5: 50.9-53.4ms)
         ];
         let tbl = if use_a800_nv8 { &T_MS_A800_NV8 } else { &T_MS_170HX };
         let cf = c as f64;
@@ -7202,13 +7203,13 @@ mod cost_model_tests {
         // 0.85 * 33.50 + 0.15 * 30.0 = 32.975
         assert!((cost_170hx.predict(8, 5) - 32.975).abs() < 1e-6);
 
-        // 3. Calibrated 4x A800 NV8 priors (monotone in C and K)
+        // 3. Calibrated Stage 5 4x A800 NV8 priors (monotone in C and K)
         let mut cost_a800 = OnlineCostModel::for_topology(true);
         assert!((cost_a800.predict(1, 5) - 11.70).abs() < 1e-6);
-        assert!((cost_a800.predict(4, 5) - 22.40).abs() < 1e-6);
-        assert!((cost_a800.predict(8, 5) - 24.80).abs() < 1e-6);
-        assert!((cost_a800.predict(16, 5) - 38.20).abs() < 1e-6);
-        assert!((cost_a800.predict(32, 5) - 54.50).abs() < 1e-6);
+        assert!((cost_a800.predict(4, 5) - 19.50).abs() < 1e-6);
+        assert!((cost_a800.predict(8, 5) - 24.00).abs() < 1e-6);
+        assert!((cost_a800.predict(16, 5) - 34.80).abs() < 1e-6);
+        assert!((cost_a800.predict(32, 5) - 51.50).abs() < 1e-6);
         for &is_a800 in &[false, true] {
             for &c in &[1usize, 2, 4, 8, 16, 32] {
                 for k in 0..5 {
@@ -7221,9 +7222,9 @@ mod cost_model_tests {
         }
         // Reject capture spikes (>3.5x prior) while smoothly tracking real observations (alpha=0.20)
         cost_a800.observe(8, 5, 200.0);
-        assert!((cost_a800.predict(8, 5) - 24.80).abs() < 1e-6);
+        assert!((cost_a800.predict(8, 5) - 24.00).abs() < 1e-6);
         cost_a800.observe(8, 5, 22.0);
-        assert!((cost_a800.predict(8, 5) - (0.80 * 24.80 + 0.20 * 22.0)).abs() < 1e-6);
+        assert!((cost_a800.predict(8, 5) - (0.80 * 24.00 + 0.20 * 22.0)).abs() < 1e-6);
 
         let fresh_a800 = OnlineCostModel::for_topology(true);
 
@@ -7253,11 +7254,11 @@ mod cost_model_tests {
         let prose_c8: Vec<&AdaptiveSpecPolicy> = vec![&prose_pol; 8];
         assert_eq!(choose_batch_k_policies(&prose_c8, 5, false, &fresh_a800), 5);
 
-        // Prose at C=1, 4, 16, 32 picks valid speculative K >= 2
+        // Prose at C=1, 4, 16, 32 picks valid speculative K >= 3 on Stage 5 A800 (avoids premature K=2 drop)
         for &c in &[1usize, 4, 16, 32] {
             let v: Vec<&AdaptiveSpecPolicy> = vec![&prose_pol; c];
             let k = choose_batch_k_policies(&v, 5, c >= 16, &fresh_a800);
-            assert!(k >= 2 && k <= 5, "prose C={} picked unexpected K={}", c, k);
+            assert!(k >= 3 && k <= 5, "prose C={} picked unexpected K={}", c, k);
         }
 
         // Very-low-accept at C=16 & C=32 cleanly drops to K=0 when allow_k0=true
