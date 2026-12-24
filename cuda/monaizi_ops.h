@@ -11,6 +11,7 @@ extern "C" {
 // --- Device / LUT / P2P / Weight Repack management ----
 int mz_init_luts_on_current_device(void);
 int mz_init_p2p(int num_gpus);
+int mz_p2p_nv8_twoshot_active(void);
 
 // One-time GPU load-time repackers into 32-col x 32-k Tensor Core tiles (0 B extra VRAM)
 int mz_repack_mxfp4_tile32(
