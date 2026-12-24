@@ -10,7 +10,8 @@ WorkingDirectory=/root/MoNaiZi
 Environment="LD_LIBRARY_PATH=/usr/local/cuda/lib64"
 Environment="CUDA_MODULE_LOADING=EAGER"
 # Serves 100% pure lossless official DeepSeek-V4.1-Flash-1214 base weights by default.
-# Optional HuggingFace PEFT LoRA adapters can be mounted live via POST /v1/lora/load (~156 ms).
+# Add `--lora /var/lib/monaizi/loras/<adapter>` to also expose `<model-name>-Uncensored` on the same shared base,
+# or hot-load any standard HuggingFace PEFT safetensors LoRA live via `POST /v1/lora/load` (~156 ms).
 ExecStart=/root/MoNaiZi/target/release/monaizi serve \
   --model-dir /data/models/DeepSeek-V4.1-Flash-1214 \
   --host 0.0.0.0 \

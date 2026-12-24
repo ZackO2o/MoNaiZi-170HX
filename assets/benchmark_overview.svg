@@ -1,0 +1,240 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 790" width="1200" height="790">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070D19"/>
+      <stop offset="50%" stop-color="#0B1324"/>
+      <stop offset="100%" stop-color="#08101E"/>
+    </linearGradient>
+    <linearGradient id="barCyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0891B2"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+    <linearGradient id="barGreen" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="barEmerald" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#6EE7B7"/>
+    </linearGradient>
+    <linearGradient id="barBlue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="barAmber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+    <linearGradient id="cardGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#111C33"/>
+      <stop offset="100%" stop-color="#0D1629"/>
+    </linearGradient>
+    <style>
+      .title { font: 800 30px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #F8FAFC; }
+      .sub { font: 500 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #94A3B8; }
+      .pill { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #67E8F9; letter-spacing: 0.8px; }
+      .kpi-lbl { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #94A3B8; letter-spacing: 1px; }
+      .kpi-val { font: 800 32px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .kpi-sub { font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94A3B8; }
+      .sec-title { font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #F1F5F9; }
+      .sec-sub { font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #64748B; }
+      .row-lbl { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #CBD5E1; }
+      .row-val { font: 700 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #F8FAFC; }
+      .row-dim { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #94A3B8; }
+      .axis { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #64748B; }
+      .foot { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #64748B; }
+    </style>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1200" height="790" rx="16" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1198" height="788" rx="15" fill="none" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Subtle Grid Accent -->
+  <g opacity="0.06" stroke="#38BDF8" stroke-width="1">
+    <line x1="0" y1="110" x2="1200" y2="110"/>
+    <line x1="600" y1="265" x2="600" y2="675"/>
+  </g>
+
+  <!-- Header -->
+  <text x="40" y="54" class="title">MoNaiZi 1.0.0 — 4× CMP 170HX Real-Silicon Benchmark</text>
+  <text x="40" y="80" class="sub">100% Pure Rust + CUDA sm_80 · Zero Python · Native Lossless DeepSeek-V4.1-Flash-1214 · SparkModelBench Verified</text>
+  <rect x="928" y="34" width="232" height="28" rx="14" fill="#0E293B" stroke="#0891B2" stroke-width="1"/>
+  <circle cx="946" cy="48" r="4.5" fill="#10B981"/>
+  <text x="960" y="52" class="pill">4× GA100 · 304 GiB HBM2e</text>
+
+  <!-- Row 1: 4 Hero KPI Cards -->
+  <!-- Card 1 -->
+  <rect x="40" y="112" width="268" height="126" rx="12" fill="url(#cardGrad)" stroke="#1E3A5F" stroke-width="1.2"/>
+  <text x="60" y="138" class="kpi-lbl">64K COLD PREFILL (PEAK)</text>
+  <text x="60" y="182" class="kpi-val" fill="#34D399">19,093 <tspan font-size="16" fill="#6EE7B7">tok/s</tspan></text>
+  <text x="60" y="206" class="kpi-sub">32K: 18,312 · 128K: 18,638 tok/s</text>
+  <text x="60" y="224" class="kpi-sub">Warm 256K Replay: 820,287 tok/s</text>
+
+  <!-- Card 2 -->
+  <rect x="324" y="112" width="268" height="126" rx="12" fill="url(#cardGrad)" stroke="#1E3A5F" stroke-width="1.2"/>
+  <text x="344" y="138" class="kpi-lbl">32K NATIVE FIDELITY (NLL)</text>
+  <text x="344" y="182" class="kpi-val" fill="#22D3EE">0.55536</text>
+  <text x="344" y="206" class="kpi-sub">PPL 1.74 · Non-Finite: 0 / 54,957</text>
+  <text x="344" y="224" class="kpi-sub">2-Hop Needles: 24 / 24 (100.0%)</text>
+
+  <!-- Card 3 -->
+  <rect x="608" y="112" width="268" height="126" rx="12" fill="url(#cardGrad)" stroke="#1E3A5F" stroke-width="1.2"/>
+  <text x="628" y="138" class="kpi-lbl">C=32 CONCURRENT DECODE</text>
+  <text x="628" y="182" class="kpi-val" fill="#38BDF8">1,375 <tspan font-size="16" fill="#7DD3FC">tok/s</tspan></text>
+  <text x="628" y="206" class="kpi-sub">T=0.0: 43.0/req · 32/32 Passed</text>
+  <text x="628" y="224" class="kpi-sub">T=0.8 Gumbel: 1,219 tok/s (88.6%)</text>
+
+  <!-- Card 4 -->
+  <rect x="892" y="112" width="268" height="126" rx="12" fill="url(#cardGrad)" stroke="#1E3A5F" stroke-width="1.2"/>
+  <text x="912" y="138" class="kpi-lbl">SINGLE-STREAM DECODE</text>
+  <text x="912" y="182" class="kpi-val" fill="#FBBF24">424 <tspan font-size="16" fill="#FDE68A">tok/s</tspan></text>
+  <text x="912" y="206" class="kpi-sub">Code: 273 · Prose: 157–287 tok/s</text>
+  <text x="912" y="224" class="kpi-sub">RigMark 15/15 · Quality 11/12</text>
+
+  <!-- Row 2 Left Panel: Cold Prefill Scaling (0..20K tok/s) -->
+  <rect x="40" y="256" width="548" height="412" rx="12" fill="url(#cardGrad)" stroke="#1E293B" stroke-width="1.2"/>
+  <text x="62" y="286" class="sec-title">Cold Prefill Throughput (Pure Lossless, cached=0)</text>
+  <text x="62" y="306" class="sec-sub">SP4 Split-Collective + 2-Stream TBO + Zero-Spill sm_80 MXFP4 · Full 1M KV Pool</text>
+
+  <!-- Gridlines Left (bar x=178..468 => width 290 = 20,000 tok/s) -->
+  <g stroke="#1E293B" stroke-width="1" stroke-dasharray="3,3">
+    <line x1="178" y1="326" x2="178" y2="622"/>
+    <line x1="250.5" y1="326" x2="250.5" y2="622"/>
+    <line x1="323" y1="326" x2="323" y2="622"/>
+    <line x1="395.5" y1="326" x2="395.5" y2="622"/>
+    <line x1="468" y1="326" x2="468" y2="622"/>
+  </g>
+  <text x="174" y="642" class="axis">0</text>
+  <text x="241" y="642" class="axis">5K</text>
+  <text x="311" y="642" class="axis">10K</text>
+  <text x="383" y="642" class="axis">15K</text>
+  <text x="453" y="642" class="axis">20K tok/s</text>
+
+  <!-- Left Bars (y step 48, bar height 22) -->
+  <!-- 8K: 15494 => 224.7px -->
+  <text x="62" y="352" class="row-lbl">8K Cold (0.53s)</text>
+  <rect x="178" y="336" width="225" height="22" rx="5" fill="url(#barCyan)"/>
+  <text x="411" y="352" class="row-val">15,494</text>
+  <text x="466" y="352" class="row-dim">Warm 161K</text>
+
+  <!-- 32K: 18272 => 264.9px -->
+  <text x="62" y="400" class="row-lbl">32K Cold (1.79s)</text>
+  <rect x="178" y="384" width="265" height="22" rx="5" fill="url(#barGreen)"/>
+  <text x="451" y="400" class="row-val">18,272</text>
+  <text x="506" y="400" class="row-dim">425K</text>
+
+  <!-- 64K: 19093 => 276.8px -->
+  <text x="62" y="448" class="row-lbl">64K Cold (3.43s)</text>
+  <rect x="178" y="432" width="277" height="22" rx="5" fill="url(#barEmerald)"/>
+  <text x="463" y="448" class="row-val" fill="#6EE7B7">19,093</text>
+  <text x="518" y="448" class="row-dim">566K</text>
+
+  <!-- 128K: 18618 => 270.0px -->
+  <text x="62" y="496" class="row-lbl">128K Cold (7.04s)</text>
+  <rect x="178" y="480" width="270" height="22" rx="5" fill="url(#barGreen)"/>
+  <text x="456" y="496" class="row-val">18,618</text>
+  <text x="511" y="496" class="row-dim">714K</text>
+
+  <!-- 256K: 16216 => 235.1px -->
+  <text x="62" y="544" class="row-lbl">256K Cold (16.2s)</text>
+  <rect x="178" y="528" width="235" height="22" rx="5" fill="url(#barCyan)"/>
+  <text x="421" y="544" class="row-val">16,216</text>
+  <text x="476" y="544" class="row-dim">820K</text>
+
+  <!-- 414K: 14514 => 210.5px -->
+  <text x="62" y="592" class="row-lbl">414K Cold (28.5s)</text>
+  <rect x="178" y="576" width="211" height="22" rx="5" fill="url(#barBlue)"/>
+  <text x="397" y="592" class="row-val">14,514</text>
+  <text x="452" y="592" class="row-dim">NIAH ✓</text>
+
+  <!-- Note Left -->
+  <text x="62" y="656" class="row-dim">* Uncensored 40L PEFT LoRA: 8K 14,590 · 32K 17,271 · 64K 18,001 tok/s (&lt;1% overhead)</text>
+
+  <!-- Row 2 Right Panel: Decode & Concurrency Scaling (0..1500 tok/s) -->
+  <rect x="612" y="256" width="548" height="412" rx="12" fill="url(#cardGrad)" stroke="#1E293B" stroke-width="1.2"/>
+  <text x="634" y="286" class="sec-title">Decode &amp; Concurrency Scaling (C=1 → C=32)</text>
+  <text x="634" y="306" class="sec-sub">Coupled Stateless Gumbel-Max DSpark + SpecMem + Persistent CUDA Graphs</text>
+
+  <!-- Gridlines Right (bar x=798..1068 => width 270 = 1,500 tok/s) -->
+  <g stroke="#1E293B" stroke-width="1" stroke-dasharray="3,3">
+    <line x1="798" y1="326" x2="798" y2="622"/>
+    <line x1="888" y1="326" x2="888" y2="622"/>
+    <line x1="978" y1="326" x2="978" y2="622"/>
+    <line x1="1068" y1="326" x2="1068" y2="622"/>
+  </g>
+  <text x="794" y="642" class="axis">0</text>
+  <text x="876" y="642" class="axis">500</text>
+  <text x="962" y="642" class="axis">1,000</text>
+  <text x="1048" y="642" class="axis">1,500 tok/s</text>
+
+  <!-- Right Bars (8 rows, y step 36, bar height 19) -->
+  <!-- C=1 Prose 287 (RigMark 157) => 51.7px -->
+  <text x="634" y="346" class="row-lbl">C=1 Prose (T=0.0)</text>
+  <rect x="798" y="332" width="52" height="19" rx="4" fill="url(#barAmber)"/>
+  <text x="858" y="346" class="row-val">157–287 <tspan class="row-dim">tok/s</tspan></text>
+
+  <!-- C=1 Code 273 => 49.1px -->
+  <text x="634" y="382" class="row-lbl">C=1 Code (RigMark)</text>
+  <rect x="798" y="368" width="49" height="19" rx="4" fill="url(#barAmber)"/>
+  <text x="855" y="382" class="row-val">273 <tspan class="row-dim">(T=1.0: 232)</tspan></text>
+
+  <!-- C=1 Structured 424 => 76.3px -->
+  <text x="634" y="418" class="row-lbl">C=1 Structured JSON</text>
+  <rect x="798" y="404" width="76" height="19" rx="4" fill="url(#barAmber)"/>
+  <text x="882" y="418" class="row-val">424 <tspan class="row-dim">(peak 431)</tspan></text>
+
+  <!-- C=4 Code 583 => 104.9px -->
+  <text x="634" y="454" class="row-lbl">C=4 Code (RigMark)</text>
+  <rect x="798" y="440" width="105" height="19" rx="4" fill="url(#barCyan)"/>
+  <text x="911" y="454" class="row-val">583 <tspan class="row-dim">(178/stream)</tspan></text>
+
+  <!-- C=8 Code 744 => 133.9px -->
+  <text x="634" y="490" class="row-lbl">C=8 Code (RigMark)</text>
+  <rect x="798" y="476" width="134" height="19" rx="4" fill="url(#barCyan)"/>
+  <text x="940" y="490" class="row-val">744 <tspan class="row-dim">(124/stream)</tspan></text>
+
+  <!-- C=16 T=0.6 833 => 149.9px -->
+  <text x="634" y="526" class="row-lbl">C=16 Mixed (T=0.6)</text>
+  <rect x="798" y="512" width="150" height="19" rx="4" fill="url(#barBlue)"/>
+  <text x="956" y="526" class="row-val">833 <tspan class="row-dim">(T=0: 844)</tspan></text>
+
+  <!-- C=32 T=0.8 1219 => 219.4px -->
+  <text x="634" y="562" class="row-lbl">C=32 Gumbel (T=0.8)</text>
+  <rect x="798" y="548" width="219" height="19" rx="4" fill="url(#barGreen)"/>
+  <text x="1025" y="562" class="row-val">1,219 <tspan class="row-dim">(38.1/req)</tspan></text>
+
+  <!-- C=32 T=0.0 1375 => 247.5px -->
+  <text x="634" y="598" class="row-lbl">C=32 Saturated (T=0.0)</text>
+  <rect x="798" y="584" width="248" height="19" rx="4" fill="url(#barEmerald)"/>
+  <text x="1054" y="598" class="row-val" fill="#6EE7B7">1,375</text>
+  <text x="1102" y="598" class="row-dim">43/req</text>
+
+  <text x="634" y="656" class="row-dim">* Staggered C4 (4×15.5K+400): 11.59s median · 12K Tier-3 DDR4 Restore: 54.8ms E2E</text>
+
+  <!-- Row 3: Verification Summary Strip -->
+  <rect x="40" y="684" width="1120" height="58" rx="10" fill="#0D1629" stroke="#1E3A5F" stroke-width="1"/>
+  <g>
+    <circle cx="64" cy="713" r="4" fill="#10B981"/>
+    <text x="76" y="717" class="row-lbl">Needles <tspan fill="#34D399" font-weight="800">24/24</tspan></text>
+
+    <circle cx="212" cy="713" r="4" fill="#10B981"/>
+    <text x="224" y="717" class="row-lbl">RigMark <tspan fill="#34D399" font-weight="800">15/15</tspan></text>
+
+    <circle cx="364" cy="713" r="4" fill="#10B981"/>
+    <text x="376" y="717" class="row-lbl">Quality <tspan fill="#34D399" font-weight="800">11/12</tspan></text>
+
+    <circle cx="512" cy="713" r="4" fill="#22D3EE"/>
+    <text x="524" y="717" class="row-lbl">Vision &amp; Tools <tspan fill="#67E8F9" font-weight="800">100%</tspan></text>
+
+    <circle cx="696" cy="713" r="4" fill="#22D3EE"/>
+    <text x="708" y="717" class="row-lbl">C4×64K (235K KV) <tspan fill="#67E8F9" font-weight="800">16,800 tok/s</tspan></text>
+
+    <circle cx="964" cy="713" r="4" fill="#FBBF24"/>
+    <text x="976" y="717" class="row-lbl">Tests <tspan fill="#FDE68A" font-weight="800">35/35</tspan> · Watchdog <tspan fill="#34D399" font-weight="800">0</tspan></text>
+  </g>
+
+  <!-- Footer -->
+  <text x="40" y="768" class="foot">Hardware: 4× Modded CMP 170HX (80G+64G+80G+80G, PCIe Gen4 x16 P2P, Driver 615.71.09, CUDA 12.8) · Dual EPYC 7452 · 256 GiB DDR4</text>
+  <text x="1032" y="768" class="foot">License: MITNC-1.0</text>
+</svg>

@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 470" width="1200" height="470">
+  <defs>
+    <linearGradient id="tbg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070D19"/>
+      <stop offset="100%" stop-color="#0B1324"/>
+    </linearGradient>
+    <linearGradient id="gcard" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#111F38"/>
+      <stop offset="100%" stop-color="#0C1628"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#22D3EE"/>
+    </marker>
+    <style>
+      .ht { font: 800 22px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #F8FAFC; }
+      .hs { font: 500 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94A3B8; }
+      .nt { font: 700 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #38BDF8; letter-spacing: 0.8px; }
+      .gt { font: 800 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #F8FAFC; }
+      .gs { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #6EE7B7; }
+      .gd { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #94A3B8; }
+      .rt { font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #22D3EE; }
+      .bt { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #E2E8F0; }
+      .bs { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #94A3B8; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="470" rx="16" fill="url(#tbg)"/>
+  <rect x="1" y="1" width="1198" height="468" rx="15" fill="none" stroke="#1E293B" stroke-width="1.5"/>
+
+  <text x="36" y="44" class="ht">Asymmetric TP4 + SP4 Hardware Topology &amp; 3-Tier 1M Hybrid Memory Architecture</text>
+  <text x="36" y="66" class="hs">Dual AMD EPYC 7452 (64C/128T) · 4× Modded CMP 170HX (304 GiB HBM2e) · PCIe Gen4 x16 Full-Mesh P2P Ring (0→3→2→1→0)</text>
+
+  <!-- NUMA 0 Box -->
+  <rect x="36" y="88" width="548" height="218" rx="12" fill="#0A1324" stroke="#1D4ED8" stroke-width="1.2" stroke-dasharray="5,4"/>
+  <text x="54" y="112" class="nt">NUMA NODE 0 · EPYC 7452 SOCKET 0 (CPU 0-31, 64-95) · PHB DIRECT</text>
+
+  <!-- GPU 0 -->
+  <rect x="54" y="128" width="242" height="158" rx="10" fill="url(#gcard)" stroke="#10B981" stroke-width="1.5"/>
+  <text x="70" y="154" class="gt">GPU 0 · CMP 170HX (80G)</text>
+  <text x="70" y="176" class="gs">128 SMs · 79.3 GiB HBM2e</text>
+  <text x="70" y="198" class="gd">PCIe Gen4 x16 · 250W TDP</text>
+  <text x="70" y="218" class="gd">Vocab: 35,328 · NI: 608 / 640</text>
+  <text x="70" y="238" class="gd">Free VRAM: ~601 MiB (Steady)</text>
+  <text x="70" y="262" class="rt">Master: ViT + DSpark + DMA</text>
+
+  <!-- GPU 1 (64G) -->
+  <rect x="324" y="128" width="242" height="158" rx="10" fill="url(#gcard)" stroke="#F59E0B" stroke-width="1.5"/>
+  <text x="340" y="154" class="gt">GPU 1 · CMP 170HX (64G)</text>
+  <text x="340" y="176" class="gs" fill="#FBBF24">124 SMs · 63.4 GiB HBM2e</text>
+  <text x="340" y="198" class="gd">PCIe Gen4 x16 · 250W TDP</text>
+  <text x="340" y="218" class="gd">Vocab: 23,808 · NI: 480 / 352</text>
+  <text x="340" y="238" class="gd">Free VRAM: ~453 MiB (+484M SP4)</text>
+  <text x="340" y="262" class="rt" fill="#FBBF24">Asymmetric Shard (0 OOM)</text>
+
+  <!-- NUMA 1 Box -->
+  <rect x="616" y="88" width="548" height="218" rx="12" fill="#0A1324" stroke="#0891B2" stroke-width="1.2" stroke-dasharray="5,4"/>
+  <text x="634" y="112" class="nt">NUMA NODE 1 · EPYC 7452 SOCKET 1 (CPU 32-63, 96-127) · NODE DIRECT</text>
+
+  <!-- GPU 2 -->
+  <rect x="634" y="128" width="242" height="158" rx="10" fill="url(#gcard)" stroke="#06B6D4" stroke-width="1.5"/>
+  <text x="650" y="154" class="gt">GPU 2 · CMP 170HX (80G)</text>
+  <text x="650" y="176" class="gs">110 SMs · 79.3 GiB HBM2e</text>
+  <text x="650" y="198" class="gd">PCIe Gen4 x16 · 250W TDP</text>
+  <text x="650" y="218" class="gd">Vocab: 35,072 · NI: 608 / 672</text>
+  <text x="650" y="238" class="gd">Free VRAM: ~673 MiB (Steady)</text>
+  <text x="650" y="262" class="rt">SP4 Quadrant + TBO Stream</text>
+
+  <!-- GPU 3 -->
+  <rect x="904" y="128" width="242" height="158" rx="10" fill="url(#gcard)" stroke="#06B6D4" stroke-width="1.5"/>
+  <text x="920" y="154" class="gt">GPU 3 · CMP 170HX (80G)</text>
+  <text x="920" y="176" class="gs">108 SMs · 79.3 GiB HBM2e</text>
+  <text x="920" y="198" class="gd">PCIe Gen4 x16 · 250W TDP</text>
+  <text x="920" y="218" class="gd">Vocab: 35,072 · NI: 608 / 672</text>
+  <text x="920" y="238" class="gd">Free VRAM: ~525 MiB (Steady)</text>
+  <text x="920" y="262" class="rt">SP4 Quadrant + TBO Stream</text>
+
+  <!-- P2P Ring Arrows (0 -> 3 -> 2 -> 1 -> 0) -->
+  <line x1="324" y1="205" x2="300" y2="205" stroke="#22D3EE" stroke-width="2.2" marker-end="url(#arrowCyan)"/>
+  <line x1="904" y1="205" x2="880" y2="205" stroke="#22D3EE" stroke-width="2.2" marker-end="url(#arrowCyan)"/>
+  <line x1="634" y1="205" x2="570" y2="205" stroke="#22D3EE" stroke-width="2.2" marker-end="url(#arrowCyan)"/>
+  <!-- Wrap-around 0 -> 3 across bottom of GPU cards -->
+  <path d="M 175 286 L 175 322 L 1025 322 L 1025 290" fill="none" stroke="#22D3EE" stroke-width="2.2" marker-end="url(#arrowCyan)"/>
+  <rect x="442" y="310" width="316" height="22" rx="11" fill="#0B192E" stroke="#0891B2" stroke-width="1"/>
+  <text x="458" y="325" class="rt">P2P Ring: 0→3→2→1→0 (SP4 RS + Exact-BF16 AG)</text>
+
+  <!-- Bottom 3-Tier Host DDR4 & NVMe Bar -->
+  <rect x="36" y="346" width="360" height="96" rx="10" fill="#0D1629" stroke="#1E3A5F" stroke-width="1.2"/>
+  <text x="54" y="372" class="bt">Tier 1 &amp; 2 · Hybrid 1M KV Pool</text>
+  <text x="54" y="394" class="bs">GPU HBM2e Hot (NVFP4 + MXFP4) +</text>
+  <text x="54" y="412" class="bs">23.86 GiB Portable UVA DDR4 (26.84M tok)</text>
+  <text x="54" y="430" class="gs">1,048,576-tok Context · 0 OOM</text>
+
+  <rect x="420" y="346" width="360" height="96" rx="10" fill="#0D1629" stroke="#1E3A5F" stroke-width="1.2"/>
+  <text x="438" y="372" class="bt">Tier 3 · Radix DDR4 KV + Engram</text>
+  <text x="438" y="394" class="bs">189 GiB Zero-Copy mmap Engram Table</text>
+  <text x="438" y="412" class="bs">12 GiB 256-Tok Block-Hash Radix Cache</text>
+  <text x="438" y="430" class="gs">Coalesced Pinned H2D Restore (~6.9 ms)</text>
+
+  <rect x="804" y="346" width="360" height="96" rx="10" fill="#0D1629" stroke="#1E3A5F" stroke-width="1.2"/>
+  <text x="822" y="372" class="bt">Driver, Kernel &amp; NVMe CoW Store</text>
+  <text x="822" y="394" class="bs">NVIDIA 615.71.09 Open/P2P + CUDA 12.8</text>
+  <text x="822" y="412" class="bs">iommu=pt + ACS-Off + MaxReadReq=4096B</text>
+  <text x="822" y="430" class="gs">BLAKE3 NVMe CoW + POSIX_FADV_DONTNEED</text>
+</svg>
